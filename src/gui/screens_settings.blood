@@ -1,0 +1,274 @@
+/// Settings: each row names one thing on the left and changes it on the right.
+///
+/// Appearance applies at once so its effect is visible while choosing. Nothing is written until
+/// Save, and nothing here can run a cleanup.
+namespace bloodspace.gui
+
+pub fn draw_settings(s: GuiState, p: Palette, compact: bool, mut v: ui.View<GuiMsg>) {
+    page(mut v, "settings", s, compact, 760.0, SP_32, 0.0) { mut v, w =>
+        diagnostics(s, p, mut v)
+        section(mut v, "look", g(s.locale, .Appearance), p) { mut v => appearance(s, p, w, mut v) }
+        section(mut v, "scan", g(s.locale, .Scanning), p) { mut v =>
+            path_editor(s, p, "roots", g(s.locale, .RootsLabel), if s.data.config.scan.roots.is_empty() { g(s.locale, .ScanRootsEmpty) } else { "" }, s.data.config.scan.roots, s.root_draft, g(s.locale, .AddFolder), false, w, mut v)
+            hairline(mut v, "rule", p.line_subtle)
+            switch_row(mut v, "mounts", g(s.locale, .CrossMounts), "${g(s.locale, .MountsNote)} ${g(s.locale, .SymlinksNever)}", s.data.config.scan.cross_mounts, p, s.reduced_motion, .ToggleCrossMounts)
+        }
+        section(mut v, "protect", g(s.locale, .ProtectedPaths), p) { mut v =>
+            path_editor(s, p, "paths", g(s.locale, .ProtectedLabel), g(s.locale, .ProtectedNote), s.data.config.protected.paths, s.protected_draft, g(s.locale, .AddProtected), true, w, mut v)
+        }
+        section(mut v, "clean", g(s.locale, .Profile), p) { mut v => profiles(s, p, mut v) }
+        section(mut v, "expert", "", p) { mut v =>
+            v.row("toggle", ui.Box { h: .Fixed { pt: SET_ROW_H }, gap: SP_16, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(SP_16, 0.0), ..row_style(p, false, s.reduced_motion) }) }) { mut v =>
+                v.on_click(.ToggleExpert)
+                v.describe(if s.settings_expert_open { ui.EXPANDED } else { 0u8 }, "")
+                words(mut v, g(s.locale, .AdvancedLabel), g(s.locale, .RulesNote), p)
+                draw_icon(mut v, "open", if s.settings_expert_open { .ChevronUp } else { .ChevronDown }, ICON, p.faint)
+            }
+        }
+        if s.settings_expert_open {
+            section(mut v, "rules", g(s.locale, .Rules), p) { mut v => rules(s, p, mut v) }
+            section(mut v, "limits", g(s.locale, .IndexLimits), p) { mut v =>
+                let h = s.data.config.history
+                limit_row(s, p, "days", .LimRetention, h.retention_days, .RetentionDays, mut v)
+                hairline(mut v, "rule-a", p.line_subtle)
+                limit_row(s, p, "snaps", .LimSnapshots, h.max_snapshots, .MaxSnapshots, mut v)
+                hairline(mut v, "rule-b", p.line_subtle)
+                limit_row(s, p, "size", .LimIndex, h.max_index_mb, .MaxIndexMb, mut v)
+                hairline(mut v, "rule-c", p.line_subtle)
+                limit_row(s, p, "workers", .LimWorkers, s.data.config.scan.max_workers, .MaxWorkers, mut v)
+            }
+        }
+    }
+}
+
+priv const SET_ROW_H: f32 = 56.0
+
+/// A titled group of rows inside one outline. Rows are divided by hairlines, never by more boxes.
+priv fn section(mut v: ui.View<GuiMsg>, key: str, title: str, p: Palette, body: |mut ui.View<GuiMsg>| -> ()) {
+    v.col(key, ui.Box { gap: SP_12 }) { mut v =>
+        if !title.is_empty() { heading(mut v, "title", title, p) }
+        v.col("rows", ui.Box { style: v.style(ui.Style { radius: RADIUS_PANE, border_w: 1.0, border: .Some(p.line_subtle), pad: ui.Insets.all(1.0), clip_children: true, ..ui.Style {} }) }) { mut v => body(mut v) }
+    }
+}
+
+/// Name of a setting and, below it, what it does.
+priv fn words(mut v: ui.View<GuiMsg>, label: str, note: str, p: Palette) {
+    v.col("words", ui.Box { gap: SP_2 }) { mut v =>
+        para(mut v, "label", label, ink(font_strong(), p.text_primary))
+        if !note.is_empty() { para(mut v, "note", note, ink(font_caption(), p.text_muted)) }
+    }
+}
+
+/// Label and note on the left, one control on the right.
+priv fn setting(mut v: ui.View<GuiMsg>, key: str, label: str, note: str, p: Palette, control: |mut ui.View<GuiMsg>| -> ()) {
+    v.row(key, ui.Box { min_h: SET_ROW_H, gap: SP_16, align: .Center, pad: ui.Insets.xy(SP_16, 10.0) }) { mut v =>
+        words(mut v, label, note, p)
+        control(mut v)
+    }
+}
+
+/// A setting that is on or off. The whole row is the target.
+priv fn switch_row(mut v: ui.View<GuiMsg>, key: str, label: str, note: str, on: bool, p: Palette, reduced: bool, move msg: GuiMsg) {
+    v.row(key, ui.Box { min_h: SET_ROW_H, gap: SP_16, align: .Center, style: v.style(ui.Style { radius: 0.0, pad: ui.Insets.xy(SP_16, 10.0), ..row_style(p, false, reduced) }) }) { mut v =>
+        v.on_click(move msg)
+        v.describe_click_label(label)
+        v.describe(if on { ui.CHECKED } else { 0u8 }, "")
+        words(mut v, label, note, p)
+        switch_mark(mut v, "switch", on, p, reduced)
+    }
+}
+
+/// Configuration problems first, each with the place to fix.
+priv fn diagnostics(s: GuiState, p: Palette, mut v: ui.View<GuiMsg>) {
+    if s.data.config_diagnostics.is_empty() { return }
+    v.col("diagnostics", ui.Box { gap: SP_8 }) { mut v =>
+        notice(mut v, "title", .Danger, g(s.locale, .ConfigInvalid), "", p)
+        for i in 0u64..s.data.config_diagnostics.len() {
+            let d = s.data.config_diagnostics[i]
+            v.row_ix(i, ui.Box { gap: SP_16, align: .Start, pad: ui.Insets { left: ICON + SP_12, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                let place = if d.line > 0u64 { "${d.location}:${d.line}:${d.col}" } else { d.location.clone() }
+                v.text_box("place", place, .Fixed { pt: 220.0 }, .Hug, v.style(ink(font_mono(), p.text_secondary)))
+                para(mut v, "why", d.reason, ink(font_body(), p.text_primary))
+            }
+        }
+    }
+}
+
+priv fn appearance(s: GuiState, p: Palette, w: f32, mut v: ui.View<GuiMsg>) {
+    setting(mut v, "theme", g(s.locale, .ThemeLabel), "", p) { mut v =>
+        v.row("choices", ui.Box { w: .Hug, gap: SP_12, align: .Start, pad: ui.Insets.xy(0.0, SP_4) }) { mut v =>
+            theme_choice(s, p, "light", g(s.locale, .ThemeLight), .Light, mut v)
+            theme_choice(s, p, "dark", g(s.locale, .ThemeDark), .Dark, mut v)
+            theme_choice(s, p, "system", g(s.locale, .ThemeSystem), .System, mut v)
+        }
+    }
+    hairline(mut v, "rule-a", p.line_subtle)
+    switch_row(mut v, "motion", g(s.locale, .ReducedMotion), g(s.locale, .MotionNote), s.reduced_motion, p, s.reduced_motion, .SetReducedMotion { on: !s.reduced_motion })
+    hairline(mut v, "rule-b", p.line_subtle)
+    // Each choice shows the same real size written its way.
+    let sample: u64 = match active_volume(s.data) { .Some(vol) => vol.total_bytes, .None => 512110190592u64 }
+    setting(mut v, "units", g(s.locale, .SizeUnits), g(s.locale, .UnitsNote), p) { mut v =>
+        segment_group(mut v, "choices", p) { mut v =>
+            segment(mut v, "binary", "${g(s.locale, .UnitBinary)}, ${bloodspace.core.format_bytes(sample, .Binary)}", s.unit_base is .Binary, p, .SetUnitBase { base: .Binary })
+            segment(mut v, "decimal", "${g(s.locale, .UnitDecimal)}, ${bloodspace.core.format_bytes(sample, .Decimal)}", s.unit_base is .Decimal, p, .SetUnitBase { base: .Decimal })
+        }
+    }
+    hairline(mut v, "rule-c", p.line_subtle)
+    setting(mut v, "language", g(s.locale, .Language), g(s.locale, .LanguageNote), p) { mut v =>
+        segment_group(mut v, "choices", p) { mut v =>
+            segment(mut v, "en", "English", s.locale is .En, p, .SetLocale { locale: .En })
+            segment(mut v, "es", "Español", s.locale is .Es, p, .SetLocale { locale: .Es })
+        }
+    }
+}
+
+priv const SWATCH_W: f32 = 116.0
+
+/// A theme drawn with its own colors: rail, pane, map and ink, so the choice shows the real difference.
+priv fn theme_choice(s: GuiState, p: Palette, key: str, label: str, mode: ThemeMode, mut v: ui.View<GuiMsg>) {
+    let on = s.theme_mode == mode
+    v.col(key, ui.Box { w: .Fixed { pt: SWATCH_W }, gap: SP_8 }) { mut v =>
+        v.on_click(.SetTheme { mode })
+        v.describe_radio(on)
+        v.describe_click_label(label)
+        let edge = v.style(ui.Style { radius: RADIUS_PANE, bg: .Some(ui.Color.clear()), border_w: if on { 2.0 } else { 1.0 }, border: .Some(if on { p.accent } else { p.line }), pad: ui.Insets.all(SP_4), ..ui.Style {} })
+        v.row("frame", ui.Box { w: .Fixed { pt: SWATCH_W }, h: .Fixed { pt: 72.0 }, style: edge }) { mut v =>
+            v.decorative()
+            v.row("glass", ui.Box { h: .Fill, style: v.style(ui.Style { radius: RADIUS_ROW, clip_children: true, ..ui.Style {} }) }) { mut v =>
+                match mode {
+                    .System => { mini_window(mut v, "a", Palette.light(), (SWATCH_W - SP_8) * 0.5); mini_window(mut v, "b", Palette.dark(), (SWATCH_W - SP_8) * 0.5) }
+                    _ => mini_window(mut v, "a", Palette.resolve(mode, false), SWATCH_W - SP_8),
+                }
+            }
+        }
+        txt(mut v, "name", label, ink(if on { font_strong() } else { font_body() }, if on { p.text_primary } else { p.text_secondary }))
+    }
+}
+
+priv fn bar(mut v: ui.View<GuiMsg>, key: str, w: f32, h: f32, color: ui.Color) {
+    v.rect(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: v.style(ui.Style { radius: 1.0, bg: .Some(color), ..ui.Style {} }) })
+}
+
+priv fn mini_window(mut v: ui.View<GuiMsg>, key: str, q: Palette, w: f32) {
+    v.row(key, ui.Box { w: .Fixed { pt: w }, h: .Fill, style: v.style(ui.Style { bg: .Some(q.bg_rail), ..ui.Style {} }) }) { mut v =>
+        v.col("rail", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fill, gap: SP_4, pad: ui.Insets { left: SP_4, top: SP_8, right: SP_2, bottom: 0.0 } }) { mut v =>
+            bar(mut v, "a", 10.0, 2.0, q.text_primary)
+            bar(mut v, "b", 8.0, 2.0, q.text_muted)
+            bar(mut v, "c", 10.0, 2.0, q.text_muted)
+        }
+        v.col("pane", ui.Box { h: .Fill, gap: SP_4, style: v.style(ui.Style { bg: .Some(q.bg_pane), pad: ui.Insets.all(6.0), ..ui.Style {} }) }) { mut v =>
+            let inner = w - 16.0 - 12.0
+            bar(mut v, "title", (inner * 0.6).round(), 3.0, q.text_primary)
+            v.row("map", ui.Box { h: .Fixed { pt: 22.0 }, gap: 1.0 }) { mut v =>
+                bar(mut v, "one", (inner * 0.45).round(), 22.0, q.tint(0u8))
+                bar(mut v, "two", (inner * 0.25).round(), 22.0, q.tint(1u8))
+                bar(mut v, "three", inner - (inner * 0.45).round() - (inner * 0.25).round() - 2.0, 22.0, q.tint(2u8))
+            }
+            bar(mut v, "row", inner, 2.0, q.line_strong)
+            bar(mut v, "row-b", (inner * 0.7).round(), 2.0, q.line_strong)
+        }
+    }
+}
+
+/// A list of folders with one field to add another.
+priv fn path_editor(s: GuiState, p: Palette, key: str, label: str, note: str, paths: [str], draft: str, hint: str, protect: bool, w: f32, mut v: ui.View<GuiMsg>) {
+    v.col(key, ui.Box { gap: SP_8, pad: ui.Insets { left: SP_16, top: 14.0, right: SP_16, bottom: SP_16 } }) { mut v =>
+        words(mut v, label, note, p)
+        v.col("paths", ui.Box {}) { mut v =>
+            for i in 0u64..paths.len() {
+                v.row_ix(i, ui.Box { h: .Fixed { pt: 32.0 }, gap: SP_12, align: .Center }) { mut v =>
+                    draw_icon(mut v, "mark", if protect { .Lock } else { .Folder }, ICON, p.text_muted)
+                    let shown = fit(mut v, paths[i], font_mono(), w - SP_32 - ICON - CONTROL_H - SP_24, true)
+                    line(mut v, "path", shown, ink(font_mono(), p.text_primary))
+                    let msg: GuiMsg = if protect { .RemoveProtectedPath { path: paths[i].clone() } } else { .RemoveScanRoot { path: paths[i].clone() } }
+                    icon_btn(mut v, "remove", .Cross, "${g(s.locale, .Remove)}: ${paths[i]}", false, p, move msg)
+                }
+            }
+        }
+        v.row("add", ui.Box { gap: SP_8, align: .Center }) { mut v =>
+            v.field("draft", hint, draft, ui.FieldSpec { h: .Fixed { pt: CONTROL_H }, style: v.style(ui.Style { font: font_mono(), ..field_style(p, draft.is_empty()) }), ..ui.FieldSpec {} }) { move text =>
+                if protect { GuiMsg.EditProtectedDraft { text: move text } } else { GuiMsg.EditRootDraft { text: move text } }
+            }
+            v.on_key(.Enter, ui.Mods {}, if protect { .AddProtectedPath } else { .AddScanRoot })
+            if draft.trim().is_empty() { btn_disabled(mut v, "button", g(s.locale, .Add), p) }
+            else { btn(mut v, "button", g(s.locale, .Add), .Secondary, p, if protect { .AddProtectedPath } else { .AddScanRoot }) }
+        }
+    }
+}
+
+priv fn profiles(s: GuiState, p: Palette, mut v: ui.View<GuiMsg>) {
+    v.col("intro", ui.Box { pad: ui.Insets { left: SP_16, top: 14.0, right: SP_16, bottom: SP_8 } }) { mut v => words(mut v, g(s.locale, .ProfileLabel), g(s.locale, .ProfileNote), p) }
+    for i in 0u64..s.data.config.profiles.len() {
+        let prof = s.data.config.profiles[i]
+        let on = prof.name == s.active_profile
+        v.row_ix(i, ui.Box { gap: SP_12, align: .Center, style: v.style(ui.Style { radius: 0.0, pad: ui.Insets.xy(SP_16, SP_8), ..row_style(p, false, s.reduced_motion) }) }) { mut v =>
+            v.on_click(.SetProfile { name: prof.name.clone() })
+            v.describe_radio(on)
+            radio_mark(mut v, "dot", on, p)
+            let acts = ""
+            for a in prof.allowed_actions {
+                if !acts.is_empty() { acts.push(", ") }
+                acts.push(action_text(s.locale, a))
+            }
+            acts.push(". ${g(s.locale, .MaxRiskLabel)}: ${risk_label(s.locale, prof.max_risk)}")
+            words(mut v, profile_text(s.locale, prof.name), acts, p)
+        }
+    }
+    v.spacer("end", .Fill, .Fixed { pt: SP_8 })
+}
+
+/// Highest risk a rule can propose, from its action alone.
+priv fn rule_risk(r: bloodspace.config.RuleConfig) -> bloodspace.core.RiskLevel {
+    match r.action {
+        .SuggestOnly => .Informational,
+        .Trash => .Review,
+        .DeletePermanent | .ToolManaged => .HighRisk,
+        .Blocked => .Protected,
+    }
+}
+
+/// The typed rule editor: where a rule came from, what it looks for, its limits, what it would
+/// propose, and what it matches right now. The match count is read-only.
+priv fn rules(s: GuiState, p: Palette, mut v: ui.View<GuiMsg>) {
+    for i in 0u64..s.data.config.rules.len() {
+        let r = s.data.config.rules[i]
+        if i > 0u64 { v.row_at("rule", i, ui.Box {}) { mut v => hairline(mut v, "line", p.line_subtle) } }
+        v.col_ix(i, ui.Box { gap: SP_4, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: SP_16 } }) { mut v =>
+            switch_row(mut v, "enabled", detector_text(s.locale, r.detector), rule_text(s.locale, r), r.enabled, p, s.reduced_motion, .ToggleRule { id: r.id.clone() })
+            v.col("terms", ui.Box { gap: SP_8, pad: ui.Insets.xy(SP_16, 0.0) }) { mut v =>
+                let plain = ink(figures(font_body()), p.text_secondary)
+                let source: GuiText = match r.source { .BuiltIn => .RuleBuiltIn, .User => .RuleUser, .Profile => .RuleProfile }
+                fact(mut v, "scope", g(s.locale, .RuleScope), if r.roots.is_empty() { g(s.locale, .RuleScopeAll) } else { std.text.join(r.roots, ", ") }, plain, 96.0, p)
+                fact(mut v, "does", g(s.locale, .RuleProposes), "${action_text(s.locale, r.action)}. ${risk_label(s.locale, rule_risk(r))}, ${g(s.locale, source)}", plain, 96.0, p)
+                let found = for m in s.data.rule_matches { if m.rule_id == r.id { break "${matched_text(s.locale, m.match_count)}, ${estimate_text(bytes_text(s, m.matched_bytes))}" } } else { g(s.locale, .RuleNoPreview) }
+                fact(mut v, "found", g(s.locale, .RuleFound), found, ink(figures(font_strong()), p.text_primary), 96.0, p)
+                v.row("limits", ui.Box { gap: SP_32, align: .Center }) { mut v =>
+                    v.row("size", ui.Box { w: .Hug, gap: SP_8, align: .Center }) { mut v =>
+                        txt(mut v, "label", g(s.locale, .RuleMinMb), ink(font_body(), p.text_muted))
+                        stepper(mut v, "step", s, p, g(s.locale, .RuleMinMb), r.min_size_bytes / 1000000u64, .AdjustRule { id: r.id.clone(), field: .MinSizeMb, up: false }, .AdjustRule { id: r.id.clone(), field: .MinSizeMb, up: true })
+                    }
+                    v.row("days", ui.Box { w: .Hug, gap: SP_8, align: .Center }) { mut v =>
+                        txt(mut v, "label", g(s.locale, .RuleDays), ink(font_body(), p.text_muted))
+                        stepper(mut v, "step", s, p, g(s.locale, .RuleDays), r.project_inactive_days, .AdjustRule { id: r.id.clone(), field: .InactiveDays, up: false }, .AdjustRule { id: r.id.clone(), field: .InactiveDays, up: true })
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn limit_row(s: GuiState, p: Palette, key: str, label: GuiText, value: u64, field: LimitField, mut v: ui.View<GuiMsg>) {
+    v.row(key, ui.Box { h: .Fixed { pt: 48.0 }, gap: SP_16, align: .Center, pad: ui.Insets.xy(SP_16, 0.0) }) { mut v =>
+        line(mut v, "label", g(s.locale, label), ink(font_strong(), p.text_primary))
+        stepper(mut v, "step", s, p, g(s.locale, label), value, .AdjustLimit { field, up: false }, .AdjustLimit { field, up: true })
+    }
+}
+
+/// A number with a button on each side.
+priv fn stepper(mut v: ui.View<GuiMsg>, key: str, s: GuiState, p: Palette, label: str, value: u64, move down: GuiMsg, move up: GuiMsg) {
+    v.row(key, ui.Box { w: .Hug, gap: SP_2, align: .Center }) { mut v =>
+        icon_btn(mut v, "down", .Minus, "${g(s.locale, .Decrease)}: ${label}", false, p, move down)
+        v.text_box("value", count_text(s.locale, value), .Fixed { pt: 52.0 }, .Hug, v.style(ui.Style { text_align: .Some(.Center), text_trim: .Cap, ..ink(figures(font_strong()), p.text_primary) }))
+        icon_btn(mut v, "up", .Plus, "${g(s.locale, .Increase)}: ${label}", false, p, move up)
+    }
+}
