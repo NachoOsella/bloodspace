@@ -4,7 +4,7 @@ A local-first Linux storage analyzer and safe cleanup manager written in Blood (
 
 Understand where your disk space went, decide what can be reclaimed, and clean it without losing the things that matter.
 
-**Status: working Linux engine & CLI (`0.1.0`), verified with 125 unit/safety/headless-UI tests, ASan/UBSan, and 10-stage E2E integration suite.** The native desktop GUI (`src/gui/`) is currently undergoing a from-scratch UI/UX redesign from interactive HTML concepts.
+**Status: complete Linux engine, CLI, and native Linear-inspired desktop GUI (`0.1.0`), verified with 149 unit/safety/headless-UI tests, ASan/UBSan, and 10-stage E2E integration suite.**
 
 ## Implemented capabilities
 
@@ -25,6 +25,8 @@ Understand where your disk space went, decide what can be reclaimed, and clean i
   - Immutable SHA-256 digest-sealed cleanup plans reporting `estimated_immediate_reclaim_bytes` separately from `estimated_trashed_bytes`.
   - Scoped HMAC-SHA256 authorization bound to `(plan_id, plan_digest, config_digest, expires_at)` — no `--yes` or `--force` self-authorization bypass.
   - Descriptor-relative revalidation before execution, Freedesktop Trash moves via `renameat2(RENAME_NOREPLACE)` (never silently downgrading to permanent delete), collision-safe `undo`, crash recovery reconciliation, and root-user refusal (`euid == 0`).
+- **Native Linear-inspired desktop GUI (`src/gui/`, `docs/UI_DESIGN_SYSTEM.md`):**
+  - Built in Blood `pkg/ui` + `ui.app` + `ui.tokens` + `motion` with custom geometric vector icons (`icons.blood`), `Ctrl+K` command bar & `?` shortcut sheet (`palette.blood`), squarified treemap + Miller columns + collapsible detail inspector, dense Cleanup review with typed 4-character plan-ID authorization for irreversible plans, protected-keeper Duplicates, History & Restore, progressive Settings, Dark & Light themes, EN & ES localization, and live window action wiring.
 - **Scriptable CLI (`src/cli/`, `src/app/`):**
   - Full v1 JSON (`schema_version: 1`) and NDJSON output with stdout/stderr separation, exit codes (`0, 1, 2, 3, 4, 5, 130`), EN/ES localization catalog (`src/i18n/`), embedded `docs` / `docs agents`, `doctor`, and `bash`/`zsh`/`fish` completions.
 
@@ -95,6 +97,7 @@ Microbenchmarks (`blood bench --samples 3`, `-O3`): `format_bytes` 18.90 ns/iter
 ## Documentation
 
 - [Design](docs/DESIGN.md): product experience, visual language, interaction and motion.
+- [UI Design System](docs/UI_DESIGN_SYSTEM.md): Linear-inspired spatial grid, luminance ladder, icons, and component anatomy.
 - [Architecture](docs/ARCHITECTURE.md): engine boundaries, filesystem handling and persistence.
 - [CLI and configuration](docs/CLI.md): command contract, exit codes, and TOML schema.
 - [Safety and detectors](docs/SAFETY.md): cleanup policies, risk model, and adversarial QA.
