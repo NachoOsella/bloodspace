@@ -1,0 +1,210 @@
+namespace bloodspace.plan
+
+priv fn cand(id: str, path: str) -> bloodspace.core.Candidate {
+    bloodspace.core.Candidate {
+        id: id.clone(),
+        detector: "build_artifacts",
+        path: path.clone(),
+        raw_path: std.bytes.of_str(path),
+        root_path: "/home/u/code",
+        dev: 1u64,
+        ino: 100u64 + path.len(),
+        kind: .Dir,
+        logical_bytes: 1000u64,
+        allocated_bytes: 1000u64,
+        mtime_ns: 5i64,
+        ctime_ns: 6i64,
+        nlink: 2u64,
+        risk: .Review,
+        proposed_action: .Trash,
+        reversibility: .TrashRecoverable,
+    }
+}
+
+priv fn config() -> bloodspace.config.Config {
+    let cfg = bloodspace.config.default_config()
+    cfg.fingerprint = "cfg-1"
+    cfg
+}
+
+priv fn request(profile: str) -> PlanRequest {
+    PlanRequest { snapshot_id: "s1", profile_name: profile.clone() }
+}
+
+priv fn excluded_reason(plan: bloodspace.core.CleanupPlan, id: str) -> str {
+    for i in 0u64..plan.excluded_items.len() {
+        if plan.excluded_items[i].id == id {
+            return (plan.excluded_items[i].blocked_reason ?? "(no reason)").clone()
+        }
+    }
+    "(not excluded)"
+}
+
+priv fn included(plan: bloodspace.core.CleanupPlan, id: str) -> bool {
+    for i in 0u64..plan.items.len() {
+        if plan.items[i].id == id {
+            return true
+        }
+    }
+    false
+}
+
+test "plan digest is deterministic and detects tampering" {
+    let cands: Vec<bloodspace.core.Candidate> = [cand("a", "/home/u/code/app/target"), cand("b", "/home/u/code/lib/target")]
+    let cfg = config()
+    let plan = build_plan(request("conservative"), cands, cfg, "/home/u", 1000i64)?
+    let again = build_plan(request("conservative"), cands, cfg, "/home/u", 1000i64)?
+    assert plan.plan_digest == again.plan_digest
+    assert plan.plan_id == again.plan_id
+    assert verify_plan_integrity(plan)
+    assert plan.requires_authorization
+    assert plan.expires_at_ns == 1000i64 + 900i64 * 1000000000i64
+    assert plan.config_digest == "cfg-1"
+    assert plan.estimated_immediate_reclaim_bytes == 0u64
+    assert plan.estimated_trashed_bytes == 2000u64
+
+    let path = plan.clone()
+    path.items[0u64].path = "/home/u/code/other"
+    assert !verify_plan_integrity(path)
+    let root = plan.clone()
+    root.items[0u64].root_path = "/home/u"
+    assert !verify_plan_integrity(root)
+    let action = plan.clone()
+    action.items[0u64].action = .DeletePermanent
+    assert !verify_plan_integrity(action)
+    let ident = plan.clone()
+    ident.items[0u64].ino = 7u64
+    assert !verify_plan_integrity(ident)
+    let expiry = plan.clone()
+    expiry.expires_at_ns = plan.expires_at_ns + 1i64
+    assert !verify_plan_integrity(expiry)
+    let reason = plan.clone()
+    reason.items[0u64].reason = "forged"
+    assert !verify_plan_integrity(reason)
+    let dropped = plan.clone()
+    dropped.items.truncate(1u64)
+    assert !verify_plan_integrity(dropped)
+}
+
+test "planner excludes everything policy does not allow, with reasons" {
+    let protected_item = cand("ssh", "/home/u/.ssh/cache")
+    protected_item.root_path = "/home/u"
+    let risky = cand("risky", "/home/u/code/risky/target")
+    risky.risk = .HighRisk
+    let suggest = cand("suggest", "/home/u/code/s/target")
+    suggest.proposed_action = .SuggestOnly
+    let delete = cand("delete", "/home/u/code/d/target")
+    delete.proposed_action = .DeletePermanent
+    let blocked = cand("blocked", "/home/u/code/b/target")
+    blocked.blocked_reason = .Some("git_dirty: uncommitted work")
+    let hardlink = cand("hard", "/home/u/code/h/blob.bin")
+    hardlink.kind = .File
+    hardlink.nlink = 2u64
+    let outside = cand("outside", "/home/u/elsewhere/target")
+    let system = cand("system", "/usr/lib/thing")
+    system.root_path = "/usr"
+    let parent = cand("parent", "/home/u/code/p/target")
+    let child = cand("child", "/home/u/code/p/target/debug/blob.bin")
+    child.kind = .File
+    child.nlink = 1u64
+    let unwanted = cand("unwanted", "/home/u/code/u/target")
+    let identity = cand("noid", "/home/u/code/n/target")
+    identity.ino = 0u64
+    let cands: Vec<bloodspace.core.Candidate> = [
+        protected_item, risky, suggest, delete, blocked, hardlink, outside, system, child, parent, unwanted, identity,
+    ]
+    let req = request("conservative")
+    req.exclude_ids = ["unwanted"]
+    let plan = build_plan(req, cands, config(), "/home/u", 1000i64)?
+
+    assert plan.items.len() == 1u64
+    assert included(plan, "parent")
+    assert excluded_reason(plan, "ssh").starts_with("credential_store")
+    assert excluded_reason(plan, "system").starts_with("system_path")
+    assert excluded_reason(plan, "risky").starts_with("risk_exceeds_profile")
+    assert excluded_reason(plan, "suggest").starts_with("suggestion_only")
+    assert excluded_reason(plan, "delete").starts_with("action_not_allowed")
+    assert excluded_reason(plan, "blocked").starts_with("git_dirty")
+    assert excluded_reason(plan, "hard").starts_with("hard_linked_target")
+    assert excluded_reason(plan, "outside").starts_with("outside_authorized_root")
+    assert excluded_reason(plan, "child").starts_with("overlapping_target")
+    assert excluded_reason(plan, "unwanted").starts_with("user_excluded")
+    assert excluded_reason(plan, "noid").starts_with("missing_identity")
+    assert verify_plan_integrity(plan)
+}
+
+test "planner never takes a protected or excluded descendant with a directory" {
+    let parent = cand("parent", "/home/u/code/p/target")
+    let keep = cand("keep", "/home/u/code/p/target/keep")
+    let cands: Vec<bloodspace.core.Candidate> = [parent, keep]
+    let req = request("conservative")
+    req.exclude_ids = ["keep"]
+    let plan = build_plan(req, cands, config(), "/home/u", 1000i64)?
+    assert plan.items.is_empty()
+    assert plan.status is .Blocked
+    assert excluded_reason(plan, "parent").starts_with("contains_user_excluded")
+
+    let cfg = config()
+    cfg.protected.paths = ["~/code/p/target/keep"]
+    let only: Vec<bloodspace.core.Candidate> = [cand("parent", "/home/u/code/p/target")]
+    let guarded = build_plan(request("conservative"), only, cfg, "/home/u", 1000i64)?
+    assert guarded.items.is_empty()
+    assert excluded_reason(guarded, "parent").starts_with("contains_protected_path")
+}
+
+priv fn dup(id: str, path: str, keeper: str) -> bloodspace.core.Candidate {
+    let c = cand(id, path)
+    c.detector = "duplicates"
+    c.kind = .File
+    c.nlink = 1u64
+    c.reason = bloodspace.detect.duplicate_reason(keeper)
+    c
+}
+
+test "planner always preserves a duplicate keeper" {
+    // Contradictory input: each file claims the other is the keeper.
+    let a = "/home/u/code/a.bin"
+    let b = "/home/u/code/b.bin"
+    let cands: Vec<bloodspace.core.Candidate> = [dup("a", a, b), dup("b", b, a)]
+    let plan = build_plan(request("conservative"), cands, config(), "/home/u", 1000i64)?
+    assert plan.items.len() == 1u64
+
+    // The keeper lives inside a directory that is also being removed.
+    let dir = cand("dir", "/home/u/code/p/target")
+    let inside: Vec<bloodspace.core.Candidate> = [dir, dup("copy", "/home/u/code/copy.bin", "/home/u/code/p/target/orig.bin")]
+    let second = build_plan(request("conservative"), inside, config(), "/home/u", 1000i64)?
+    assert included(second, "dir")
+    assert excluded_reason(second, "copy").starts_with("keeper_not_preserved")
+
+    let unknown = dup("u", "/home/u/code/u.bin", "x")
+    unknown.reason = "a duplicate"
+    let lone: Vec<bloodspace.core.Candidate> = [unknown]
+    let third = build_plan(request("conservative"), lone, config(), "/home/u", 1000i64)?
+    assert third.items.is_empty()
+}
+
+test "planner honors targets and selection and rejects unknown profiles" {
+    let small = cand("small", "/home/u/code/s/target")
+    small.allocated_bytes = 10u64
+    let large = cand("large", "/home/u/code/l/target")
+    large.allocated_bytes = 5000u64
+    let cands: Vec<bloodspace.core.Candidate> = [small, large]
+    let req = request("conservative")
+    req.target_bytes = .Some(100u64)
+    let plan = build_plan(req, cands, config(), "/home/u", 1000i64)?
+    assert included(plan, "large")
+    assert excluded_reason(plan, "small").starts_with("target_reached")
+
+    let only = request("conservative")
+    only.include_ids = ["small"]
+    let chosen = build_plan(only, cands, config(), "/home/u", 1000i64)?
+    assert included(chosen, "small")
+    assert excluded_reason(chosen, "large").starts_with("not_selected")
+
+    let unknown = try build_plan(request("yolo"), cands, config(), "/home/u", 1000i64)
+    let code = match unknown {
+        .Ok(_) => "ok",
+        .Err(e) => e.code(),
+    }
+    assert code == "invalid_input"
+}

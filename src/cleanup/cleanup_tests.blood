@@ -1,0 +1,695 @@
+namespace bloodspace.cleanup
+
+// Destructive-path tests. Every target, state directory and Trash directory is
+// inside a TempDir that stands in for a home directory.
+
+priv fn context(home: str) -> ExecuteContext {
+    let cfg = bloodspace.detect.fixture_config()
+    cfg.profiles.push(bloodspace.config.ProfileConfig {
+        name: "purge", allowed_actions: [.DeletePermanent], max_risk: .HighRisk, plan_ttl_seconds: 900u64,
+    })
+    ExecuteContext {
+        state_dir: "${home}/.local/state/bloodspace",
+        trash_dir: "${home}/.local/share/Trash",
+        home_dir: home.clone(),
+        config: cfg,
+        auth_secret: [7u8; 32],
+    }
+}
+
+/// A candidate carrying the live identity of `path`, as a fresh scan would.
+priv fn candidate(path: str, root: str) -> bloodspace.core.Candidate needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = bloodspace.detect.fixture_inventory_of(path)?
+    let logical: u64 = 0u64
+    for i in 0u64..entries.len() {
+        if entries[i].kind is .File {
+            logical += entries[i].logical_bytes
+        }
+    }
+    bloodspace.core.Candidate {
+        id: "c_${path}",
+        detector: "large_old_files",
+        path: path.clone(),
+        raw_path: std.bytes.of_str(path),
+        root_path: root.clone(),
+        dev: entries[0u64].dev,
+        ino: entries[0u64].ino,
+        kind: entries[0u64].kind,
+        logical_bytes: logical,
+        allocated_bytes: logical,
+        mtime_ns: entries[0u64].mtime_ns,
+        ctime_ns: entries[0u64].ctime_ns,
+        nlink: entries[0u64].nlink,
+        risk: .Review,
+        proposed_action: .Trash,
+        reversibility: .TrashRecoverable,
+    }
+}
+
+priv fn plan_of(
+    cands: [bloodspace.core.Candidate],
+    profile: str,
+    ctx: ExecuteContext,
+    now_ns: i64,
+) -> bloodspace.core.CleanupPlan fails { bloodspace.core.AppError } {
+    let req = bloodspace.plan.PlanRequest { snapshot_id: "s1", profile_name: profile.clone() }
+    bloodspace.plan.build_plan(req, cands, ctx.config, ctx.home_dir, now_ns)?
+}
+
+priv fn outcome(r: Result<bloodspace.core.OperationRecord, bloodspace.core.AppError>) -> str {
+    match r {
+        .Ok(op) => op.status.clone(),
+        .Err(e) => e.code(),
+    }
+}
+
+priv fn approve(
+    plan: bloodspace.core.CleanupPlan,
+    ctx: ExecuteContext,
+    now_ns: i64,
+) -> bloodspace.core.AuthToken fails { bloodspace.core.AppError } {
+    issue_authorization(plan, "test-terminal", now_ns, ctx.auth_secret)?
+}
+
+priv fn read(path: str) -> str needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => "<missing>",
+        std.Malformed { .. } => "<binary>",
+    }
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.lstat(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn now() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns
+}
+
+/// Timestamps have coarse granularity; wait so a later change is observable.
+priv fn tick() needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(20))
+}
+
+test "apply refuses missing, revoked, expired, drifted and forged authorization" {
+    provide { std.sys.Host, std.os.Libc, bloodspace.platform.linux.LinuxSys } {
+        let tmp = std.test.TempDir.with_prefix("bs-auth-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let home = "${tmp.path()}/home"
+        let target = "${home}/work/old.bin"
+        bloodspace.detect.fixture_write(target, "payload")?
+        let ctx = context(home)
+        let t0 = now()
+        let cands: Vec<bloodspace.core.Candidate> = [candidate(target, "${home}/work")?]
+        let plan = plan_of(cands, "conservative", ctx, t0)?
+        let token = approve(plan, ctx, t0)?
+
+        assert outcome(try apply_plan(plan, .None, ctx, t0)) == "authorization_required"
+
+        let flagged = token.clone()
+        flagged.revoked = true
+        assert outcome(try apply_plan(plan, .Some(flagged), ctx, t0)) == "authorization_required"
+
+        let later = t0 + 1000000000000i64
+        assert outcome(try apply_plan(plan, .Some(token.clone()), ctx, later)) == "stale_plan"
+
+        let short = token.clone()
+        short.expires_at_ns = t0
+        assert outcome(try apply_plan(plan, .Some(short), ctx, t0)) == "stale_plan"
+
+        let longer = token.clone()
+        longer.issued_at_ns = t0 - 5i64
+        assert outcome(try apply_plan(plan, .Some(longer), ctx, t0)) == "authorization_required"
+
+        let drifted = context(home)
+        drifted.config.fingerprint = "fixture-config-2"
+        assert outcome(try apply_plan(plan, .Some(token.clone()), drifted, t0)) == "stale_plan"
+
+        let bad_digest = plan.clone()
+        bad_digest.plan_digest = bloodspace.core.sha256_hex("forged")
+        assert outcome(try apply_plan(bad_digest, .Some(token.clone()), ctx, t0)) == "stale_plan"
+
+        // Tampered and re-sealed: the old approval no longer matches.
+        let resealed = plan.clone()
+        resealed.items[0u64].reason = "something else"
+        assert outcome(try apply_plan(resealed, .Some(token.clone()), ctx, t0)) == "stale_plan"
+        resealed.plan_digest = bloodspace.plan.compute_plan_digest(resealed)
+        assert outcome(try apply_plan(resealed, .Some(token.clone()), ctx, t0)) == "stale_plan"
+
+        let other_key = issue_authorization(plan, "test-terminal", t0, [8u8; 32])?
+        assert outcome(try apply_plan(plan, .Some(other_key), ctx, t0)) == "authorization_required"
+
+        let refused_tampered = try issue_authorization(bad_digest, "test-terminal", t0, ctx.auth_secret)
+        assert refused_tampered.is_err()
+        let refused_expired = try issue_authorization(plan, "test-terminal", later, ctx.auth_secret)
+        assert refused_expired.is_err()
+        let empty: Vec<bloodspace.core.Candidate> = []
+        let nothing = plan_of(empty, "conservative", ctx, t0)?
+        assert (try issue_authorization(nothing, "test-terminal", t0, ctx.auth_secret)).is_err()
+        assert (try issue_authorization(plan, "a|b", t0, ctx.auth_secret)).is_err()
+
+        revoke_authorization(ctx.state_dir, token.token_id)?
+        assert outcome(try apply_plan(plan, .Some(token.clone()), ctx, t0)) == "authorization_required"
+        assert read(target) == "payload"
+        assert !exists("${ctx.trash_dir}/files/old.bin")
+    }
+}
+
+test "authorization key is private and stable" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bs-key-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let state = "${tmp.path()}/state"
+        let first = load_or_create_auth_secret(state)?
+        let second = load_or_create_auth_secret(state)?
+        for i in 0u64..32u64 {
+            assert first[i] == second[i]
+        }
+        let st = std.sys.Fs.lstat("${state}/auth.key")?
+        assert (st.mode & 511u16) == 384u16
+    }
+}
+
+test "changed files, swapped inodes and changed directory contents are refused" {
+    provide { std.sys.Host, std.os.Libc, bloodspace.platform.linux.LinuxSys } {
+        let tmp = std.test.TempDir.with_prefix("bs-stale-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let home = "${tmp.path()}/home"
+        let work = "${home}/work"
+        let edited = "${work}/edited.bin"
+        let swapped = "${work}/swapped.bin"
+        let tree = "${work}/tree"
+        bloodspace.detect.fixture_write(edited, "before")?
+        bloodspace.detect.fixture_write(swapped, "same")?
+        bloodspace.detect.fixture_write("${tree}/a/b/file.bin", "x")?
+        let ctx = context(home)
+        tick()
+        let t0 = now()
+
+        let c1: Vec<bloodspace.core.Candidate> = [candidate(edited, work)?]
+        let p1 = plan_of(c1, "conservative", ctx, t0)?
+        let c2: Vec<bloodspace.core.Candidate> = [candidate(swapped, work)?]
+        let p2 = plan_of(c2, "conservative", ctx, t0)?
+        let c3: Vec<bloodspace.core.Candidate> = [candidate(tree, work)?]
+        let p3 = plan_of(c3, "conservative", ctx, t0)?
+        tick()
+
+        bloodspace.detect.fixture_write(edited, "after the plan")?
+        bloodspace.detect.fixture_write("${work}/replacement", "same")?
+        std.sys.Fs.rename("${work}/replacement", swapped)?
+        // Deep change: the top directory's own timestamps do not move.
+        bloodspace.detect.fixture_write("${tree}/a/b/new-notes.bin", "keep me")?
+
+        let size_reason = revalidate_item(p3.items[0u64], ctx.config.protected.paths, home) ?? ""
+        assert size_reason.contains("directory contents changed")
+
+        assert outcome(try apply_plan(p1, .Some(approve(p1, ctx, t0)?), ctx, t0)) == "stale_plan"
+        assert outcome(try apply_plan(p2, .Some(approve(p2, ctx, t0)?), ctx, t0)) == "stale_plan"
+        assert outcome(try apply_plan(p3, .Some(approve(p3, ctx, t0)?), ctx, t0)) == "stale_plan"
+        assert read(edited) == "after the plan"
+        assert read(swapped) == "same"
+        assert read("${tree}/a/b/new-notes.bin") == "keep me"
+
+        // Same size, same names: only the descendant timestamps reveal it.
+        let quiet = "${work}/quiet"
+        bloodspace.detect.fixture_write("${quiet}/a/data.bin", "AAAA")?
+        tick()
+        let t1 = now()
+        let c4: Vec<bloodspace.core.Candidate> = [candidate(quiet, work)?]
+        let p4 = plan_of(c4, "conservative", ctx, t1)?
+        tick()
+        bloodspace.detect.fixture_write("${quiet}/a/data.bin", "BBBB")?
+        assert outcome(try apply_plan(p4, .Some(approve(p4, ctx, t1)?), ctx, t1)) == "stale_plan"
+        assert read("${quiet}/a/data.bin") == "BBBB"
+    }
+}
+
+test "symlink swaps of the target or a parent are blocked" {
+    provide { std.sys.Host, std.os.Libc, bloodspace.platform.linux.LinuxSys } {
+        let tmp = std.test.TempDir.with_prefix("bs-link-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let home = "${tmp.path()}/home"
+        let work = "${home}/work"
+        let target = "${work}/victim.bin"
+        let nested = "${work}/sub/nested.bin"
+        let good = "${work}/good.bin"
+        let outside = "${tmp.path()}/outside"
+        bloodspace.detect.fixture_write(target, "disposable")?
+        bloodspace.detect.fixture_write(nested, "disposable")?
+        bloodspace.detect.fixture_write(good, "disposable")?
+        bloodspace.detect.fixture_write("${outside}/precious.bin", "precious")?
+        bloodspace.detect.fixture_write("${outside}/nested.bin", "precious too")?
+        let ctx = context(home)
+        tick()
+        let t0 = now()
+        let cands: Vec<bloodspace.core.Candidate> = [candidate(target, work)?, candidate(nested, work)?, candidate(good, work)?]
+        let plan = plan_of(cands, "conservative", ctx, t0)?
+        assert plan.items.len() == 3u64
+
+        std.sys.Fs.remove(target)?
+        std.sys.Fs.symlink("${outside}/precious.bin", target)?
+        std.sys.Fs.rename("${work}/sub", "${work}/sub-moved")?
+        std.sys.Fs.symlink(outside, "${work}/sub")?
+
+        for i in 0u64..plan.items.len() {
+            if plan.items[i].path != good {
+                assert revalidate_item(plan.items[i], ctx.config.protected.paths, home).is_some()
+            }
+        }
+        let op = apply_plan(plan, .Some(approve(plan, ctx, t0)?), ctx, t0)?
+        assert op.status == "partial"
+        assert op.items_succeeded == 1u64
+        assert op.items_skipped == 2u64
+        assert read("${outside}/precious.bin") == "precious"
+        assert read("${outside}/nested.bin") == "precious too"
+        assert exists(target)
+        assert !exists(good)
+    }
+}
+
+test "a parent swapped for a symlink to the same files is still refused" {
+    provide { std.sys.Host, std.os.Libc, bloodspace.platform.linux.LinuxSys } {
+        let tmp = std.test.TempDir.with_prefix("bs-alias-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let home = "${tmp.path()}/home"
+        let work = "${home}/work"
+        let nested = "${work}/sub/nested.bin"
+        bloodspace.detect.fixture_write(nested, "disposable")?
+        let ctx = context(home)
+        tick()
+        let t0 = now()
+        let cands: Vec<bloodspace.core.Candidate> = [candidate(nested, work)?]
+        let plan = plan_of(cands, "conservative", ctx, t0)?
+
+        // Same inode and timestamps, reachable only through a link that stays
+        // beneath the root.
+        std.sys.Fs.rename("${work}/sub", "${work}/sub-moved")?
+        std.sys.Fs.symlink("sub-moved", "${work}/sub")?
+
+        assert outcome(try apply_plan(plan, .Some(approve(plan, ctx, t0)?), ctx, t0)) == "stale_plan"
+        assert read("${work}/sub-moved/nested.bin") == "disposable"
+    }
+}
+
+test "a symlinked authorized root is refused" {
+    provide { std.sys.Host, std.os.Libc, bloodspace.platform.linux.LinuxSys } {
+        let tmp = std.test.TempDir.with_prefix("bs-root-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let home = "${tmp.path()}/home"
+        bloodspace.detect.fixture_write("${home}/real/file.bin", "data")?
+        std.sys.Fs.symlink("${home}/real", "${home}/alias")?
+        let ctx = context(home)
+        let t0 = now()
+        let c = candidate("${home}/real/file.bin", "${home}/real")?
+        c.path = "${home}/alias/file.bin"
+        c.raw_path = std.bytes.of_str(c.path)
+        c.root_path = "${home}/alias"
+        let cands: Vec<bloodspace.core.Candidate> = [c]
+        let plan = plan_of(cands, "conservative", ctx, t0)?
+        assert outcome(try apply_plan(plan, .Some(approve(plan, ctx, t0)?), ctx, t0)) == "stale_plan"
+        assert read("${home}/real/file.bin") == "data"
+    }
+}
+
+test "executor enforces hard protections even for a sealed and approved plan" {
+    provide { std.sys.Host, std.os.Libc, bloodspace.platform.linux.LinuxSys } {
+        let tmp = std.test.TempDir.with_prefix("bs-hard-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let home = "${tmp.path()}/home"
+        let key = "${home}/.ssh/id_ed25519"
+        let decoy = "${home}/work/decoy.bin"
+        let kept = "${home}/work/keepdir/kept.bin"
+        bloodspace.detect.fixture_write(key, "secret")?
+        bloodspace.detect.fixture_write(decoy, "decoy!")?
+        bloodspace.detect.fixture_write(kept, "kept")?
+        let ctx = context(home)
+        tick()
+        let t0 = now()
+        let cands: Vec<bloodspace.core.Candidate> = [candidate(decoy, "${home}/work")?]
+        let plan = plan_of(cands, "conservative", ctx, t0)?
+
+        // Forge a plan that points at a credential and reseal it.
+        let real = candidate(key, "${home}/.ssh")?
+        let forged = plan.clone()
+        forged.items[0u64].path = key.clone()
+        forged.items[0u64].raw_path = std.bytes.of_str(key)
+        forged.items[0u64].root_path = "${home}/.ssh"
+        forged.items[0u64].dev = real.dev
+        forged.items[0u64].ino = real.ino
+        forged.items[0u64].mtime_ns = real.mtime_ns
+        forged.items[0u64].ctime_ns = real.ctime_ns
+        forged.items[0u64].logical_bytes = real.logical_bytes
+        forged.plan_digest = bloodspace.plan.compute_plan_digest(forged)
+        assert outcome(try apply_plan(forged, .Some(approve(forged, ctx, t0)?), ctx, t0)) == "stale_plan"
+        assert read(key) == "secret"
+
+        // Sources and lockfiles have no protected identity on disk: only the
+        // static policy stands between a forged plan and these files.
+        let names: Vec<str> = ["main.rs", "Cargo.lock"]
+        for name in names {
+            let path = "${home}/work/${name}"
+            bloodspace.detect.fixture_write(path, "do not remove")?
+            let c = candidate(path, "${home}/work")?
+            let sealed = plan.clone()
+            sealed.items[0u64].path = path.clone()
+            sealed.items[0u64].raw_path = std.bytes.of_str(path)
+            sealed.items[0u64].dev = c.dev
+            sealed.items[0u64].ino = c.ino
+            sealed.items[0u64].mtime_ns = c.mtime_ns
+            sealed.items[0u64].ctime_ns = c.ctime_ns
+            sealed.items[0u64].logical_bytes = c.logical_bytes
+            sealed.plan_digest = bloodspace.plan.compute_plan_digest(sealed)
+            assert outcome(try apply_plan(sealed, .Some(approve(sealed, ctx, t0)?), ctx, t0)) == "stale_plan"
+            assert read(path) == "do not remove"
+        }
+
+        // A protection added after planning still applies.
+        let dir: Vec<bloodspace.core.Candidate> = [candidate("${home}/work/keepdir", "${home}/work")?]
+        let dir_plan = plan_of(dir, "conservative", ctx, t0)?
+        let guarded = context(home)
+        guarded.config.protected.paths = ["~/work/keepdir/kept.bin"]
+        assert outcome(try apply_plan(dir_plan, .Some(approve(dir_plan, ctx, t0)?), guarded, t0)) == "stale_plan"
+        assert read(kept) == "kept"
+    }
+}
+
+test "read-only actions never touch the filesystem" {
+    provide { std.sys.Host, std.os.Libc, bloodspace.platform.linux.LinuxSys } {
+        let tmp = std.test.TempDir.with_prefix("bs-ro-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let home = "${tmp.path()}/home"
+        let target = "${home}/work/a.bin"
+        bloodspace.detect.fixture_write(target, "data")?
+        let ctx = context(home)
+        let t0 = now()
+        let cands: Vec<bloodspace.core.Candidate> = [candidate(target, "${home}/work")?]
+        let plan = plan_of(cands, "conservative", ctx, t0)?
+        let actions: Vec<bloodspace.core.ActionKind> = [.SuggestOnly, .Blocked, .ToolManaged, .DeletePermanent]
+        for a in actions {
+            let forged = plan.clone()
+            forged.items[0u64].action = a
+            forged.plan_digest = bloodspace.plan.compute_plan_digest(forged)
+            let op = apply_plan(forged, .Some(approve(forged, ctx, t0)?), ctx, t0)?
+            assert op.items_succeeded == 0u64
+            assert op.items_skipped == 1u64
+            assert op.status == "failed"
+            assert read(target) == "data"
+        }
+    }
+}
+
+test "trash apply writes trashinfo, journals, undoes and refuses restore collisions" {
+    provide { std.sys.Host, std.os.Libc, bloodspace.platform.linux.LinuxSys } {
+        let tmp = std.test.TempDir.with_prefix("bs-trash-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let home = "${tmp.path()}/home"
+        let work = "${home}/work"
+        let odd = "${work}/odd name %\n.bin"
+        let one = "${work}/x/same.bin"
+        let two = "${work}/y/same.bin"
+        let tree = "${work}/tree"
+        bloodspace.detect.fixture_write(odd, "odd")?
+        bloodspace.detect.fixture_write(one, "one")?
+        bloodspace.detect.fixture_write(two, "two")?
+        bloodspace.detect.fixture_write("${tree}/deep/f.bin", "tree")?
+        let ctx = context(home)
+        tick()
+        let t0 = now()
+        let cands: Vec<bloodspace.core.Candidate> = [
+            candidate(odd, work)?, candidate(one, work)?, candidate(two, work)?, candidate(tree, work)?,
+        ]
+        let plan = plan_of(cands, "conservative", ctx, t0)?
+        let op = apply_plan(plan, .Some(approve(plan, ctx, t0)?), ctx, t0)?
+        assert op.status == "completed"
+        assert op.items_succeeded == 4u64
+        assert op.trashed_bytes == 13u64
+        assert op.deleted_bytes == 0u64
+        assert op.observed_freed_delta_bytes.is_some()
+        assert !exists(odd) && !exists(one) && !exists(two) && !exists(tree)
+        assert exists("${ctx.trash_dir}/files/same.bin")
+        assert exists("${ctx.trash_dir}/files/same.bin.2")
+        let info = read("${ctx.trash_dir}/info/odd name %\n.bin.trashinfo")
+        assert info.starts_with("[Trash Info]\nPath=/")
+        assert info.contains("work/odd%20name%20%25%0A.bin\n")
+        assert info.contains("\nDeletionDate=")
+
+        // The same approval cannot act twice.
+        assert outcome(try apply_plan(plan, .Some(approve(plan, ctx, t0)?), ctx, t0)) == "stale_plan"
+
+        let loaded = load_operation(ctx.state_dir, op.operation_id)?
+        assert loaded == op
+
+        // Something new now lives at one original path: never overwrite it.
+        bloodspace.detect.fixture_write(one, "new work")?
+        let undo = undo_operation(loaded, now())?
+        assert undo.status == "partial"
+        assert undo.restored_count == 3u64
+        assert undo.failed_count == 1u64
+        assert read(one) == "new work"
+        assert read(two) == "two"
+        assert read(odd) == "odd"
+        assert read("${tree}/deep/f.bin") == "tree"
+        assert exists("${ctx.trash_dir}/files/same.bin") || exists("${ctx.trash_dir}/files/same.bin.2")
+        assert !exists("${ctx.trash_dir}/info/odd name %\n.bin.trashinfo")
+    }
+}
+
+test "permanent delete needs the profile, stays beneath the target and cannot be undone" {
+    provide { std.sys.Host, std.os.Libc, bloodspace.platform.linux.LinuxSys } {
+        let tmp = std.test.TempDir.with_prefix("bs-del-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let home = "${tmp.path()}/home"
+        let work = "${home}/work"
+        let tree = "${work}/tree"
+        let single = "${work}/single.bin"
+        let outside = "${tmp.path()}/outside/precious.bin"
+        bloodspace.detect.fixture_write(outside, "precious")?
+        bloodspace.detect.fixture_write("${tree}/a/b/c.bin", "c")?
+        bloodspace.detect.fixture_write(single, "s")?
+        std.sys.Fs.symlink("${tmp.path()}/outside", "${tree}/a/escape")?
+        std.sys.Fs.symlink(outside, "${tree}/file-link")?
+        let ctx = context(home)
+        tick()
+        let t0 = now()
+        let a = candidate(tree, work)?
+        a.proposed_action = .DeletePermanent
+        a.risk = .HighRisk
+        let b = candidate(single, work)?
+        b.proposed_action = .DeletePermanent
+        b.risk = .HighRisk
+        let cands: Vec<bloodspace.core.Candidate> = [a, b]
+        assert plan_of(cands, "conservative", ctx, t0)?.items.is_empty()
+
+        let plan = plan_of(cands, "purge", ctx, t0)?
+        assert plan.estimated_immediate_reclaim_bytes == 2u64
+        assert plan.estimated_trashed_bytes == 0u64
+        let op = apply_plan(plan, .Some(approve(plan, ctx, t0)?), ctx, t0)?
+        assert op.status == "completed"
+        assert op.deleted_bytes == 2u64
+        assert op.trashed_bytes == 0u64
+        assert !exists(tree) && !exists(single)
+        assert read(outside) == "precious"
+        assert std.sys.Fs.list(work)?.is_empty()
+
+        let undo = undo_operation(op, now())?
+        assert undo.restored_count == 0u64
+        assert undo.skipped_count == 2u64
+        let note = undo.items[0u64].message ?? ""
+        assert note.contains("cannot be undone")
+    }
+}
+
+priv fn duplicate_plan(
+    copy: str,
+    keeper: str,
+    root: str,
+    ctx: ExecuteContext,
+    t0: i64,
+) -> bloodspace.core.CleanupPlan needs { std.sys.Fs } fails { std.sys.IoError, bloodspace.core.AppError } {
+    let c = candidate(copy, root)?
+    c.detector = "duplicates"
+    c.reason = bloodspace.detect.duplicate_reason(keeper)
+    let cands: Vec<bloodspace.core.Candidate> = [c]
+    plan_of(cands, "conservative", ctx, t0)?
+}
+
+test "a duplicate is only removed while an identical keeper exists" {
+    provide { std.sys.Host, std.os.Libc, bloodspace.platform.linux.LinuxSys } {
+        let tmp = std.test.TempDir.with_prefix("bs-keep-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let home = "${tmp.path()}/home"
+        let work = "${home}/work"
+        let keeper = "${work}/keeper.bin"
+        let copy = "${work}/copy.bin"
+        bloodspace.detect.fixture_write(keeper, "identical")?
+        bloodspace.detect.fixture_write(copy, "identical")?
+        let ctx = context(home)
+        tick()
+        let t0 = now()
+        let plan = duplicate_plan(copy, keeper, work, ctx, t0)?
+        let token = approve(plan, ctx, t0)?
+
+        std.sys.Fs.remove(keeper)?
+        assert outcome(try apply_plan(plan, .Some(token.clone()), ctx, t0)) == "stale_plan"
+        bloodspace.detect.fixture_write(keeper, "different")?
+        assert outcome(try apply_plan(plan, .Some(token.clone()), ctx, t0)) == "stale_plan"
+        std.sys.Fs.remove(keeper)?
+        std.sys.Fs.symlink(copy, keeper)?
+        assert outcome(try apply_plan(plan, .Some(token.clone()), ctx, t0)) == "stale_plan"
+        assert read(copy) == "identical"
+
+        std.sys.Fs.remove(keeper)?
+        bloodspace.detect.fixture_write(keeper, "identical")?
+        let op = apply_plan(plan, .Some(token), ctx, t0)?
+        assert op.status == "completed"
+        assert !exists(copy)
+        assert read(keeper) == "identical"
+    }
+}
+
+test "work created after planning protects a project" {
+    provide { std.sys.Host, std.os.Libc, bloodspace.platform.linux.LinuxSys } {
+        let tmp = std.test.TempDir.with_prefix("bs-dirty-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let home = "${tmp.path()}/home"
+        let app = "${home}/code/app"
+        bloodspace.detect.fixture_write("${app}/package.json", "{}\n")?
+        bloodspace.detect.fixture_write("${app}/.gitignore", "node_modules/\n")?
+        bloodspace.detect.fixture_write("${app}/node_modules/dep/index.bin", "dep")?
+        bloodspace.detect.fixture_commit_all(app)
+        let ctx = context(home)
+        tick()
+        let t0 = now()
+        let c = candidate("${app}/node_modules", "${home}/code")?
+        c.detector = "node_dependencies"
+        let cands: Vec<bloodspace.core.Candidate> = [c]
+        let plan = plan_of(cands, "conservative", ctx, t0)?
+        let token = approve(plan, ctx, t0)?
+
+        bloodspace.detect.fixture_write("${app}/wip.txt", "uncommitted")?
+        assert outcome(try apply_plan(plan, .Some(token.clone()), ctx, t0)) == "stale_plan"
+        assert exists("${app}/node_modules/dep/index.bin")
+
+        std.sys.Fs.remove("${app}/wip.txt")?
+        let op = apply_plan(plan, .Some(token), ctx, t0)?
+        assert op.status == "completed"
+        assert !exists("${app}/node_modules")
+    }
+}
+
+priv fn executing(
+    path: str,
+    root: str,
+    trash: str,
+    action: bloodspace.core.ActionKind,
+) -> bloodspace.core.JournalItem needs { std.sys.Fs } fails { std.sys.IoError } {
+    let c = candidate(path, root)?
+    let name = bloodspace.detect.base_name(path)
+    bloodspace.core.JournalItem {
+        item_id: c.id.clone(),
+        path: path.clone(),
+        action: action,
+        state: .Executing,
+        dev: c.dev,
+        ino: c.ino,
+        logical_bytes: c.logical_bytes,
+        allocated_bytes: c.allocated_bytes,
+        trash_file_path: .Some("${trash}/files/${name}"),
+        trash_info_path: .Some("${trash}/info/${name}.trashinfo"),
+    }
+}
+
+test "crash recovery reconciles executing items without rerunning anything" {
+    provide { std.sys.Host, std.os.Libc, bloodspace.platform.linux.LinuxSys } {
+        let tmp = std.test.TempDir.with_prefix("bs-crash-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let home = "${tmp.path()}/home"
+        let work = "${home}/work"
+        let trash = "${home}/.local/share/Trash"
+        let moved = "${work}/moved.bin"
+        let still = "${work}/still.bin"
+        let lost = "${work}/lost.bin"
+        let planned = "${work}/planned.bin"
+        bloodspace.detect.fixture_write(moved, "moved")?
+        bloodspace.detect.fixture_write(still, "still")?
+        bloodspace.detect.fixture_write(lost, "lost")?
+        bloodspace.detect.fixture_write(planned, "planned")?
+        std.sys.Fs.make_dir_all("${trash}/files")?
+        std.sys.Fs.make_dir_all("${trash}/info")?
+        let items: Vec<bloodspace.core.JournalItem> = [
+            executing(moved, work, trash, .Trash)?,
+            executing(still, work, trash, .Trash)?,
+            executing(lost, work, trash, .Trash)?,
+            executing(still, work, trash, .DeletePermanent)?,
+            executing(planned, work, trash, .Trash)?,
+        ]
+        items[4u64].state = .Planned
+        let op = bloodspace.core.OperationRecord {
+            operation_id: "op_crashed", plan_id: "p_x", plan_digest: "d", items: items,
+        }
+        // Simulate where the process died.
+        std.sys.Fs.rename(moved, "${trash}/files/moved.bin")?
+        std.sys.Fs.remove(lost)?
+
+        let settled = reconcile_crashed_operation(op, 42i64)
+        assert settled.status == "reconciled"
+        assert settled.items[0u64].state is .Reconciled
+        assert settled.items[0u64].restorable
+        assert settled.items[1u64].state is .Reconciled
+        assert !settled.items[1u64].restorable
+        assert settled.items[2u64].state is .Reconciled
+        let unknown = settled.items[2u64].message ?? ""
+        assert unknown.contains("unknown")
+        assert settled.items[3u64].state is .Reconciled
+        assert settled.items[4u64].state is .Skipped
+        assert read(still) == "still"
+        assert read(planned) == "planned"
+
+        save_operation("${home}/.local/state/bloodspace", settled)?
+        let loaded = load_operation("${home}/.local/state/bloodspace", "op_crashed")?
+        let undo = undo_operation(loaded, 43i64)?
+        assert undo.restored_count == 1u64
+        assert read(moved) == "moved"
+        assert (try load_operation(home, "../etc")).is_err()
+    }
+}
+
+test "undo refuses a journal that points outside a Trash entry or into protected paths" {
+    provide { std.sys.Host, std.os.Libc, bloodspace.platform.linux.LinuxSys } {
+        let tmp = std.test.TempDir.with_prefix("bs-undo-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let home = "${tmp.path()}/home"
+        let work = "${home}/work"
+        let source = "${work}/source.bin"
+        bloodspace.detect.fixture_write(source, "attacker bytes")?
+        std.sys.Fs.make_dir_all("${home}/.ssh")?
+        let c = candidate(source, work)?
+        let outside_layout = bloodspace.core.JournalItem {
+            item_id: "1", path: "${work}/elsewhere.bin", state: .Trashed, restorable: true,
+            dev: c.dev, ino: c.ino,
+            trash_file_path: .Some(source.clone()), trash_info_path: .Some("${work}/source.bin.trashinfo"),
+        }
+        let trash = "${home}/.local/share/Trash"
+        bloodspace.detect.fixture_write("${trash}/files/planted", "attacker bytes")?
+        let p = candidate("${trash}/files/planted", trash)?
+        let into_ssh = bloodspace.core.JournalItem {
+            item_id: "2", path: "${home}/.ssh/authorized_keys", state: .Trashed, restorable: true,
+            dev: p.dev, ino: p.ino,
+            trash_file_path: .Some("${trash}/files/planted"), trash_info_path: .Some("${trash}/info/planted.trashinfo"),
+        }
+        let items: Vec<bloodspace.core.JournalItem> = [outside_layout, into_ssh]
+        let op = bloodspace.core.OperationRecord { operation_id: "op_forged", items: items }
+        let undo = undo_operation(op, 1i64)?
+        assert undo.restored_count == 0u64
+        assert undo.failed_count == 2u64
+        assert read(source) == "attacker bytes"
+        assert !exists("${home}/.ssh/authorized_keys")
+    }
+}

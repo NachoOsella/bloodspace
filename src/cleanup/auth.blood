@@ -1,0 +1,263 @@
+namespace bloodspace.cleanup
+
+priv const SECRET_FILE: str = "auth.key"
+priv const MODE_PRIVATE_DIR: u32 = 448u32
+priv const MODE_PRIVATE_FILE: u32 = 384u32
+
+/// Create `dir` (mode 0700) if missing and refuse anything that is not a real
+/// directory, or that other users may write to.
+priv fn ensure_private_dir(dir: str) needs { std.sys.Fs } fails { bloodspace.core.AppError } {
+    if bloodspace.detect.normalize_abs_path(dir).is_none() {
+        fail bloodspace.core.AppError.InvalidInput { message: "state directory must be a normalized absolute path" }
+    }
+    try {
+        std.sys.Fs.make_dir_all(bloodspace.detect.parent_dir(dir))?
+        try {
+            std.sys.Fs.create_dir_mode(dir, MODE_PRIVATE_DIR)?
+        } catch {
+            std.sys.IoError { kind: std.sys.IoKind.Exists, .. } => {},
+            _ => ?,
+        }
+        let st = std.sys.Fs.lstat(dir)?
+        if !(st.kind is .Dir) || (st.mode & 18u16) != 0u16 {
+            fail bloodspace.core.AppError.Denied { message: "state directory is not a private directory" }
+        }
+    } catch {
+        std.sys.IoError { .. } => fail bloodspace.core.AppError.Io { message: "cannot prepare the private state directory" },
+        e => fail e,
+    }
+}
+
+priv fn read_secret(path: str) -> [u8; 32] needs { std.sys.Fs } fails { bloodspace.core.AppError } {
+    let text: str = try {
+        let st = std.sys.Fs.lstat(path)?
+        if !(st.kind is .File) || (st.mode & 63u16) != 0u16 {
+            fail bloodspace.core.AppError.Denied { message: "authorization key has unsafe type or permissions" }
+        }
+        let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 128u64)?
+        std.text.from_utf8_slice(raw.view_of())?.trim()
+    } catch {
+        std.sys.IoError { .. } => fail bloodspace.core.AppError.Io { message: "cannot read the authorization key" },
+        std.Malformed { .. } => fail bloodspace.core.AppError.Denied { message: "authorization key is corrupt" },
+        e => fail e,
+    }
+    if text.len() != 64u64 {
+        fail bloodspace.core.AppError.Denied { message: "authorization key is corrupt" }
+    }
+    let decoded = std.bytes.Bytes.new()
+    try {
+        let _ = decoded.push_hex_decoded(text)?
+    } catch {
+        std.Malformed { .. } => fail bloodspace.core.AppError.Denied { message: "authorization key is corrupt" },
+    }
+    if decoded.len() != 32u64 {
+        fail bloodspace.core.AppError.Denied { message: "authorization key is corrupt" }
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let view = decoded.view_of()
+    for i in 0u64..32u64 {
+        out[i] = view[i]
+    }
+    out
+}
+
+priv fn write_new_private(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.CreateNew, MODE_PRIVATE_FILE)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, content)?
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+/// Load the per-user HMAC key from `state_dir`, creating it (mode 0600) on
+/// first use. The key is published with a non-replacing link so concurrent
+/// creators converge on one value.
+///
+/// The trust boundary is the user account: any process able to read this file
+/// can authorize plans. Interfaces must only call `issue_authorization` from a
+/// trusted approval channel.
+pub fn load_or_create_auth_secret(state_dir: str) -> [u8; 32] needs { std.sys.Fs, std.sys.Random } fails { bloodspace.core.AppError } {
+    ensure_private_dir(state_dir)?
+    let path = "${state_dir}/${SECRET_FILE}"
+    let present: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => fail bloodspace.core.AppError.Io { message: "cannot inspect the authorization key" },
+    }
+    if !present {
+        let random: Vec<u8> = try {
+            std.sys.Random.bytes(40u64)?
+        } catch {
+            std.os.Errno { .. } => fail bloodspace.core.AppError.Io { message: "system randomness is unavailable" },
+        }
+        let view = random.view_of()
+        let key_hex = bloodspace.core.bytes_to_hex(view[0u64..32u64])
+        let suffix = bloodspace.core.bytes_to_hex(view[32u64..40u64])
+        let tmp = "${path}.tmp-${suffix}"
+        try {
+            write_new_private(tmp, "${key_hex}\n")?
+            defer remove_quiet(tmp)
+            try {
+                std.sys.Fs.link_os(std.path.OsPath.from_str(tmp), std.path.OsPath.from_str(path))?
+            } catch {
+                std.sys.IoError { kind: std.sys.IoKind.Exists, .. } => {},
+                _ => ?,
+            }
+        } catch {
+            std.sys.IoError { .. } => fail bloodspace.core.AppError.Io { message: "cannot create the authorization key" },
+        }
+    }
+    read_secret(path)?
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(path)
+}
+
+priv fn is_safe_field(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c == '|' || c < 32u8 || c == 127u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn sign_token(t: bloodspace.core.AuthToken, secret: [u8; 32]) -> str {
+    let message = "${t.token_id}|${t.plan_id}|${t.plan_digest}|${t.config_digest}|${t.issued_at_ns}|${t.expires_at_ns}|${t.channel}"
+    let mac = std.crypto.hmac_sha256(secret, message)
+    bloodspace.core.bytes_to_hex(mac)
+}
+
+/// Sign an approval bound to exactly this plan digest, configuration and
+/// expiry. Refuses tampered, expired, empty or blocked plans.
+pub fn issue_authorization(
+    plan: bloodspace.core.CleanupPlan,
+    channel: str,
+    now_ns: i64,
+    secret: [u8; 32],
+) -> bloodspace.core.AuthToken fails { bloodspace.core.AppError } {
+    if channel.is_empty() || channel.len() > 64u64 || !is_safe_field(channel) {
+        fail bloodspace.core.AppError.InvalidInput { message: "authorization channel must be 1..64 printable characters without '|'" }
+    }
+    if !bloodspace.plan.verify_plan_integrity(plan) {
+        fail bloodspace.core.AppError.StalePlan { message: "plan digest does not match its contents" }
+    }
+    if now_ns >= plan.expires_at_ns || now_ns < plan.created_at_ns {
+        fail bloodspace.core.AppError.StalePlan { message: "plan is expired or not yet valid" }
+    }
+    if !(plan.status is .Ready) || plan.items.is_empty() {
+        fail bloodspace.core.AppError.Blocked { message: "plan has nothing that can be authorized" }
+    }
+    for i in 0u64..plan.items.len() {
+        if plan.items[i].excluded || plan.items[i].blocked_reason.is_some() {
+            fail bloodspace.core.AppError.Blocked { message: "plan contains blocked items" }
+        }
+    }
+    if !is_safe_field(plan.plan_id) || !is_safe_field(plan.config_digest) {
+        fail bloodspace.core.AppError.InvalidInput { message: "plan identifiers contain reserved characters" }
+    }
+    let id_digest = bloodspace.core.sha256_hex("${plan.plan_digest}|${now_ns}|${channel}")
+    let short = id_digest[0u64..24u64].clone()
+    let token = bloodspace.core.AuthToken {
+        token_id: "t_${short}",
+        plan_id: plan.plan_id.clone(),
+        plan_digest: plan.plan_digest.clone(),
+        config_digest: plan.config_digest.clone(),
+        issued_at_ns: now_ns,
+        expires_at_ns: plan.expires_at_ns,
+        channel: channel.clone(),
+    }
+    token.signature = sign_token(token, secret)
+    token
+}
+
+priv fn check_token(
+    plan: bloodspace.core.CleanupPlan,
+    t: bloodspace.core.AuthToken,
+    current_config_digest: str,
+    now_ns: i64,
+    secret: [u8; 32],
+) fails { bloodspace.core.AppError } {
+    if t.revoked {
+        fail bloodspace.core.AppError.AuthRequired { message: "authorization was revoked" }
+    }
+    if !bloodspace.plan.verify_plan_integrity(plan) {
+        fail bloodspace.core.AppError.StalePlan { message: "plan digest does not match its contents" }
+    }
+    if now_ns >= plan.expires_at_ns {
+        fail bloodspace.core.AppError.StalePlan { message: "plan has expired" }
+    }
+    if now_ns >= t.expires_at_ns {
+        fail bloodspace.core.AppError.StalePlan { message: "authorization has expired" }
+    }
+    if t.plan_id != plan.plan_id || t.plan_digest != plan.plan_digest {
+        fail bloodspace.core.AppError.StalePlan { message: "authorization is for a different plan" }
+    }
+    if current_config_digest != plan.config_digest || t.config_digest != plan.config_digest {
+        fail bloodspace.core.AppError.StalePlan { message: "configuration changed since the plan was authorized" }
+    }
+    let fields_safe = is_safe_field(t.token_id) && is_safe_field(t.plan_id) && is_safe_field(t.channel) && is_safe_field(t.config_digest)
+    if !fields_safe || t.expires_at_ns > plan.expires_at_ns || t.issued_at_ns > now_ns {
+        fail bloodspace.core.AppError.AuthRequired { message: "authorization is malformed" }
+    }
+    if !std.crypto.ct_eq(sign_token(t, secret), t.signature) {
+        fail bloodspace.core.AppError.AuthRequired { message: "authorization signature is invalid" }
+    }
+}
+
+/// Verify an authorization immediately before execution.
+pub fn verify_authorization(
+    plan: bloodspace.core.CleanupPlan,
+    token: Option<bloodspace.core.AuthToken>,
+    current_config_digest: str,
+    now_ns: i64,
+    secret: [u8; 32],
+) fails { bloodspace.core.AppError } {
+    match token {
+        .Some(t) => check_token(plan, t, current_config_digest, now_ns, secret)?,
+        .None => fail bloodspace.core.AppError.AuthRequired { message: "no authorization was provided for this plan" },
+    }
+}
+
+priv fn is_safe_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 96u64 {
+        return false
+    }
+    for i in 0u64..id.len() {
+        let c = id.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Persist a revocation. `apply_plan` consults it, so flipping the `revoked`
+/// flag back on a saved token does not restore it.
+pub fn revoke_authorization(state_dir: str, token_id: str) needs { std.sys.Fs } fails { bloodspace.core.AppError } {
+    if !is_safe_id(token_id) {
+        fail bloodspace.core.AppError.InvalidInput { message: "invalid authorization identifier" }
+    }
+    ensure_private_dir(state_dir)?
+    let dir = "${state_dir}/revoked"
+    ensure_private_dir(dir)?
+    try {
+        std.sys.write_text("${dir}/${token_id}", "revoked\n")?
+    } catch {
+        std.sys.IoError { .. } => fail bloodspace.core.AppError.Io { message: "cannot record the revocation" },
+    }
+}
+
+/// Unreadable revocation state counts as revoked.
+pub fn is_authorization_revoked(state_dir: str, token_id: str) -> bool needs { std.sys.Fs } {
+    if !is_safe_id(token_id) {
+        return true
+    }
+    try {
+        std.sys.Fs.exists("${state_dir}/revoked/${token_id}")?
+    } catch {
+        std.sys.IoError { .. } => true,
+    }
+}

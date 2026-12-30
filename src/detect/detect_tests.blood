@@ -1,0 +1,516 @@
+namespace bloodspace.detect
+
+// Adversarial fixtures. Everything lives in a TempDir; no real user data.
+
+pub fn fixture_write(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(parent_dir(path))?
+    std.sys.write_text(path, content)?
+}
+
+/// Run a real git in an isolated environment to build repository fixtures.
+pub fn fixture_git(dir: str, args: Vec<str>) needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/git")
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.in_dir(mut cmd, dir)
+    cmd.env = .Some([
+        "HOME=${dir}", "PATH=/usr/bin:/bin", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null",
+        "GIT_AUTHOR_NAME=fixture", "GIT_AUTHOR_EMAIL=fixture@example.invalid",
+        "GIT_COMMITTER_NAME=fixture", "GIT_COMMITTER_EMAIL=fixture@example.invalid",
+    ])
+    let code = try {
+        let out = std.sys.run_bytes(cmd, 65536u64)?
+        match out.status {
+            .Code { code } => code,
+            _ => 255u8,
+        }
+    } catch {
+        std.sys.IoError { .. } => 254u8,
+    }
+    assert code == 0u8
+}
+
+pub fn fixture_commit_all(dir: str) needs { std.sys.Process } {
+    fixture_git(dir, ["init", "-q"])
+    fixture_git(dir, ["add", "-A"])
+    fixture_git(dir, ["commit", "-q", "-m", "fixture"])
+}
+
+priv fn fixture_entry(path: str) -> bloodspace.core.InventoryEntry needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.lstat(path)?
+    let kind: bloodspace.core.EntryKind = match st.kind {
+        .File => .File,
+        .Dir => .Dir,
+        .Symlink => .Symlink,
+        .Other => .Special,
+    }
+    bloodspace.core.InventoryEntry {
+        raw_path: std.bytes.of_str(path),
+        display_path: path.clone(),
+        name: base_name(path),
+        dev: st.dev,
+        ino: st.inode,
+        kind: kind,
+        logical_bytes: st.len,
+        allocated_bytes: .Some(st.len),
+        nlink: st.nlink,
+        mtime_ns: st.modified.ns,
+        ctime_ns: st.changed.ns,
+    }
+}
+
+priv fn fixture_walk(dir: str, mut out: Vec<bloodspace.core.InventoryEntry>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for child in std.sys.Fs.list(dir)? {
+        let path = "${dir}/${child.name}"
+        out.push(fixture_entry(path)?)
+        if child.kind is .Dir {
+            fixture_walk(path, mut out)?
+        }
+    }
+}
+
+/// Minimal stand-in for the scanner: a lossless-enough inventory of `root`.
+pub fn fixture_inventory(root: str) -> Vec<bloodspace.core.InventoryEntry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<bloodspace.core.InventoryEntry> = [fixture_entry(root)?]
+    fixture_walk(root, mut out)?
+    out
+}
+
+/// Like `fixture_inventory`, but `path` may also be a single file.
+pub fn fixture_inventory_of(path: str) -> Vec<bloodspace.core.InventoryEntry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let first = fixture_entry(path)?
+    if first.kind is .Dir {
+        return fixture_inventory(path)?
+    }
+    [first]
+}
+
+/// Default config with size floors removed so tiny fixtures qualify.
+pub fn fixture_config() -> bloodspace.config.Config {
+    let cfg = bloodspace.config.default_config()
+    cfg.fingerprint = "fixture-config-1"
+    let names: Vec<str> = [
+        "node_dependencies", "build_artifacts", "duplicates", "large_old_files",
+        "browser_app_caches", "ai_model_caches", "logs_coredumps",
+    ]
+    let rules: Vec<bloodspace.config.RuleConfig> = []
+    for n in names {
+        rules.push(bloodspace.config.RuleConfig { id: "rule_${n}", detector: n.clone(), project_inactive_days: 30u64 })
+    }
+    cfg.rules = rules
+    cfg
+}
+
+pub fn fixture_later(days: i64) -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns + days * 86400000000000i64
+}
+
+pub fn fixture_find(
+    candidates: [bloodspace.core.Candidate],
+    detector: str,
+    path: str,
+) -> Option<bloodspace.core.Candidate> {
+    for i in 0u64..candidates.len() {
+        if candidates[i].detector == detector && candidates[i].path == path {
+            return .Some(candidates[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn code_of(path: str, roots: [str], home: str) -> str {
+    let v = check_hard_protection(path, roots, home)
+    if v.is_protected {
+        v.reason_code.clone()
+    } else {
+        "allowed"
+    }
+}
+
+test "hard protections cover system, credentials, VCS, lockfiles and sources" {
+    let none: Vec<str> = []
+    let home = "/home/u"
+    assert code_of("/", none, home) == "filesystem_root"
+    let system: Vec<str> = ["/etc/passwd", "/usr/lib/x", "/var/lib/docker", "/var", "/proc/1", "/sys", "/dev/sda", "/run/x", "/opt/app", "/boot/vmlinuz", "/bin", "/lib64/x"]
+    for p in system {
+        assert code_of(p, none, home) == "system_path"
+    }
+    assert code_of("/home/u/.ssh/id_x", none, home) == "credential_store"
+    assert code_of("/data/backup/.gnupg/ring", none, home) == "credential_store"
+    assert code_of("/home/u/.config/gh/hosts", none, home) == "credential_store"
+    let secrets: Vec<str> = ["/home/u/p/.env", "/home/u/p/.env.local", "/home/u/p/server.PEM", "/home/u/p/a.key", "/home/u/p/id_rsa", "/home/u/p/id_ed25519", "/home/u/p/credentials.json"]
+    for p in secrets {
+        assert code_of(p, none, home) == "credential_file"
+    }
+    assert code_of("/home/u/p/.git", none, home) == "vcs_metadata"
+    assert code_of("/home/u/p/.git/objects/ab", none, home) == "vcs_metadata"
+    let locks: Vec<str> = ["package-lock.json", "yarn.lock", "pnpm-lock.yaml", "Cargo.lock", "package.lock", "poetry.lock", "go.sum", "Gemfile.lock", "composer.lock"]
+    for l in locks {
+        assert code_of("/home/u/p/${l}", none, home) == "lockfile"
+    }
+    assert code_of("/home/u/p/main.rs", none, home) == "source_or_manifest"
+    assert code_of("/home/u/p/app.tsx", none, home) == "source_or_manifest"
+    assert code_of("/home/u/p/package.json", none, home) == "source_or_manifest"
+    assert code_of("/home/u", none, home) == "home_directory"
+    assert code_of("/home", none, home) == "home_directory"
+    assert code_of("/home/u/.config", none, home) == "contains_credential_store"
+    assert code_of("/home/u/.local/share/Trash/files/x", none, home) == "application_state"
+    // Generated output and the Blood cache directory itself stay eligible.
+    assert code_of("/home/u/p/node_modules", none, home) == "allowed"
+    assert code_of("/home/u/p/.blood", none, home) == "allowed"
+    assert code_of("/home/u/p/blob.bin", none, home) == "allowed"
+}
+
+test "hard protections fail closed and respect user root boundaries" {
+    let home = "/home/u"
+    let roots: Vec<str> = ["~/Projects/active", "/data/keep/"]
+    assert code_of("/home/u/Projects/active", roots, home) == "user_protected"
+    assert code_of("/home/u/Projects/active/deep/er/blob.bin", roots, home) == "user_protected"
+    assert code_of("/data/keep/x", roots, home) == "user_protected"
+    assert code_of("/home/u/Projects/activex/blob.bin", roots, home) == "allowed"
+    assert code_of("/home/u/Projects", roots, home) == "contains_protected_path"
+    assert code_of("/data", roots, home) == "contains_protected_path"
+    let none: Vec<str> = []
+    assert code_of("relative/path", none, home) == "unverifiable_path"
+    assert code_of("/home/u/p/../.ssh", none, home) == "unverifiable_path"
+    assert code_of("/home//u/./.ssh", none, home) == "credential_store"
+    let globbed: Vec<str> = ["~/Projects/*/secret", "/data/keep[1]"]
+    assert code_of("/home/u/Projects/a/secret/blob.bin", globbed, home) == "user_protected"
+    assert code_of("/home/u/Projects/other.bin", globbed, home) == "user_protected"
+    assert code_of("/data/keep[1]/blob.bin", globbed, home) == "user_protected"
+    assert code_of("/home/u/elsewhere/blob.bin", globbed, home) == "allowed"
+    let bad: Vec<str> = ["relative/root"]
+    assert code_of("/home/u/p/blob.bin", bad, home) == "invalid_protected_root"
+}
+
+test "tool output parsers accept known shapes only" {
+    let pac = parse_paccache_summary("\n==> finished dry run: 42 candidates (disk space saved: 1.23 GiB)\n")
+    match pac {
+        .Some(s) => {
+            assert s.candidates == 42u64
+            assert s.bytes == 1320702443u64
+        },
+        .None => assert false,
+    }
+    assert parse_paccache_summary("==> no candidate packages found for pruning").is_some()
+    assert parse_paccache_summary("error: something else").is_none()
+    assert parse_tool_size("2.4GB") == .Some(2400000000u64)
+    assert parse_tool_size("0B") == .Some(0u64)
+    assert parse_tool_size("lots").is_none()
+    let docker = parse_docker_df("{\"Type\":\"Images\",\"Size\":\"2.4GB\",\"Reclaimable\":\"1.2GB (50%)\"}\n{\"Type\":\"Evil\",\"Size\":\"1B\",\"Reclaimable\":\"1B\"}\nnot json\n")
+    assert docker.len() == 1u64
+    assert docker[0u64].size_bytes == 2400000000u64
+    assert docker[0u64].reclaimable_bytes == 1200000000u64
+}
+
+test "tool probes run without a shell or inherited environment and fail quietly" {
+    provide { std.sys.Host } {
+        assert run_probe("/usr/bin/printf", ["%s", "$$HOME;x"]) == .Some("$$HOME;x")
+        let env = run_probe("/usr/bin/env", []) ?? ""
+        assert env.contains("LC_ALL=C")
+        assert !env.contains("HOME=")
+        assert run_probe("/usr/bin/false", []).is_none()
+        assert run_probe("/nonexistent/paccache", ["-dk3"]).is_none()
+    }
+}
+
+test "unknown detectors fail closed and rules explain themselves" {
+    provide { std.sys.Host } {
+        assert known_detectors().len() == 9u64
+        assert !is_known_detector("rm_rf_everything")
+        let cfg = fixture_config()
+        cfg.rules = [bloodspace.config.RuleConfig { id: "x", detector: "rm_rf_everything", action: .DeletePermanent }]
+        let entries: Vec<bloodspace.core.InventoryEntry> = []
+        let dups: Vec<bloodspace.core.DuplicateGroup> = []
+        let found = evaluate_detectors(entries, dups, cfg, "/home/u", 0i64, false)
+        assert found.len() == 1u64
+        assert found[0u64].risk is .Protected
+        assert found[0u64].proposed_action is .Blocked
+        assert found[0u64].blocked_reason.is_some()
+        let text = explain_rule(cfg.rules[0u64])
+        assert text.contains("UNKNOWN")
+        assert explain_rule(fixture_config().rules[0u64]).contains("limitations:")
+    }
+}
+
+test "git dirty guard detects untracked, modified and clean repositories" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bs-git-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = "${tmp.path()}/repo"
+        fixture_write("${repo}/a.txt", "one\n")?
+        let outside = check_git_repo_dirty(repo)
+        assert !outside.0
+        fixture_commit_all(repo)
+        let clean = check_git_repo_dirty(repo)
+        assert !clean.0
+        fixture_write("${repo}/untracked.txt", "new\n")?
+        let untracked = check_git_repo_dirty(repo)
+        assert untracked.0
+        std.sys.Fs.remove("${repo}/untracked.txt")?
+        fixture_write("${repo}/a.txt", "changed content\n")?
+        let modified = check_git_repo_dirty(repo)
+        assert modified.0
+        // Corrupt index: status is unavailable, so treat as dirty.
+        fixture_write("${repo}/.git/index", "garbage")?
+        let corrupt = check_git_repo_dirty(repo)
+        assert corrupt.0
+    }
+}
+
+test "node dependencies need a manifest, a clean repo, inactivity and a lockfile" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bs-node-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let home = "${tmp.path()}/home"
+        let app = "${home}/code/app"
+        fixture_write("${app}/package.json", "{}\n")?
+        fixture_write("${app}/package-lock.json", "{}\n")?
+        fixture_write("${app}/.gitignore", "node_modules/\n")?
+        fixture_write("${app}/node_modules/dep/index.js", "module.exports = 1\n")?
+        fixture_write("${app}/dist/bundle.bin", "committed output")?
+        fixture_write("${home}/code/loose/node_modules/x/y.bin", "no manifest")?
+        fixture_write("${home}/code/nolock/package.json", "{}\n")?
+        fixture_write("${home}/code/nolock/node_modules/z.bin", "z")?
+        fixture_write("${home}/code/nolock/node_modules/pkg/.npmrc", "published by the package")?
+        fixture_write("${home}/package.json", "{}\n")?
+        fixture_write("${home}/node_modules/w.bin", "w")?
+        fixture_write("${home}/code/vcs/package.json", "{}\n")?
+        fixture_write("${home}/code/vcs/node_modules/fork/.git/HEAD", "ref: refs/heads/main\n")?
+        fixture_commit_all(app)
+
+        let cfg = fixture_config()
+        let dups: Vec<bloodspace.core.DuplicateGroup> = []
+        let entries = fixture_inventory(home)?
+        let found = evaluate_detectors(entries, dups, cfg, home, fixture_later(60i64), false)
+
+        let eligible = fixture_find(found, "node_dependencies", "${app}/node_modules")
+        match eligible {
+            .Some(c) => {
+                assert c.blocked_reason.is_none()
+                assert c.risk is .Review
+                assert c.proposed_action is .Trash
+                assert c.logical_bytes == 19u64
+            },
+            .None => assert false,
+        }
+        match fixture_find(found, "node_dependencies", "${app}/dist") {
+            .Some(c) => {
+                let why = c.blocked_reason ?? ""
+                assert why.contains("git_tracked")
+                assert c.proposed_action is .Blocked
+            },
+            .None => assert false,
+        }
+        assert fixture_find(found, "node_dependencies", "${home}/code/loose/node_modules").is_none()
+        match fixture_find(found, "node_dependencies", "${home}/node_modules") {
+            .Some(c) => assert c.risk is .Protected,
+            .None => assert false,
+        }
+        match fixture_find(found, "node_dependencies", "${home}/code/nolock/node_modules") {
+            .Some(c) => assert c.risk is .HighRisk,
+            .None => assert false,
+        }
+        match fixture_find(found, "node_dependencies", "${home}/code/vcs/node_modules") {
+            .Some(c) => assert c.risk is .Protected,
+            .None => assert false,
+        }
+
+        // Recently modified projects are active resources.
+        let active = evaluate_detectors(entries, dups, cfg, home, fixture_later(1i64), false)
+        match fixture_find(active, "node_dependencies", "${app}/node_modules") {
+            .Some(c) => {
+                let why = c.blocked_reason ?? ""
+                assert why.contains("project_active")
+            },
+            .None => assert false,
+        }
+
+        // One uncommitted file protects the whole project.
+        fixture_write("${app}/wip.txt", "do not lose me\n")?
+        let dirty = evaluate_detectors(fixture_inventory(home)?, dups, cfg, home, fixture_later(60i64), false)
+        match fixture_find(dirty, "node_dependencies", "${app}/node_modules") {
+            .Some(c) => {
+                let why = c.blocked_reason ?? ""
+                assert why.contains("git_dirty")
+                assert c.risk is .Protected
+                assert c.proposed_action is .Blocked
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "build artifacts are blocked for dirty repositories" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bs-build-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let home = "${tmp.path()}/home"
+        let crate = "${home}/code/crate"
+        fixture_write("${crate}/Cargo.toml", "[package]\n")?
+        fixture_write("${crate}/.gitignore", "target/\n")?
+        fixture_write("${crate}/target/debug/app.bin", "binary")?
+        fixture_write("${home}/code/other/target/thing.bin", "no manifest")?
+        fixture_commit_all(crate)
+        let cfg = fixture_config()
+        let dups: Vec<bloodspace.core.DuplicateGroup> = []
+        let clean = evaluate_detectors(fixture_inventory(home)?, dups, cfg, home, fixture_later(60i64), false)
+        match fixture_find(clean, "build_artifacts", "${crate}/target") {
+            .Some(c) => {
+                assert c.blocked_reason.is_none()
+                assert c.proposed_action is .Trash
+            },
+            .None => assert false,
+        }
+        assert fixture_find(clean, "build_artifacts", "${home}/code/other/target").is_none()
+        fixture_write("${crate}/src/new.txt", "uncommitted")?
+        let dirty = evaluate_detectors(fixture_inventory(home)?, dups, cfg, home, fixture_later(60i64), false)
+        match fixture_find(dirty, "build_artifacts", "${crate}/target") {
+            .Some(c) => assert c.risk is .Protected,
+            .None => assert false,
+        }
+    }
+}
+
+priv fn member(path: str, entries: [bloodspace.core.InventoryEntry], keeper: bool) -> bloodspace.core.DuplicateMember {
+    for i in 0u64..entries.len() {
+        if entries[i].display_path == path {
+            return bloodspace.core.DuplicateMember {
+                path: path.clone(),
+                raw_path: std.bytes.of_str(path),
+                dev: entries[i].dev,
+                ino: entries[i].ino,
+                logical_bytes: entries[i].logical_bytes,
+                allocated_bytes: entries[i].logical_bytes,
+                nlink: entries[i].nlink,
+                mtime_ns: entries[i].mtime_ns,
+                is_keeper: keeper,
+            }
+        }
+    }
+    bloodspace.core.DuplicateMember { path: path.clone(), is_keeper: keeper }
+}
+
+test "duplicates never target the keeper or unverified groups" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bs-dup-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let home = "${tmp.path()}/home"
+        let keep = "${home}/media/keep.bin"
+        let copy = "${home}/media/copy.bin"
+        fixture_write(keep, "same-bytes")?
+        fixture_write(copy, "same-bytes")?
+        let entries = fixture_inventory(home)?
+        let cfg = fixture_config()
+        let good: Vec<bloodspace.core.DuplicateGroup> = [bloodspace.core.DuplicateGroup {
+            id: "g1", byte_verified: true, members: [member(keep, entries, true), member(copy, entries, false)],
+        }]
+        let found = evaluate_detectors(entries, good, cfg, home, fixture_later(60i64), false)
+        assert fixture_find(found, "duplicates", keep).is_none()
+        match fixture_find(found, "duplicates", copy) {
+            .Some(c) => {
+                assert c.blocked_reason.is_none()
+                assert duplicate_keeper_path(c.reason) == .Some(keep.clone())
+            },
+            .None => assert false,
+        }
+        let unverified: Vec<bloodspace.core.DuplicateGroup> = [bloodspace.core.DuplicateGroup {
+            id: "g2", byte_verified: false, members: [member(keep, entries, true), member(copy, entries, false)],
+        }]
+        let no_keeper: Vec<bloodspace.core.DuplicateGroup> = [bloodspace.core.DuplicateGroup {
+            id: "g3", byte_verified: true, members: [member(keep, entries, false), member(copy, entries, false)],
+        }]
+        let a = evaluate_detectors(entries, unverified, cfg, home, fixture_later(60i64), false)
+        let b = evaluate_detectors(entries, no_keeper, cfg, home, fixture_later(60i64), false)
+        assert fixture_find(a, "duplicates", copy).is_none()
+        assert fixture_find(b, "duplicates", copy).is_none()
+        assert fixture_find(b, "duplicates", keep).is_none()
+    }
+}
+
+test "app caches skip profile data, respect locks and ignore project folders" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bs-cache-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let home = "${tmp.path()}/home"
+        let cache = "${home}/.cache/chromium/Default/Cache"
+        fixture_write("${cache}/data_0", "cached")?
+        fixture_write("${home}/.config/chromium/Default/Cookies/Cache/blob", "private")?
+        fixture_write("${home}/.config/chromium/Default/IndexedDB/Cache/blob", "private")?
+        fixture_write("${home}/code/app/Cache/blob", "not an app cache")?
+        fixture_write("${home}/.cache/unknownapp/GPUCache/blob", "unsupported")?
+        fixture_write("${home}/.cache/huggingface/hub/model.bin", "weights")?
+        fixture_write("${home}/logs/app.log", "line")?
+        let cfg = fixture_config()
+        let dups: Vec<bloodspace.core.DuplicateGroup> = []
+        let later = fixture_later(60i64)
+        let found = evaluate_detectors(fixture_inventory(home)?, dups, cfg, home, later, false)
+        match fixture_find(found, "browser_app_caches", cache) {
+            .Some(c) => {
+                assert c.blocked_reason.is_none()
+                assert c.proposed_action is .Trash
+            },
+            .None => assert false,
+        }
+        assert fixture_find(found, "browser_app_caches", "${home}/.config/chromium/Default/Cookies/Cache").is_none()
+        assert fixture_find(found, "browser_app_caches", "${home}/.config/chromium/Default/IndexedDB/Cache").is_none()
+        assert fixture_find(found, "browser_app_caches", "${home}/code/app/Cache").is_none()
+        match fixture_find(found, "browser_app_caches", "${home}/.cache/unknownapp/GPUCache") {
+            .Some(c) => assert c.proposed_action is .SuggestOnly,
+            .None => assert false,
+        }
+        match fixture_find(found, "ai_model_caches", "${home}/.cache/huggingface") {
+            .Some(c) => {
+                assert c.risk is .Informational
+                assert c.proposed_action is .SuggestOnly
+            },
+            .None => assert false,
+        }
+        match fixture_find(found, "logs_coredumps", "${home}/logs/app.log") {
+            .Some(c) => assert c.proposed_action is .SuggestOnly,
+            .None => assert false,
+        }
+
+        // A single-instance lock means the browser is running.
+        std.sys.Fs.make_dir_all("${home}/.config/chromium")?
+        std.sys.Fs.symlink("host-1234", "${home}/.config/chromium/SingletonLock")?
+        let running = evaluate_detectors(fixture_inventory(home)?, dups, cfg, home, later, false)
+        match fixture_find(running, "browser_app_caches", cache) {
+            .Some(c) => {
+                let why = c.blocked_reason ?? ""
+                assert why.contains("app_running")
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "rules restrict but never override hard protections" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bs-rules-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let home = "${tmp.path()}/home"
+        fixture_write("${home}/Documents/big.bin", "0123456789")?
+        fixture_write("${home}/data/main.rs", "fn main() {}")?
+        fixture_write("${home}/data/big.bin", "0123456789")?
+        let cfg = fixture_config()
+        cfg.rules = [bloodspace.config.RuleConfig {
+            id: "aggressive", detector: "large_old_files", project_inactive_days: 1u64, action: .DeletePermanent,
+        }]
+        let dups: Vec<bloodspace.core.DuplicateGroup> = []
+        let found = evaluate_detectors(fixture_inventory(home)?, dups, cfg, home, fixture_later(60i64), false)
+        match fixture_find(found, "large_old_files", "${home}/data/big.bin") {
+            .Some(c) => assert c.proposed_action is .SuggestOnly,
+            .None => assert false,
+        }
+        match fixture_find(found, "large_old_files", "${home}/Documents/big.bin") {
+            .Some(c) => assert c.risk is .Protected,
+            .None => assert false,
+        }
+        match fixture_find(found, "large_old_files", "${home}/data/main.rs") {
+            .Some(c) => assert c.proposed_action is .Blocked,
+            .None => assert false,
+        }
+    }
+}
