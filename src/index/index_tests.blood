@@ -1,0 +1,92 @@
+namespace bloodspace.index
+
+test "index migrations, WAL settings, reconciliation and generation after pruning" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("index.db")?
+        {
+            let db = connect(path, false)?
+            defer bsqlite.Database.close(move db)
+            migrate(mut db, "index", [INDEX_V1])?
+            assert db.query("SELECT version FROM schema_migrations")?.len() == 1
+            assert begin_snapshot(mut db, "a", "/scope", 1)? == 1
+        }
+        let db = open_index(path)?
+        defer bsqlite.Database.close(move db)
+        assert db.query("SELECT version FROM schema_migrations")?.len() == 2
+        assert string_col(db.query("PRAGMA journal_mode")?.rows[0], 0)? == "wal"
+        assert number(db.query("PRAGMA foreign_keys")?.rows[0], 0)? == 1
+        assert number(db.query("PRAGMA synchronous")?.rows[0], 0)? == 1
+        assert reconcile_interrupted_scans(mut db, 2)? == 1
+        let snapshots = list_snapshots(mut db, .Some("/scope"), 10)?
+        assert snapshots[0].stale && snapshots[0].stats.partial
+        assert snapshots[0].status == .Partial
+        assert snapshots[0].stale_reason == .Some("interrupted_scan")
+        assert prune_snapshots(mut db, 90, 0, 3)? == 1
+        assert begin_snapshot(mut db, "b", "/scope", 4)? == 2
+        finish_snapshot(mut db, "b", .Complete, bloodspace.core.ScanStats { files_scanned: 4 }, 5)?
+        assert list_snapshots(mut db, .None, 1)?[0].stats.files_scanned == 4
+    }
+}
+
+test "index batch rollback, raw bytes and paginated literal find filters" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        migrate_index(mut db)?
+        let _ = begin_snapshot(mut db, "a", "/scope", 0)?
+        let a = bloodspace.core.InventoryEntry {
+            id: 1, raw_path: [47, 255, 10], display_path: "/scope/%_a", name: "%_a",
+            dev: std.u64.MAX, ino: 9223372036854775808u64, logical_bytes: 50, nlink: 2,
+            allocated_bytes: .Some(3), attributed_allocated_bytes: 3, mtime_ns: -5, ctime_ns: 2,
+            mode: 0o644, uid: 123, gid: 456, scan_generation: 1, coverage: .Denied,
+            is_sparse: true, allocation_uncertain: true, error_message: .Some("denied"),
+        }
+        assert (try insert_entries_batch(mut db, "a", [a.clone(), a.clone()])).is_err()
+        assert load_snapshot_entries(mut db, "a", 20, 0)?.is_empty()
+        let b = bloodspace.core.InventoryEntry { id: 2, display_path: "/scope/%_b", name: "%_b", logical_bytes: 30 }
+        let c = bloodspace.core.InventoryEntry { id: 3, display_path: "/scope2/%_c", name: "%_c", logical_bytes: 40 }
+        insert_entries_batch(mut db, "a", [a.clone(), b.clone(), c.clone()])?
+        assert load_snapshot_entries(mut db, "a", 1, 0)?[0] == a
+        let f = FindFilter { scope: .Some("/scope"), name_contains: .Some("%_"), older_than_ns: .Some(1),
+            min_size_bytes: .Some(30), max_size_bytes: .Some(50), kind: .Some(.File), limit: 1, offset: 1 }
+        assert query_find(mut db, "a", f)?[0] == b
+    }
+}
+
+test "index cycle containment, attributed rollups, growth and retention" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = open_index(dir.join("index.db")?)?
+        defer bsqlite.Database.close(move db)
+        let root = bloodspace.core.InventoryEntry { id: 1, display_path: "/d", kind: .Dir }
+        let a = bloodspace.core.InventoryEntry { id: 2, parent_id: .Some(1), display_path: "/d/a", logical_bytes: 4, attributed_allocated_bytes: 8 }
+        let b = bloodspace.core.InventoryEntry { id: 3, parent_id: .Some(1), display_path: "/d/b", logical_bytes: 12, allocated_bytes: .Some(8), is_hardlink_alias: true }
+        let x = bloodspace.core.InventoryEntry { id: 4, parent_id: .Some(5), display_path: "/x", kind: .Dir, logical_bytes: 2 }
+        let y = bloodspace.core.InventoryEntry { id: 5, parent_id: .Some(4), display_path: "/y", kind: .Dir, logical_bytes: 1 }
+        let _ = begin_snapshot(mut db, "a", "/d", 0)?
+        insert_entries_batch(mut db, "a", [root.clone(), a.clone(), x.clone(), y.clone()])?
+        finish_snapshot(mut db, "a", .Complete, bloodspace.core.ScanStats {}, 1)?
+        let _ = begin_snapshot(mut db, "b", "/d", 2)?
+        insert_entries_batch(mut db, "b", [root.clone(), a.clone()])?
+        assert query_top(mut db, "b", .None, false, 1, 0)?[0].logical_bytes == 4
+        insert_entries_batch(mut db, "b", [b.clone(), x.clone(), y.clone()])?
+        finish_snapshot(mut db, "b", .Complete, bloodspace.core.ScanStats {}, 3)?
+        let top = query_top(mut db, "b", .Some("/d"), false, 10, 0)?
+        assert top.len() == 3
+        assert top[0].logical_bytes == 16 && top[0].allocated_bytes == 8 && top[0].item_count == 3
+        let roots = query_children(mut db, "b", .None, false, 10, 0)?
+        assert roots.len() == 3 && roots[1].coverage == .Error && roots[1].parent_id.is_none()
+        assert query_children(mut db, "b", .Some(1), true, 1, 0)?[0].id == 2
+        assert query_children(mut db, "b", .Some(1), false, 1, 0)?[0].id == 3
+        let growth = query_growth(mut db, "a", "b", 10)?
+        assert growth.len() == 3
+        assert growth[0].path == "/d" && growth[0].delta_logical_bytes == 12
+        assert growth[0].delta_allocated_bytes == 0
+        assert prune_snapshots(mut db, 1, 1, 5)? == 1
+        assert load_snapshot_entries(mut db, "a", 10, 0)?.is_empty()
+        assert prune_snapshots(mut db, 1, 10, 172800000000000)? == 1
+    }
+}

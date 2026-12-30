@@ -1,0 +1,570 @@
+namespace bloodspace.index
+
+// Values are always bound. Validate SQLite's dynamic storage classes before
+// converting rows, including TEXT (which SQLite does not require to be UTF-8).
+priv fn txt(s: str) -> bsqlite.OwnedVal { .Text(std.bytes.of_str(s)) }
+priv fn flag(b: bool) -> bsqlite.OwnedVal { .Int(if b { 1 } else { 0 }) }
+priv fn opt_text(s: Option<str>) -> bsqlite.OwnedVal {
+    if s is .Some(v) { return txt(v) }
+    .Null
+}
+
+priv fn uint(n: u64) -> bsqlite.OwnedVal fails { bsqlite.Error } {
+    if n > std.i64.MAX.to_u64() { fail .IntegerOverflow }
+    .Int(n.to_i64())
+}
+
+// Device and inode identifiers are opaque 64-bit words, including the high bit.
+priv fn word(n: u64) -> bsqlite.OwnedVal {
+    if n <= std.i64.MAX.to_u64() { return .Int(n.to_i64()) }
+    .Int(-1i64 - (std.u64.MAX - n).to_i64())
+}
+
+priv fn integer(r: bsqlite.OutRow, i: u64) -> i64 fails { bsqlite.Error } {
+    if r.vals[i] is .Int(n) { return n }
+    fail .Corrupt
+}
+
+priv fn read_word(r: bsqlite.OutRow, i: u64) -> u64 fails { bsqlite.Error } {
+    let n = integer(r, i)?
+    if n < 0 { return std.u64.MAX - (-1i64 - n).to_u64() }
+    n.to_u64()
+}
+
+priv fn number(r: bsqlite.OutRow, i: u64) -> u64 fails { bsqlite.Error } {
+    let n = integer(r, i)?
+    if n < 0 { fail .Corrupt }
+    n.to_u64()
+}
+
+priv fn small_number(r: bsqlite.OutRow, i: u64) -> u32 fails { bsqlite.Error } {
+    let n = number(r, i)?
+    if n > std.u32.MAX.to_u64() { fail .Corrupt }
+    n.to_u32()
+}
+
+priv fn truth(r: bsqlite.OutRow, i: u64) -> bool fails { bsqlite.Error } {
+    let n = number(r, i)?
+    if n > 1 { fail .Corrupt }
+    n == 1
+}
+
+priv fn string_col(r: bsqlite.OutRow, i: u64) -> str fails { bsqlite.Error } {
+    if r.vals[i] is .Text(bytes) {
+        return std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => fail .Corrupt }
+    }
+    fail .Corrupt
+}
+
+priv fn bytes_col(r: bsqlite.OutRow, i: u64) -> Vec<u8> fails { bsqlite.Error } {
+    if r.vals[i] is .Blob(bytes) { return bytes.clone() }
+    fail .Corrupt
+}
+
+priv fn maybe_text(r: bsqlite.OutRow, i: u64) -> Option<str> fails { bsqlite.Error } {
+    if r.vals[i] is .Null { return .None }
+    .Some(string_col(r, i)?)
+}
+
+priv fn maybe_int(r: bsqlite.OutRow, i: u64) -> Option<i64> fails { bsqlite.Error } {
+    if r.vals[i] is .Null { return .None }
+    .Some(integer(r, i)?)
+}
+
+priv fn maybe_number(r: bsqlite.OutRow, i: u64) -> Option<u64> fails { bsqlite.Error } {
+    if r.vals[i] is .Null { return .None }
+    .Some(number(r, i)?)
+}
+
+priv fn opt_uint(n: Option<u64>) -> bsqlite.OwnedVal fails { bsqlite.Error } {
+    if n is .Some(v) { return uint(v)? }
+    .Null
+}
+
+priv fn entry_kind(r: bsqlite.OutRow, i: u64) -> bloodspace.core.EntryKind fails { bsqlite.Error } {
+    let .Some(k) = bloodspace.core.EntryKind.from_code(string_col(r, i)?) else { fail .Corrupt }
+    k
+}
+
+priv fn coverage(r: bsqlite.OutRow, i: u64) -> bloodspace.core.CoverageState fails { bsqlite.Error } {
+    let code = string_col(r, i)?
+    let c = bloodspace.core.CoverageState.from_code(code)
+    if c.code() != code { fail .Corrupt }
+    c
+}
+
+priv fn page(n: u64) -> bsqlite.OwnedVal {
+    .Int(std.num.min(n, std.i64.MAX.to_u64()).to_i64())
+}
+
+// Callers supply a private application directory. Create the main file with
+// mode 0600 so bsqlite derives private WAL and SHM permissions from it too.
+priv fn private_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 0o600)?
+    defer std.sys.Fs.close(move fd)?
+    let st = std.sys.Fs.stat_fd(fd)?
+    if st.kind != .File || st.nlink != 1 || (st.mode & 0o077) != 0 {
+        fail std.sys.IoError { kind: .Denied, path: path.clone() }
+    }
+}
+
+priv fn connect(path: str, durable: bool) -> bsqlite.Database
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { bsqlite.Error } {
+    let key = std.crypto.SipKey.random() catch { std.os.Errno { .. } => fail .Io }
+    private_file(path) catch { std.sys.IoError { .. } => fail .Io }
+    let db = bsqlite.Database.open_rw_with_key(path, key)?
+    errdefer bsqlite.Database.close(move db)
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    db.set_busy_timeout(std.time.millis(2000))
+    let _ = db.exec("PRAGMA journal_mode = WAL")?
+    let _ = db.exec(if durable { "PRAGMA synchronous = FULL" } else { "PRAGMA synchronous = NORMAL" })?
+    let _ = db.exec("PRAGMA foreign_keys = ON")?
+    move db
+}
+
+priv fn migrate( mut db: bsqlite.Database, store: str, migrations: [str]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate() { mut tx =>
+        let _ = tx.exec("CREATE TABLE IF NOT EXISTS schema_migrations(version INTEGER PRIMARY KEY, store TEXT NOT NULL)")?
+        let versions = tx.query("SELECT version, store FROM schema_migrations ORDER BY version")?
+        if versions.len() > migrations.len() { fail bsqlite.Error.Unsupported }
+        for i in 0..versions.len() {
+            if number(versions.rows[i], 0)? != i + 1 || string_col(versions.rows[i], 1)? != store {
+                fail bsqlite.Error.Corrupt
+            }
+        }
+        for i in versions.len()..migrations.len() {
+            let _ = tx.exec(migrations[i])?
+            let _ = tx.exec_params("INSERT INTO schema_migrations(version, store) VALUES (?, ?)", [uint(i + 1)?, txt(store)])?
+        }
+    }?
+}
+
+priv const INDEX_V1: str = """
+    CREATE TABLE generations (counter INTEGER NOT NULL);
+    INSERT INTO generations VALUES (0);
+    CREATE TABLE snapshots (
+        id TEXT PRIMARY KEY NOT NULL, generation INTEGER UNIQUE NOT NULL, root_path TEXT NOT NULL,
+        started_at_ns INTEGER NOT NULL, completed_at_ns INTEGER, status TEXT NOT NULL,
+        stale INTEGER NOT NULL DEFAULT 0, stale_reason TEXT,
+        entries_scanned INTEGER NOT NULL DEFAULT 0,
+        dirs_scanned INTEGER NOT NULL DEFAULT 0,
+        files_scanned INTEGER NOT NULL DEFAULT 0,
+        symlinks_seen INTEGER NOT NULL DEFAULT 0,
+        special_skipped INTEGER NOT NULL DEFAULT 0,
+        hardlink_aliases INTEGER NOT NULL DEFAULT 0,
+        sparse_files INTEGER NOT NULL DEFAULT 0,
+        denied_entries INTEGER NOT NULL DEFAULT 0,
+        error_entries INTEGER NOT NULL DEFAULT 0,
+        skipped_mounts INTEGER NOT NULL DEFAULT 0,
+        skipped_pseudo_fs INTEGER NOT NULL DEFAULT 0,
+        total_logical_bytes INTEGER NOT NULL DEFAULT 0,
+        total_allocated_bytes INTEGER NOT NULL DEFAULT 0,
+        elapsed_ms INTEGER NOT NULL DEFAULT 0,
+        cancelled INTEGER NOT NULL DEFAULT 0,
+        partial INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX snapshot_root ON snapshots(root_path, generation);
+    CREATE TABLE entries (
+        snap_id TEXT NOT NULL REFERENCES snapshots(id) ON DELETE CASCADE,
+        id INTEGER NOT NULL, parent_id INTEGER, raw_path BLOB NOT NULL,
+        display_path TEXT NOT NULL, name TEXT NOT NULL, dev INTEGER NOT NULL, ino INTEGER NOT NULL,
+        kind TEXT NOT NULL, logical_bytes INTEGER NOT NULL, allocated_bytes INTEGER,
+        attributed_allocated_bytes INTEGER NOT NULL, nlink INTEGER NOT NULL, mode INTEGER NOT NULL,
+        uid INTEGER NOT NULL, gid INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, ctime_ns INTEGER NOT NULL,
+        scan_generation INTEGER NOT NULL, coverage TEXT NOT NULL, is_sparse INTEGER NOT NULL,
+        is_hardlink_alias INTEGER NOT NULL, allocation_uncertain INTEGER NOT NULL, error_message TEXT,
+        PRIMARY KEY(snap_id, id)
+    );
+    CREATE INDEX entry_parent ON entries(snap_id, parent_id, id);
+    CREATE INDEX entry_size ON entries(snap_id, logical_bytes DESC, id);
+    CREATE INDEX entry_path ON entries(snap_id, raw_path);
+    """
+
+priv const INDEX_V2: str = """
+    CREATE TABLE entry_rollups (
+        snap_id TEXT NOT NULL REFERENCES snapshots(id) ON DELETE CASCADE,
+        id INTEGER NOT NULL, logical INTEGER NOT NULL, allocated INTEGER NOT NULL,
+        item_count INTEGER NOT NULL, uncertain INTEGER NOT NULL, cyclic INTEGER NOT NULL,
+        PRIMARY KEY(snap_id, id)
+    );
+    CREATE INDEX rollup_logical ON entry_rollups(snap_id, logical DESC, id);
+    CREATE INDEX rollup_allocated ON entry_rollups(snap_id, allocated DESC, id);
+    """
+
+pub fn migrate_index( mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    migrate(mut db, "index", [INDEX_V1, INDEX_V2])?
+}
+
+pub fn open_index(path: str) -> bsqlite.Database
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let db = connect(path, false)?
+    errdefer bsqlite.Database.close(move db)
+    migrate_index(mut db)?
+    move db
+}
+
+pub fn begin_snapshot( mut db: bsqlite.Database, snap_id: str, root_path: str, started_at_ns: i64) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate() { mut tx =>
+        let _ = tx.exec("UPDATE generations SET counter = counter + 1")?
+        let rows = tx.query("SELECT counter FROM generations")?
+        if rows.len() != 1 { fail bsqlite.Error.Corrupt }
+        let gen = number(rows.rows[0], 0)?
+        let _ = tx.exec_params("INSERT INTO snapshots(id,generation,root_path,started_at_ns,status) VALUES (?,?,?,?,'in_progress')",
+            [txt(snap_id), uint(gen)?, txt(root_path), .Int(started_at_ns)])?
+        gen
+    }?
+}
+
+priv fn checkpoint( mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("PRAGMA wal_checkpoint(PASSIVE)")?
+}
+
+pub fn finish_snapshot( mut db: bsqlite.Database, snap_id: str, status: bloodspace.core.SnapshotStatus,
+    stats: bloodspace.core.ScanStats, completed_at_ns: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if status == .InProgress { fail .Usage }
+    let sql = """
+        UPDATE snapshots SET status=?, completed_at_ns=?,
+        entries_scanned=?,
+        dirs_scanned=?,
+        files_scanned=?,
+        symlinks_seen=?,
+        special_skipped=?,
+        hardlink_aliases=?,
+        sparse_files=?,
+        denied_entries=?,
+        error_entries=?,
+        skipped_mounts=?,
+        skipped_pseudo_fs=?,
+        total_logical_bytes=?,
+        total_allocated_bytes=?,
+        elapsed_ms=?,
+        cancelled=?,
+        partial=?
+        WHERE id=? AND status='in_progress'
+        """
+    let n = db.exec_params(sql, [txt(status.code()), .Int(completed_at_ns),
+        uint(stats.entries_scanned)?,
+        uint(stats.dirs_scanned)?,
+        uint(stats.files_scanned)?,
+        uint(stats.symlinks_seen)?,
+        uint(stats.special_skipped)?,
+        uint(stats.hardlink_aliases)?,
+        uint(stats.sparse_files)?,
+        uint(stats.denied_entries)?,
+        uint(stats.error_entries)?,
+        uint(stats.skipped_mounts)?,
+        uint(stats.skipped_pseudo_fs)?,
+        uint(stats.total_logical_bytes)?,
+        uint(stats.total_allocated_bytes)?,
+        uint(stats.elapsed_ms)?,
+        flag(stats.cancelled),
+        flag(stats.partial),
+        txt(snap_id)])?
+    if n != 1 { fail .NotFound }
+    checkpoint(mut db)?
+}
+
+/// Call at exclusive writer startup before starting any new scans.
+pub fn reconcile_interrupted_scans( mut db: bsqlite.Database, now_ns: i64) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.exec_params("UPDATE snapshots SET status='partial',partial=1,completed_at_ns=?,stale=1,stale_reason='interrupted_scan' WHERE status='in_progress'", [.Int(now_ns)])?.to_u64()
+}
+
+pub fn mark_snapshot_stale( mut db: bsqlite.Database, root_path: str, reason: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.exec_params("UPDATE snapshots SET stale=1,stale_reason=? WHERE root_path=? AND stale=0", [txt(reason), txt(root_path)])?.to_u64()
+}
+
+pub fn list_snapshots( mut db: bsqlite.Database, root_filter: Option<str>, limit: u64) -> Vec<bloodspace.core.SnapshotMeta> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = """
+        SELECT id,generation,root_path,started_at_ns,completed_at_ns,status,stale,stale_reason,
+        entries_scanned,dirs_scanned,files_scanned,symlinks_seen,special_skipped,hardlink_aliases,sparse_files,denied_entries,error_entries,skipped_mounts,skipped_pseudo_fs,total_logical_bytes,total_allocated_bytes,elapsed_ms,cancelled,partial
+        FROM snapshots WHERE (?1 IS NULL OR root_path=?1) ORDER BY generation DESC LIMIT ?2
+        """
+    let rows = db.query_params(sql, [opt_text(root_filter), page(limit)])?
+    let out: Vec<bloodspace.core.SnapshotMeta> = []
+    for r in rows.rows {
+        let code = string_col(r, 5)?
+        let status = bloodspace.core.SnapshotStatus.from_code(code)
+        if status.code() != code { fail .Corrupt }
+        out.push(bloodspace.core.SnapshotMeta {
+            id: string_col(r, 0)?, generation: number(r, 1)?, root_path: string_col(r, 2)?,
+            started_at_ns: integer(r, 3)?, completed_at_ns: maybe_int(r, 4)?, status,
+            stale: truth(r, 6)?, stale_reason: maybe_text(r, 7)?,
+            stats: bloodspace.core.ScanStats {
+                entries_scanned: number(r, 8)?,
+                dirs_scanned: number(r, 9)?,
+                files_scanned: number(r, 10)?,
+                symlinks_seen: number(r, 11)?,
+                special_skipped: number(r, 12)?,
+                hardlink_aliases: number(r, 13)?,
+                sparse_files: number(r, 14)?,
+                denied_entries: number(r, 15)?,
+                error_entries: number(r, 16)?,
+                skipped_mounts: number(r, 17)?,
+                skipped_pseudo_fs: number(r, 18)?,
+                total_logical_bytes: number(r, 19)?,
+                total_allocated_bytes: number(r, 20)?,
+                elapsed_ms: number(r, 21)?,
+                cancelled: truth(r, 22)?,
+                partial: truth(r, 23)?,
+            },
+        })
+    }
+    out
+}
+
+pub fn latest_snapshot( mut db: bsqlite.Database, root_filter: Option<str>) -> Option<bloodspace.core.SnapshotMeta> needs { std.sys.Fs } fails { bsqlite.Error } {
+    list_snapshots(mut db, root_filter, 1)?.get_cloned(0)
+}
+
+/// Never remove a running scan. Retention applies to finished snapshots globally.
+pub fn prune_snapshots( mut db: bsqlite.Database, retention_days: u64, max_snapshots: u64, now_ns: i64) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let day = 86400000000000u64
+    let cutoff = if retention_days > std.i64.MAX.to_u64() / day { std.i64.MIN }
+        else { now_ns.saturating_sub((retention_days * day).to_i64()) }
+    let n = db.transaction_immediate() { mut tx =>
+        let old = tx.exec_params("DELETE FROM snapshots WHERE status!='in_progress' AND completed_at_ns < ?", [.Int(cutoff)])?
+        let extra = tx.exec_params("DELETE FROM snapshots WHERE id IN (SELECT id FROM snapshots WHERE status!='in_progress' ORDER BY generation DESC LIMIT -1 OFFSET ?)", [page(max_snapshots)])?
+        old.to_u64() + extra.to_u64()
+    }?
+    checkpoint(mut db)?
+    n
+}
+
+priv const ENTRY_COLUMNS: str = """
+    id,parent_id,raw_path,display_path,name,dev,ino,kind,logical_bytes,allocated_bytes,
+    attributed_allocated_bytes,nlink,mode,uid,gid,mtime_ns,ctime_ns,scan_generation,
+    coverage,is_sparse,is_hardlink_alias,allocation_uncertain,error_message
+    """
+
+pub fn insert_entries_batch( mut db: bsqlite.Database, snap_id: str, entries: [bloodspace.core.InventoryEntry]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate() { mut tx =>
+        let active = tx.query_params("SELECT 1 FROM snapshots WHERE id=? AND status='in_progress'", [txt(snap_id)])?
+        if active.len() != 1 { fail bsqlite.Error.NotFound }
+        let _ = tx.exec_params("DELETE FROM entry_rollups WHERE snap_id=?", [txt(snap_id)])?
+        let sql = "INSERT INTO entries(snap_id,${ENTRY_COLUMNS}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+        for e in entries {
+            let _ = tx.exec_params(sql, [
+                txt(snap_id), uint(e.id)?, opt_uint(e.parent_id)?, .Blob(e.raw_path.clone()),
+                txt(e.display_path), txt(e.name), word(e.dev), word(e.ino), txt(e.kind.code()),
+                uint(e.logical_bytes)?, opt_uint(e.allocated_bytes)?, uint(e.attributed_allocated_bytes)?,
+                uint(e.nlink)?, .Int(e.mode.to_i64()), .Int(e.uid.to_i64()), .Int(e.gid.to_i64()),
+                .Int(e.mtime_ns), .Int(e.ctime_ns), uint(e.scan_generation)?, txt(e.coverage.code()),
+                flag(e.is_sparse), flag(e.is_hardlink_alias), flag(e.allocation_uncertain), opt_text(e.error_message),
+            ])?
+        }
+    }?
+}
+
+priv fn decode_entries(rows: bsqlite.RowSet) -> Vec<bloodspace.core.InventoryEntry> fails { bsqlite.Error } {
+    let out: Vec<bloodspace.core.InventoryEntry> = []
+    for r in rows.rows {
+        out.push(bloodspace.core.InventoryEntry {
+            id: number(r, 0)?, parent_id: maybe_number(r, 1)?, raw_path: bytes_col(r, 2)?,
+            display_path: string_col(r, 3)?, name: string_col(r, 4)?, dev: read_word(r, 5)?,
+            ino: read_word(r, 6)?, kind: entry_kind(r, 7)?, logical_bytes: number(r, 8)?,
+            allocated_bytes: maybe_number(r, 9)?, attributed_allocated_bytes: number(r, 10)?,
+            nlink: number(r, 11)?, mode: small_number(r, 12)?, uid: small_number(r, 13)?,
+            gid: small_number(r, 14)?, mtime_ns: integer(r, 15)?, ctime_ns: integer(r, 16)?,
+            scan_generation: number(r, 17)?, coverage: coverage(r, 18)?, is_sparse: truth(r, 19)?,
+            is_hardlink_alias: truth(r, 20)?, allocation_uncertain: truth(r, 21)?,
+            error_message: maybe_text(r, 22)?,
+        })
+    }
+    out
+}
+
+pub fn load_snapshot_entries( mut db: bsqlite.Database, snap_id: str, limit: u64, offset: u64) -> Vec<bloodspace.core.InventoryEntry> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT ${ENTRY_COLUMNS} FROM entries WHERE snap_id=? ORDER BY id LIMIT ? OFFSET ?",
+        [txt(snap_id), page(limit), page(offset)])?
+    decode_entries(rows)?
+}
+
+pub struct FindFilter {
+    pub scope: Option<str> = .None,
+    pub min_size_bytes: Option<u64> = .None,
+    pub max_size_bytes: Option<u64> = .None,
+    pub kind: Option<bloodspace.core.EntryKind> = .None,
+    /// Exclusive modification-time cutoff (Unix nanoseconds).
+    pub older_than_ns: Option<i64> = .None,
+    pub name_contains: Option<str> = .None,
+    pub limit: u64 = 50u64,
+    pub offset: u64 = 0u64,
+}
+
+priv fn opt_int(n: Option<i64>) -> bsqlite.OwnedVal {
+    if n is .Some(v) { return .Int(v) }
+    .Null
+}
+
+// Match the scope itself or a descendant. instr treats %, _ and glob characters literally.
+priv fn scope_prefix(scope: Option<str>) -> bsqlite.OwnedVal {
+    if scope is .Some(p) {
+        if p.ends_with("/") { return txt(p) }
+        return txt("${p}/")
+    }
+    .Null
+}
+
+pub fn query_find( mut db: bsqlite.Database, snap_id: str, filter: FindFilter) -> Vec<bloodspace.core.InventoryEntry> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = """
+        SELECT ${ENTRY_COLUMNS} FROM entries
+        WHERE snap_id=?1 AND (?2 IS NULL OR display_path=?2 OR instr(display_path,?3)=1)
+          AND (?4 IS NULL OR logical_bytes>=?4) AND (?5 IS NULL OR logical_bytes<=?5)
+          AND (?6 IS NULL OR kind=?6) AND (?7 IS NULL OR mtime_ns<?7)
+          AND (?8 IS NULL OR instr(name,?8)>0)
+        ORDER BY logical_bytes DESC,id LIMIT ?9 OFFSET ?10
+        """
+    let kind: bsqlite.OwnedVal = if filter.kind is .Some(k) { txt(k.code()) } else { .Null }
+    let rows = db.query_params(sql, [txt(snap_id), opt_text(filter.scope), scope_prefix(filter.scope),
+        opt_uint(filter.min_size_bytes)?, opt_uint(filter.max_size_bytes)?, move kind,
+        opt_int(filter.older_than_ns), opt_text(filter.name_contains), page(filter.limit), page(filter.offset)])?
+    decode_entries(rows)?
+}
+
+// One compact record per node on a cache miss. The queue works from the leaves
+// upward, so no input can induce recursion or repeat a subtree's contribution.
+// Any residual edges are cycles. Cut them and expose the affected nodes as errors.
+@derive(Copy)
+priv struct Totals {
+    id: u64,
+    parent: Option<u64>,
+    pending: u64 = 0,
+    logical: u64,
+    allocated: u64,
+    count: u64 = 1,
+    uncertain: bool,
+}
+
+priv fn aggregate(mut nodes: Vec<Totals>) fails { bsqlite.Error } {
+    let ids = Map.new<u64, u64>()
+    for i in 0..nodes.len() { ids.insert(nodes[i].id, i) }
+    for i in 0..nodes.len() {
+        if nodes[i].parent is .Some(id) {
+            if ids.lookup(id) is .Some(j) { nodes[j].pending += 1 }
+        }
+    }
+    let queue: Vec<u64> = []
+    for i in 0..nodes.len() {
+        if nodes[i].pending == 0 { queue.push(i) }
+    }
+    while !queue.is_empty() {
+        let i = queue.pop() ?? 0
+        let child: Totals = nodes[i]
+        let .Some(id) = child.parent else { continue }
+        let .Some(j) = ids.lookup(id) else { continue }
+        if nodes[j].logical > std.i64.MAX.to_u64() - child.logical ||
+            nodes[j].allocated > std.i64.MAX.to_u64() - child.allocated {
+            fail .IntegerOverflow
+        }
+        nodes[j].logical += child.logical
+        nodes[j].allocated += child.allocated
+        nodes[j].count += child.count
+        if child.uncertain { nodes[j].uncertain = true }
+        nodes[j].pending -= 1
+        if nodes[j].pending == 0 { queue.push(j) }
+    }
+}
+
+// A transaction publishes the complete rollup or none of it. Any new batch
+// invalidates the cache, including when a query ran during a partial scan.
+priv fn ensure_rollups( mut db: bsqlite.Database, snap_id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if db.query_params("SELECT 1 FROM entry_rollups WHERE snap_id=? LIMIT 1", [txt(snap_id)])?.len() > 0 { return }
+    if db.query_params("SELECT 1 FROM snapshots WHERE id=?", [txt(snap_id)])?.len() != 1 { fail .NotFound }
+    let nodes: Vec<Totals> = []
+    let last = -1i64
+    loop {
+        let rows = db.query_params("SELECT id,parent_id,logical_bytes,attributed_allocated_bytes,allocation_uncertain FROM entries WHERE snap_id=? AND id>? ORDER BY id LIMIT 2048",
+            [txt(snap_id), .Int(last)])?
+        for r in rows.rows {
+            last = integer(r, 0)?
+            nodes.push(Totals {
+                id: number(r, 0)?, parent: maybe_number(r, 1)?, logical: number(r, 2)?,
+                allocated: number(r, 3)?, uncertain: truth(r, 4)?,
+            })
+        }
+        if rows.len() < 2048 { break }
+    }
+    aggregate(mut nodes)?
+    for n in nodes {
+        let _ = db.exec_params("INSERT INTO entry_rollups(snap_id,id,logical,allocated,item_count,uncertain,cyclic) VALUES (?,?,?,?,?,?,?)",
+            [txt(snap_id), uint(n.id)?, uint(n.logical)?, uint(n.allocated)?, uint(n.count)?, flag(n.uncertain), flag(n.pending != 0)])?
+    }
+}
+
+priv fn tree_page( mut db: bsqlite.Database, snap_id: str, prefix: Option<str>, children: bool,
+    parent: Option<u64>, allocated: bool, limit: u64, offset: u64) -> Vec<bloodspace.core.TreeNode> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let order = if allocated { "r.allocated" } else { "r.logical" }
+    let sql = """
+        SELECT e.id,e.parent_id,e.display_path,e.name,e.kind,r.logical,r.allocated,r.item_count,
+               e.mtime_ns,e.coverage,r.uncertain,r.cyclic
+        FROM entry_rollups r JOIN entries e ON e.snap_id=r.snap_id AND e.id=r.id
+        WHERE r.snap_id=?1 AND (?2 IS NULL OR e.display_path=?2 OR instr(e.display_path,?3)=1)
+          AND (?4=0 OR (r.cyclic=0 AND e.parent_id IS ?5) OR (r.cyclic=1 AND ?5 IS NULL))
+        ORDER BY ${order} DESC,r.id LIMIT ?6 OFFSET ?7
+        """
+    let rows = db.transaction() { mut tx =>
+        ensure_rollups(mut tx, snap_id)?
+        tx.query_params(sql, [txt(snap_id), opt_text(prefix), scope_prefix(prefix),
+            flag(children), opt_uint(parent)?, page(limit), page(offset)])?
+    }?
+    let out: Vec<bloodspace.core.TreeNode> = []
+    for r in rows.rows {
+        let cycle = truth(r, 11)?
+        out.push(bloodspace.core.TreeNode {
+            id: number(r, 0)?, parent_id: if cycle { .None } else { maybe_number(r, 1)? },
+            path: string_col(r, 2)?, name: string_col(r, 3)?, kind: entry_kind(r, 4)?,
+            logical_bytes: number(r, 5)?, allocated_bytes: number(r, 6)?, item_count: number(r, 7)?,
+            mtime_ns: integer(r, 8)?, coverage: if cycle { .Error } else { coverage(r, 9)? },
+            allocation_uncertain: cycle || truth(r, 10)?,
+        })
+    }
+    out
+}
+
+pub fn query_top( mut db: bsqlite.Database, snap_id: str, parent_prefix: Option<str>, use_allocated: bool,
+    limit: u64, offset: u64) -> Vec<bloodspace.core.TreeNode> needs { std.sys.Fs } fails { bsqlite.Error } {
+    tree_page(mut db, snap_id, parent_prefix, false, .None, use_allocated, limit, offset)?
+}
+
+pub fn query_children( mut db: bsqlite.Database, snap_id: str, parent_id: Option<u64>, use_allocated: bool,
+    limit: u64, offset: u64) -> Vec<bloodspace.core.TreeNode> needs { std.sys.Fs } fails { bsqlite.Error } {
+    tree_page(mut db, snap_id, .None, true, parent_id, use_allocated, limit, offset)?
+}
+
+/// Compare the union of raw path identities, including additions and removals.
+/// Display paths alone can be ambiguous for non-UTF-8 names.
+pub fn query_growth( mut db: bsqlite.Database, before_snap_id: str, after_snap_id: str,
+    limit: u64) -> Vec<bloodspace.core.GrowthEntry> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = """
+        SELECT e.display_path, e.kind,
+            SUM(CASE WHEN r.snap_id=?1 THEN r.logical ELSE 0 END) AS old_logical,
+            SUM(CASE WHEN r.snap_id=?2 THEN r.logical ELSE 0 END) AS new_logical,
+            SUM(CASE WHEN r.snap_id=?1 THEN r.allocated ELSE 0 END) AS old_alloc,
+            SUM(CASE WHEN r.snap_id=?2 THEN r.allocated ELSE 0 END) AS new_alloc
+        FROM entry_rollups r JOIN entries e ON e.snap_id=r.snap_id AND e.id=r.id
+        WHERE (r.snap_id=?1 OR r.snap_id=?2) AND r.cyclic=0
+        GROUP BY e.raw_path,e.display_path,e.kind
+        ORDER BY new_logical-old_logical DESC,new_alloc-old_alloc DESC,e.display_path,e.raw_path,e.kind
+        LIMIT ?3
+        """
+    let rows = db.transaction() { mut tx =>
+        ensure_rollups(mut tx, before_snap_id)?
+        ensure_rollups(mut tx, after_snap_id)?
+        tx.query_params(sql, [txt(before_snap_id), txt(after_snap_id), page(limit)])?
+    }?
+    let out: Vec<bloodspace.core.GrowthEntry> = []
+    for r in rows.rows {
+        let old = number(r, 2)?
+        let new_size = number(r, 3)?
+        let old_alloc = number(r, 4)?
+        let new_alloc = number(r, 5)?
+        out.push(bloodspace.core.GrowthEntry {
+            path: string_col(r, 0)?, kind: entry_kind(r, 1)?,
+            before_logical_bytes: old, after_logical_bytes: new_size,
+            delta_logical_bytes: new_size.to_i64() - old.to_i64(),
+            before_allocated_bytes: old_alloc, after_allocated_bytes: new_alloc,
+            delta_allocated_bytes: new_alloc.to_i64() - old_alloc.to_i64(),
+        })
+    }
+    out
+}
