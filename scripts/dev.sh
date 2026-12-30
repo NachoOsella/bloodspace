@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$ROOT_DIR"
+ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT_DIR" || exit 1
 
 export PATH="$HOME/.local/bin:$HOME/.blood/bin:$PATH"
 
@@ -20,6 +20,9 @@ Commands:
   test        Run blood test (dev + release) with strict receipt checks
   sanitize    Run blood test under ASan and UBSan
   build       Build release binary to build/bloodspace
+  fixtures    Run tests/fixtures/make_fixture.py with the given arguments
+  e2e         Run tests/integration/run_e2e.sh against build/bloodspace
+  bench       Run bench/run_bench.py against build/bloodspace
   all         Run doctor, check, test, and build
 EOF
 }
@@ -80,6 +83,22 @@ cmd_build() {
     ./build/bloodspace --version
 }
 
+cmd_fixtures() {
+    python3 "$ROOT_DIR/tests/fixtures/make_fixture.py" "$@"
+}
+
+cmd_e2e() {
+    if [[ ! -x "$ROOT_DIR/build/bloodspace" ]]; then
+        echo "ERROR: build/bloodspace missing; run scripts/dev.sh build first" >&2
+        exit 3
+    fi
+    "$ROOT_DIR/tests/integration/run_e2e.sh" "$@"
+}
+
+cmd_bench() {
+    python3 "$ROOT_DIR/bench/run_bench.py" "$@"
+}
+
 case "$cmd" in
     doctor) cmd_doctor "$@" ;;
     fetch) cmd_fetch "$@" ;;
@@ -87,6 +106,9 @@ case "$cmd" in
     test) cmd_test "$@" ;;
     sanitize) cmd_sanitize "$@" ;;
     build) cmd_build "$@" ;;
+    fixtures) cmd_fixtures "$@" ;;
+    e2e) cmd_e2e "$@" ;;
+    bench) cmd_bench "$@" ;;
     all)
         cmd_doctor
         cmd_check

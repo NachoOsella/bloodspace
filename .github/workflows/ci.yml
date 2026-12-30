@@ -1,0 +1,106 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      BLOOD_CPU: generic
+      BLOOD_NO_VERDICT_CACHE: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Clang 19, LLD 19, and shellcheck
+        run: |
+          set -euo pipefail
+          if ! apt-cache show clang-19 >/dev/null 2>&1; then
+            sudo install -d -m 0755 /etc/apt/keyrings
+            curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/llvm.asc >/dev/null
+            echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-19 main" | sudo tee /etc/apt/sources.list.d/llvm-19.list >/dev/null
+          fi
+          sudo apt-get update
+          sudo apt-get install -y clang-19 lld-19 shellcheck
+          if apt-cache show libclang-rt-19-dev >/dev/null 2>&1; then
+            sudo apt-get install -y libclang-rt-19-dev
+          fi
+          sudo update-alternatives --install /usr/bin/clang clang /usr/bin/clang-19 100
+          sudo update-alternatives --install /usr/bin/ld.lld ld.lld /usr/bin/ld.lld-19 100
+          clang --version
+          ld.lld --version
+
+      - name: Install pinned Blood 0.0.25
+        run: |
+          set -euo pipefail
+          version="$(python3 -c 'import json; print(json.load(open("toolchain.json"))["blood_version"])')"
+          expected="$(python3 -c 'import json; print(json.load(open("toolchain.json"))["blood_sha256"])')"
+          work="$(mktemp -d)"
+          trap 'rm -rf -- "$work"' EXIT
+          archive="blood-${version}-linux-x86_64.tar.gz"
+          url="https://github.com/anomalyco/blood/releases/download/v${version}/${archive}"
+          curl -fsSL "$url" -o "$work/$archive"
+          mkdir -p "$HOME/.blood-pin"
+          tar -xzf "$work/$archive" -C "$HOME/.blood-pin"
+          if [[ ! -x "$HOME/.blood-pin/blood" ]]; then
+            echo "ERROR: archive did not contain blood binary" >&2
+            exit 1
+          fi
+          actual="$(sha256sum "$HOME/.blood-pin/blood" | awk '{print $1}')"
+          if [[ "$actual" != "$expected" ]]; then
+            echo "ERROR: Blood checksum mismatch: $actual != $expected" >&2
+            exit 1
+          fi
+          echo "$HOME/.blood-pin" >> "$GITHUB_PATH"
+
+      - name: Verify Blood
+        run: blood --version
+
+      - name: Check package.lock stability
+        run: |
+          set -euo pipefail
+          blood pkg fetch
+          git diff --exit-code -- package.lock
+
+      - name: Check Blood code
+        run: blood check --all-errors
+
+      - name: Run Blood tests
+        run: blood test --timeout 300
+
+      - name: Run Blood tests in release mode
+        run: blood test --release --timeout 300
+
+      - name: Run Blood tests under ASan
+        run: blood test --asan --timeout 300
+
+      - name: Run Blood tests under UBSan
+        run: blood test --ubsan --timeout 300
+
+      - name: Build release binary
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          BLOOD_CPU=generic blood build bloodspace.main --opt 3 --lto thin -o build/bloodspace
+          ./build/bloodspace --version
+
+      - name: Shellcheck scripts
+        run: |
+          set -euo pipefail
+          mapfile -t scripts < <(git ls-files '*.sh')
+          if [[ "${#scripts[@]}" -eq 0 ]]; then
+            echo "ERROR: no shell scripts found" >&2
+            exit 1
+          fi
+          shellcheck "${scripts[@]}"
+
+      - name: Run end-to-end integration harness
+        run: bash tests/integration/run_e2e.sh

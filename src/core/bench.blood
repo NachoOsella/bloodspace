@@ -1,0 +1,44 @@
+namespace bloodspace.core
+
+/// Microbenchmark: binary size formatting over deterministic inputs.
+pub fn bench_format_bytes(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    while b.step() {
+        let text = format_bytes(1073741824u64, .Binary)
+        acc = acc.wrapping_add(text.len()).black_box()
+    }
+    acc
+}
+
+/// Microbenchmark: explicit byte-size parsing.
+pub fn bench_parse_byte_size(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    while b.step() {
+        let value = parse_byte_size("20GB") ?? 0u64
+        acc = acc.wrapping_add(value).black_box()
+    }
+    acc
+}
+
+/// Microbenchmark: lossless escaping of non-UTF-8 path bytes.
+pub fn bench_escape_path_bytes(mut b: std.perf.Bencher) -> u64 {
+    let raw: [u8; 4] = [47u8, 255u8, 10u8, 97u8]
+    let acc: u64 = 0u64
+    while b.step() {
+        let escaped = escape_path_bytes(raw)
+        acc = acc.wrapping_add(escaped.byte(0u64).to_u64()).black_box()
+    }
+    acc
+}
+
+/// Microbenchmark: SHA-256 digest and lowercase hex encoding.
+pub fn bench_sha256_hex(mut b: std.perf.Bencher) -> u64 {
+    let payload = b"bloodspace deterministic benchmark payload"
+    let acc: u64 = 0u64
+    while b.step() {
+        let digest = sha256_hex(payload)
+        let first = digest.byte(0u64).to_u64()
+        acc = acc.wrapping_add(first).black_box()
+    }
+    acc
+}
