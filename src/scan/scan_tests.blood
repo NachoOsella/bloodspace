@@ -187,3 +187,28 @@ test "duplicate stages distinguish equal samples and protect the oldest copy" {
         assert interrupted
     }
 }
+
+test "duplicate verification uses raw names, respects group limits and rejects stale inodes" {
+    provide { std.sys.Host, std.os.Libc, bloodspace.platform.linux.LinuxSys } {
+        let t = std.r#test.TempDir.new_in(std.sys.Fs.resolve(".")?, "rawcopies")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.os.DirFd.open_dir(t.path())?
+        defer std.os.DirFd.close_quiet(move dir)
+        let odd: [u8; 2] = [255, 10]
+        let fd = dir.open_at_bytes(odd, std.os.O_CREAT | std.os.O_EXCL | std.os.O_WRONLY, 0o600)?
+        defer std.os.close_quiet(move fd)
+        std.os.write_all(fd, "raw")?
+        std.sys.write_text(t.join("copy")?, "raw")?
+        std.sys.write_text(t.join("a")?, "second")?
+        std.sys.write_text(t.join("b")?, "second")?
+        let cancel = std.sync.Atomic.new(false)
+        let scan = scan_tree(bloodspace.core.ScanOptions { roots: [t.path()] }, 8, cancel)?
+        let limited = find_duplicates(scan.entries, DuplicateOptions { max_groups: 1 }, cancel)?
+        assert limited.len() == 1 && limited[0].logical_bytes == 3 && limited[0].byte_verified
+        let groups = find_duplicates(scan.entries, DuplicateOptions {}, cancel)?
+        assert groups.len() == 2 && groups[1].members.len() == 2
+        std.sys.Fs.rename(t.join("copy")?, t.join("previous")?)?
+        std.sys.write_text(t.join("copy")?, "raw")?
+        assert (try find_duplicates(scan.entries, DuplicateOptions {}, cancel)).is_err()
+    }
+}

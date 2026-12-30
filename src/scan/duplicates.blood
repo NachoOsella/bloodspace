@@ -1,11 +1,13 @@
 namespace bloodspace.scan
 
+@derive(Copy)
 pub struct DuplicateOptions {
     pub min_size_bytes: u64 = 1u64,
     pub max_groups: u64 = 1000u64,
     pub byte_verify: bool = true,
 }
 
+@derive(Copy)
 priv struct Fingerprint {
     index: u64,
     digest: [u8; 32],
@@ -31,14 +33,19 @@ priv fn open_candidate(entry: bloodspace.core.InventoryEntry) -> std.os.Fd
     if !path.is_absolute() || !path.normalize().eq_bytes(entry.raw_path) {
         fail .Blocked { message: "Invalid duplicate candidate path" }
     }
+    // Preflight stale or untrusted paths without opening a device for IO.
+    // Recheck the actual read descriptor before allowing any content reads.
+    let pinned = bloodspace.platform.linux.LinuxSys.openat2(std.os.AT_FDCWD, entry.raw_path, bloodspace.platform.linux.O_PATH_U64, NO_LINKS) ?? fail .Blocked { message: "Cannot pin duplicate candidate" }
+    defer bloodspace.platform.linux.LinuxSys.close_fd(pinned)
+    check_identity(pinned, entry)?
+    let magic: u64 = 0
+    let _ = bloodspace.platform.linux.LinuxSys.fstatfs_magic(pinned, mut magic) ?? fail .Io { message: "Unknown candidate filesystem" }
+    if bloodspace.platform.linux.is_pseudo_fs_magic(magic) { fail .Blocked { message: "Unsupported candidate filesystem" } }
     let flags = std.sys.open_flags(.ReadNonBlockNoFollow).to_u64()
     let raw = bloodspace.platform.linux.LinuxSys.openat2(std.os.AT_FDCWD, entry.raw_path, flags, NO_LINKS) ?? fail .Blocked { message: "Cannot safely open duplicate candidate" }
     let fd = std.os.from_raw(raw)
     errdefer std.os.close_quiet(move fd)
     check_identity(raw, entry)?
-    let magic: u64 = 0
-    let _ = bloodspace.platform.linux.LinuxSys.fstatfs_magic(raw, mut magic) ?? fail .Io { message: "Unknown candidate filesystem" }
-    if bloodspace.platform.linux.is_pseudo_fs_magic(magic) { fail .Blocked { message: "Unsupported candidate filesystem" } }
     fd
 }
 
@@ -118,10 +125,11 @@ priv fn distinct_files(entries: Vec<bloodspace.core.InventoryEntry>, min_size: u
         }
     }
     indices.sort_by { i, j =>
+        check_cancel(cancel)?
         if entries[i].dev != entries[j].dev { entries[i].dev.cmp(entries[j].dev) }
         else if entries[i].ino != entries[j].ino { entries[i].ino.cmp(entries[j].ino) }
         else { keeper_order(entries[i], entries[j]) }
-    }
+    }?
     let distinct: Vec<u64> = []
     for i in indices {
         check_cancel(cancel)?
@@ -132,9 +140,10 @@ priv fn distinct_files(entries: Vec<bloodspace.core.InventoryEntry>, min_size: u
         distinct.push(i)
     }
     distinct.sort_by { i, j =>
+        check_cancel(cancel)?
         if entries[i].logical_bytes != entries[j].logical_bytes { entries[i].logical_bytes.cmp(entries[j].logical_bytes) }
         else { keeper_order(entries[i], entries[j]) }
-    }
+    }?
     distinct
 }
 
