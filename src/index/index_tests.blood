@@ -90,3 +90,79 @@ test "index cycle containment, attributed rollups, growth and retention" {
         assert prune_snapshots(mut db, 1, 10, 172800000000000)? == 1
     }
 }
+
+test "durable state recovers plans, revocations and interrupted journal items after reopen" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("state.db")?
+        let target = bloodspace.core.PlanItem {
+            id: "i", path: "/fixture/file", raw_path: [47, 255], dev: 8, ino: std.u64.MAX, rule_id: .Some("rule"),
+            reversibility: .TrashRecoverable, reason: "fixture", logical_bytes: 120, allocated_bytes: 8,
+        }
+        let plan = bloodspace.core.CleanupPlan {
+            plan_id: "p", snapshot_id: "s", config_digest: "cfg", plan_digest: "digest", created_at_ns: 1,
+            expires_at_ns: 100, items: [target.clone()], estimated_trashed_bytes: 8,
+            excluded_items: [bloodspace.core.PlanItem { id: "excluded", action: .Blocked, excluded: true, blocked_reason: .Some("protected") }],
+        }
+        let tok = bloodspace.core.AuthToken { plan_id: "p", token_id: "tok", issued_at_ns: 4, expires_at_ns: 50,
+            signature: "fixture", channel: "test", plan_digest: "digest", config_digest: "cfg" }
+        let item = bloodspace.core.JournalItem {
+            item_id: "i", path: target.path.clone(), dev: target.dev, ino: target.ino,
+            logical_bytes: 120, allocated_bytes: 8,
+        }
+        let op = bloodspace.core.OperationRecord {
+            operation_id: "op", plan_id: "p", plan_digest: "digest", started_at_ns: 5,
+            observed_avail_before_bytes: .Some(100), items: [item.clone()],
+        }
+        {
+            let db = open_state(path)?
+            defer bsqlite.Database.close(move db)
+            assert number(db.query("PRAGMA synchronous")?.rows[0], 0)? == 2
+            assert number(db.query("PRAGMA foreign_keys")?.rows[0], 0)? == 1
+            assert string_col(db.query("PRAGMA journal_mode")?.rows[0], 0)? == "wal"
+            save_plan(mut db, plan)?
+            assert (try save_plan(mut db, plan)).is_err()
+            assert load_plan(mut db, "p")? == .Some(plan.clone())
+            assert list_plans(mut db, 1)?[0] == plan
+            update_plan_status(mut db, "p", .Partial)?
+            plan.status = .Partial
+            tok.plan_digest = "wrong"
+            assert (try save_auth_token(mut db, tok)).is_err()
+            tok.plan_digest = "digest"
+            save_auth_token(mut db, tok)?
+            assert load_auth_for_plan(mut db, "p")? == .Some(tok.clone())
+            revoke_auth_token(mut db, "tok")?
+            tok.revoked = true
+            save_operation(mut db, op)?
+            item.state = .Executing
+            item.updated_at_ns = 6
+            update_journal_item(mut db, "op", item)?
+            op.items[0] = item.clone()
+        }
+        let db = open_state(path)?
+        defer bsqlite.Database.close(move db)
+        assert load_plan(mut db, "p")? == .Some(plan.clone())
+        assert load_auth_for_plan(mut db, "p")? == .Some(tok.clone())
+        assert load_operation(mut db, "op")? == .Some(op.clone())
+        assert list_incomplete_operations(mut db)?[0] == op
+        op.status = "complete"
+        op.completed_at_ns = .Some(8)
+        assert (try finish_operation(mut db, op)).is_err()
+        assert list_incomplete_operations(mut db)?.len() == 1
+        item.state = .Trashed
+        item.restorable = true
+        item.trash_file_path = .Some("files/file")
+        item.trash_info_path = .Some("info/file.trashinfo")
+        item.updated_at_ns = 7
+        op.items[0] = item.clone()
+        op.trashed_bytes = 8
+        op.items_succeeded = 1
+        op.observed_avail_after_bytes = .Some(99)
+        op.observed_freed_delta_bytes = .Some(-1)
+        finish_operation(mut db, op)?
+        assert list_incomplete_operations(mut db)?.is_empty()
+        assert list_operations(mut db, 1)?[0] == op
+        assert load_operation(mut db, "missing")?.is_none()
+    }
+}
