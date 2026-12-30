@@ -66,9 +66,8 @@ priv fn check_private(dir: std.os.DirFd) needs { LinuxSys } fails { bloodspace.c
 }
 
 priv fn make_child(parent: std.os.DirFd, name: str) needs { std.os.Libc } fails { bloodspace.core.AppError } {
-    parent.mkdir_at_bytes(name, 0o700) catch {
-        std.os.Errno { code } if code == std.os.EEXIST => {},
-        _ => fail .Blocked { message: "Cannot create Trash directory" },
+    if (try parent.mkdir_at_bytes(name, 0o700)) is .Err(err) {
+        if err.code != std.os.EEXIST { fail .Blocked { message: "Cannot create Trash directory" } }
     }
 }
 
@@ -167,8 +166,9 @@ pub fn move_to_trash(target_path: str, target_raw: [u8], root_dir: str, trash_ba
     std.sys.Fs.write_all(meta, content) ?? fail .Io { message: "Cannot write Trash metadata" }
     let _ = LinuxSys.fsync_fd(meta.borrow().raw_fd()) ?? fail .Io { message: "Cannot sync Trash metadata" }
     let stem = leaf[0..leaf.floor_char_boundary(std.num.min(leaf.len(), 230u64))]
+    let name = stem.clone()
     for attempt in 0u64..1024u64 {
-        let name = if attempt == 0 { stem.clone() } else { "${stem}.${attempt}" }
+        if attempt > 0 { name = "${stem}.${attempt}" }
         let record = "${name}.trashinfo"
         if (try fstatat_full_info(files.raw_fd(), name, true)).is_ok() { continue }
         let _ = LinuxSys.renameat2_noreplace(info.raw_fd(), temp, info.raw_fd(), record) catch {
@@ -177,6 +177,8 @@ pub fn move_to_trash(target_path: str, target_raw: [u8], root_dir: str, trash_ba
         }
         published = record.clone()
         info.sync() ?? fail .Io { message: "Cannot sync Trash directory" }
+        let saved = verify_regular(meta.borrow().raw_fd())?
+        if !unchanged(info, record, saved) { fail .Blocked { message: "Published Trash metadata changed" } }
         rename_item(dir, leaf, files, name, source)?
         return TrashOutcome {
             trash_file_path: "${trash_base_dir}/files/${name}",
@@ -210,10 +212,13 @@ pub fn restore_from_trash(trash_file_path: str, trash_info_path: str, expected_d
     let fd = LinuxSys.openat2(files.raw_fd(), name, O_PATH_U64, LOCAL_ONLY) ?? fail .Blocked { message: "Cannot pin trashed file" }
     defer LinuxSys.close_fd(fd)
     let source = verify_regular(fd)?
+    let pinned = LinuxSys.openat2(info.raw_fd(), record, O_PATH_U64, LOCAL_ONLY) ?? fail invalid
+    defer LinuxSys.close_fd(pinned)
+    let before = verify_regular(pinned)?
     let raw = LinuxSys.openat2(info.raw_fd(), record, O_NONBLOCK_U64 | O_NOFOLLOW_U64, LOCAL_ONLY) ?? fail .Blocked { message: "Cannot open Trash metadata" }
     let meta = std.os.from_raw(raw)
     defer std.os.close_quiet(move meta)
-    let before = verify_regular(raw)?
+    if verify_regular(raw)? != before { fail invalid }
     let data = std.sys.Fs.read_regular_bounded_fd(meta, 16384) ?? fail invalid
     let text = data.to_str() ?? fail invalid
     let (path, _) = parse_trashinfo(text)?

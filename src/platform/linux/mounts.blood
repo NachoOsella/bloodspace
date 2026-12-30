@@ -73,7 +73,7 @@ pub fn read_mounts() -> Vec<bloodspace.core.MountInfo> needs { std.sys.Fs } fail
     parse_mountinfo(content)
 }
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct RawStatInfo {
     pub dev: u64,
     pub ino: u64,
@@ -104,6 +104,7 @@ priv fn stat_info(fd: i32, rel: [u8], flags: u32, by_fd: bool) -> RawStatInfo ne
     } else {
         let _ = LinuxSys.fstatat_full(fd, rel, flags, mut dev, mut ino, mut mode, mut nlink, mut uid, mut gid, mut size, mut blocks, mut mtime_ns, mut ctime_ns)?
     }
+    // Linux EOVERFLOW (not exported by std.os in 0.0.25).
     if blocks > std.u64.MAX / 512 { fail std.os.Errno { code: 75 } }
     RawStatInfo { dev, ino, mode, nlink, uid, gid, size, blocks, allocated_bytes: blocks * 512, mtime_ns, ctime_ns }
 }

@@ -49,9 +49,8 @@ pub fn ensure_private_dir(path: str) needs { std.sys.Fs } fails { bloodspace.cor
         if part.is_empty() { continue }
         current.push("/")
         current.push(part)
-        std.sys.Fs.create_dir_mode(current, 0o700) catch {
-            std.sys.IoError { kind: .Exists, .. } => {},
-            _ => fail .Io { message: "Cannot create application directory" },
+        if (try std.sys.Fs.create_dir_mode(current, 0o700)) is .Err(err) {
+            if err.kind != .Exists { fail .Io { message: "Cannot create application directory" } }
         }
         let st = std.sys.Fs.lstat(current) ?? fail .Io { message: "Cannot inspect application directory" }
         if st.kind != .Dir || (current == path && (st.mode & 0o7777) != 0o700) {
