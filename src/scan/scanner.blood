@@ -87,13 +87,21 @@ priv fn describe(mut e: bloodspace.core.InventoryEntry, st: bloodspace.platform.
     e.allocated_bytes = .Some(st.allocated_bytes)
 }
 
-priv fn inspect(fd: i32, mut e: bloodspace.core.InventoryEntry, mut stats: bloodspace.core.ScanStats, mut seen: std.SecureMap<str, ()>)
+priv fn is_explicit_root_scannable_magic(magic: u64) -> bool {
+    match magic & 0xffffffffu64 {
+        0x01021994 | 0x858458f6 | 0x794c7630 => true,
+        _ => false,
+    }
+}
+
+priv fn inspect(fd: i32, allowed_root_magic: u64, mut e: bloodspace.core.InventoryEntry, mut stats: bloodspace.core.ScanStats, mut seen: std.SecureMap<str, ()>)
     needs { bloodspace.platform.linux.LinuxSys } fails { std.os.Errno } {
     let st = bloodspace.platform.linux.fstat_full_info(fd)?
     describe(mut e, st)
     let magic: u64 = 0
     let _ = bloodspace.platform.linux.LinuxSys.fstatfs_magic(fd, mut magic)?
-    if bloodspace.platform.linux.is_pseudo_fs_magic(magic) {
+    let magic32 = magic & 0xffffffffu64
+    if bloodspace.platform.linux.is_pseudo_fs_magic(magic) && (allowed_root_magic == 0u64 || magic32 != allowed_root_magic) {
         e.coverage = .SkippedPseudoFs
         stats.skipped_pseudo_fs += 1
         return
@@ -134,16 +142,16 @@ priv fn inspect(fd: i32, mut e: bloodspace.core.InventoryEntry, mut stats: blood
     }
 }
 
-priv fn child(dir: std.os.DirFd, name: [u8], resolve: u64, mut e: bloodspace.core.InventoryEntry, mut stats: bloodspace.core.ScanStats, mut seen: std.SecureMap<str, ()>)
+priv fn child(dir: std.os.DirFd, name: [u8], resolve: u64, allowed_root_magic: u64, mut e: bloodspace.core.InventoryEntry, mut stats: bloodspace.core.ScanStats, mut seen: std.SecureMap<str, ()>)
     needs { bloodspace.platform.linux.LinuxSys } fails { std.os.Errno } {
     // O_PATH + O_NOFOLLOW pins even a symlink itself. Never open devices for IO.
     let flags = bloodspace.platform.linux.O_PATH_U64 | bloodspace.platform.linux.O_NOFOLLOW_U64
     let raw = bloodspace.platform.linux.LinuxSys.openat2(dir.raw_fd(), name, flags, resolve)?
     defer bloodspace.platform.linux.LinuxSys.close_fd(raw)
-    inspect(raw, mut e, mut stats, mut seen)?
+    inspect(raw, allowed_root_magic, mut e, mut stats, mut seen)?
 }
 
-priv fn enumerate(root: i32, root_len: u64, index: u64, resolve: u64, excludes: Vec<str>, cancel: std.sync.Atomic<bool>,
+priv fn enumerate(root: i32, root_len: u64, index: u64, resolve: u64, allowed_root_magic: u64, excludes: Vec<str>, cancel: std.sync.Atomic<bool>,
     mut result: ScanResult, mut seen: std.SecureMap<str, ()>, mut buf: std.bytes.Bytes)
     needs { std.os.Libc, bloodspace.platform.linux.LinuxSys } fails { std.os.Errno } {
     let parent = result.entries[index].clone()
@@ -170,7 +178,7 @@ priv fn enumerate(root: i32, root_len: u64, index: u64, resolve: u64, excludes: 
             name: bloodspace.core.escape_path_bytes(name), display_path: bloodspace.core.escape_path_bytes(path),
             raw_path: std.bytes.Bytes.into_vec(move path), kind: .Special,
         }
-        child(dir, name, resolve, mut e, mut result.stats, mut seen) catch {
+        child(dir, name, resolve, allowed_root_magic, mut e, mut result.stats, mut seen) catch {
             std.os.Errno { code } => record_issue(mut e, mut result.stats, code),
         }
         result.entries.push(move e)
@@ -193,7 +201,10 @@ priv fn walk(root_path: str, generation: u64, opts: bloodspace.core.ScanOptions,
         },
     }
     defer bloodspace.platform.linux.LinuxSys.close_fd(root)
-    inspect(root, mut e, mut result.stats, mut seen) catch {
+    let root_magic: u64 = 0u64
+    let _ = try bloodspace.platform.linux.LinuxSys.fstatfs_magic(root, mut root_magic)
+    let allowed_root_magic = if is_explicit_root_scannable_magic(root_magic) { root_magic & 0xffffffffu64 } else { 0u64 }
+    inspect(root, allowed_root_magic, mut e, mut result.stats, mut seen) catch {
         std.os.Errno { code } => record_issue(mut e, mut result.stats, code),
     }
     result.entries.push(move e)
@@ -207,7 +218,7 @@ priv fn walk(root_path: str, generation: u64, opts: bloodspace.core.ScanOptions,
         for i in first..end {
             if cancel.load(.Acquire) { return }
             if result.entries[i].kind != .Dir || result.entries[i].coverage != .Complete { continue }
-            enumerate(root, root_path.len(), i, resolve_flags(opts.cross_mounts), excludes, cancel, mut result, mut seen, mut buf) catch {
+            enumerate(root, root_path.len(), i, resolve_flags(opts.cross_mounts), allowed_root_magic, excludes, cancel, mut result, mut seen, mut buf) catch {
                 std.os.Errno { code } => record_issue(mut result.entries[i], mut result.stats, code),
             }
         }

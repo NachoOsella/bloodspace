@@ -100,17 +100,13 @@ test "special files are never read and pseudo mounts are classified by descripto
     provide { std.sys.Host, std.os.Libc, bloodspace.platform.linux.LinuxSys } {
         let t = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move t)
-        let dir = std.os.DirFd.open_dir(t.path())?
-        defer std.os.DirFd.close_quiet(move dir)
-        let magic: u64 = 0
-        let _ = bloodspace.platform.linux.LinuxSys.fstatfs_magic(dir.raw_fd(), mut magic)?
         let opts = bloodspace.core.ScanOptions { roots: [t.path()] }
         let result = scan_tree(opts, 1, std.sync.Atomic.new(false))?
-        if bloodspace.platform.linux.is_pseudo_fs_magic(magic) {
-            assert result.entries[0].coverage == .SkippedPseudoFs && result.stats.skipped_pseudo_fs == 1
-        } else {
-            assert result.stats.dirs_scanned == 1
-        }
+        assert result.stats.dirs_scanned == 1
+
+        // Kernel pseudo-filesystems such as /proc remain skipped even if requested directly.
+        let proc_scan = scan_tree(bloodspace.core.ScanOptions { roots: ["/proc/self"] }, 1, std.sync.Atomic.new(false))?
+        assert proc_scan.entries[0].coverage == .SkippedPseudoFs && proc_scan.stats.skipped_pseudo_fs == 1
 
         let base = std.sys.Fs.resolve(".")?
         let local = std.r#test.TempDir.new_in(base, "special")?

@@ -40,7 +40,7 @@ priv fn open_candidate(entry: bloodspace.core.InventoryEntry) -> std.os.Fd
     check_identity(pinned, entry)?
     let magic: u64 = 0
     let _ = bloodspace.platform.linux.LinuxSys.fstatfs_magic(pinned, mut magic) ?? fail .Io { message: "Unknown candidate filesystem" }
-    if bloodspace.platform.linux.is_pseudo_fs_magic(magic) { fail .Blocked { message: "Unsupported candidate filesystem" } }
+    if bloodspace.platform.linux.is_pseudo_fs_magic(magic) && !is_explicit_root_scannable_magic(magic) { fail .Blocked { message: "Unsupported candidate filesystem" } }
     let flags = std.sys.open_flags(.ReadNonBlockNoFollow).to_u64()
     let raw = bloodspace.platform.linux.LinuxSys.openat2(std.os.AT_FDCWD, entry.raw_path, flags, NO_LINKS) ?? fail .Blocked { message: "Cannot safely open duplicate candidate" }
     let fd = std.os.from_raw(raw)
