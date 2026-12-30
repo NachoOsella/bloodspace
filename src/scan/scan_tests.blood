@@ -121,3 +121,69 @@ test "special files are never read and pseudo mounts are classified by descripto
         assert scan.stats.special_skipped == 1 && scan.entries[1].coverage == .SkippedSpecial
     }
 }
+
+test "singleton sizes and hard links alone trigger no content opens" {
+    provide { std.sys.Host, std.os.Libc, bloodspace.platform.linux.LinuxSys } {
+        let t = std.r#test.TempDir.new_in(std.sys.Fs.resolve(".")?, "distinct")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.os.DirFd.open_dir(t.path())?
+        defer std.os.DirFd.close_quiet(move dir)
+        std.sys.write_text(t.join("a")?, "one")?
+        dir.link_at_bytes("a", dir, "b", 0)?
+        std.sys.write_text(t.join("c")?, "single")?
+        let cancel = std.sync.Atomic.new(false)
+        let scan = scan_tree(bloodspace.core.ScanOptions { roots: [t.path()] }, 1, cancel)?
+        assert scan.stats.hardlink_aliases == 1 && scan.stats.files_scanned == 3
+        // All paths become stale. Attempting to open even one would fail.
+        for name in ["a", "b", "c"] {
+            std.sys.Fs.rename(t.join(name)?, t.join("${name}.moved")?)?
+        }
+        assert find_duplicates(scan.entries, DuplicateOptions {}, cancel)?.is_empty()
+    }
+}
+
+test "duplicate stages distinguish equal samples and protect the oldest copy" {
+    provide { std.sys.Host, std.os.Libc, bloodspace.platform.linux.LinuxSys } {
+        let t = std.r#test.TempDir.new_in(std.sys.Fs.resolve(".")?, "duplicates")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.os.DirFd.open_dir(t.path())?
+        defer std.os.DirFd.close_quiet(move dir)
+        let bytes: Vec<u8> = Vec.filled(131073, 71u8)
+        let digest = bloodspace.core.blake3_hex(bytes)
+        let keeper = t.join("old")?
+        let copy = t.join("copy")?
+        std.sys.Fs.write(keeper, bytes)?
+        std.sys.Fs.set_times(keeper, .Omit, .At { value: std.time.Timestamp { ns: 1000000000 } })?
+        dir.link_at_bytes("old", dir, "other-name", 0)?
+        std.sys.Fs.write(copy, bytes)?
+        bytes[65536] = 70
+        std.sys.Fs.write(t.join("different-middle")?, bytes)?
+        bytes[0] = 69
+        std.sys.Fs.write(t.join("different-start")?, bytes)?
+        let cancel = std.sync.Atomic.new(false)
+        let scan = scan_tree(bloodspace.core.ScanOptions { roots: [t.path()] }, 1, cancel)?
+        let groups = find_duplicates(scan.entries, DuplicateOptions {}, cancel)?
+        assert groups.len() == 1 && groups[0].byte_verified && groups[0].digest_hex == digest
+        assert groups[0].members.len() == 2 && groups[0].members[0].is_keeper && !groups[0].members[1].is_keeper
+        assert groups[0].members[0].is_hardlink_group && groups[0].members[0].path == keeper
+        assert groups[0].members[1].path == copy
+        assert groups[0].reclaimable_bytes == bloodspace.platform.linux.stat_path_full(copy)?.allocated_bytes
+        scan.entries.reverse()
+        let again = find_duplicates(scan.entries, DuplicateOptions { byte_verify: false }, cancel)?
+        assert !again[0].byte_verified && again[0].members == groups[0].members
+        assert find_duplicates(scan.entries, DuplicateOptions { min_size_bytes: 131074 }, cancel)?.is_empty()
+        assert find_duplicates(scan.entries, DuplicateOptions { max_groups: 0 }, cancel)?.is_empty()
+        std.sys.Fs.rename(copy, t.join("replaced")?)?
+        std.sys.Fs.symlink(keeper, copy)?
+        assert (try find_duplicates(scan.entries, DuplicateOptions {}, cancel)).is_err()
+        cancel.store(true, .Release)
+        let interrupted = try {
+            let _ = find_duplicates(scan.entries, DuplicateOptions {}, cancel)?
+            false
+        } catch {
+            bloodspace.core.AppError.Interrupted { .. } => true,
+            _ => ?,
+        }
+        assert interrupted
+    }
+}

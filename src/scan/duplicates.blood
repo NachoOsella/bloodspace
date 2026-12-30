@@ -1,0 +1,218 @@
+namespace bloodspace.scan
+
+pub struct DuplicateOptions {
+    pub min_size_bytes: u64 = 1u64,
+    pub max_groups: u64 = 1000u64,
+    pub byte_verify: bool = true,
+}
+
+priv struct Fingerprint {
+    index: u64,
+    digest: [u8; 32],
+}
+
+priv fn check_cancel(cancel: std.sync.Atomic<bool>) fails { bloodspace.core.AppError } {
+    if cancel.load(.Acquire) { fail .Interrupted { message: "Duplicate detection cancelled" } }
+}
+
+priv fn check_identity(fd: i32, entry: bloodspace.core.InventoryEntry)
+    needs { bloodspace.platform.linux.LinuxSys } fails { bloodspace.core.AppError } {
+    let st = bloodspace.platform.linux.fstat_full_info(fd) ?? fail .Io { message: "Cannot inspect duplicate candidate" }
+    if (st.mode & 0xf000) != 0x8000 || st.dev != entry.dev || st.ino != entry.ino || st.nlink != entry.nlink ||
+        st.size != entry.logical_bytes || st.mtime_ns != entry.mtime_ns || st.ctime_ns != entry.ctime_ns ||
+        entry.allocated_bytes != .Some(st.allocated_bytes) {
+        fail .Blocked { message: "Duplicate candidate changed since inventory" }
+    }
+}
+
+priv fn open_candidate(entry: bloodspace.core.InventoryEntry) -> std.os.Fd
+    needs { std.os.Libc, bloodspace.platform.linux.LinuxSys } fails { bloodspace.core.AppError } {
+    let path = std.path.OsPath.from_bytes(entry.raw_path)
+    if !path.is_absolute() || !path.normalize().eq_bytes(entry.raw_path) {
+        fail .Blocked { message: "Invalid duplicate candidate path" }
+    }
+    let flags = std.sys.open_flags(.ReadNonBlockNoFollow).to_u64()
+    let raw = bloodspace.platform.linux.LinuxSys.openat2(std.os.AT_FDCWD, entry.raw_path, flags, NO_LINKS) ?? fail .Blocked { message: "Cannot safely open duplicate candidate" }
+    let fd = std.os.from_raw(raw)
+    errdefer std.os.close_quiet(move fd)
+    check_identity(raw, entry)?
+    let magic: u64 = 0
+    let _ = bloodspace.platform.linux.LinuxSys.fstatfs_magic(raw, mut magic) ?? fail .Io { message: "Unknown candidate filesystem" }
+    if bloodspace.platform.linux.is_pseudo_fs_magic(magic) { fail .Blocked { message: "Unsupported candidate filesystem" } }
+    fd
+}
+
+priv fn read_chunk(fd: std.os.Fd, offset: u64, n: u64, mut buf: std.bytes.Bytes)
+    needs { std.sys.Fs } fails { bloodspace.core.AppError } {
+    buf.clear()
+    let got = std.sys.Fs.read_at(fd, offset, n, mut buf) ?? fail .Io { message: "Duplicate candidate read failed" }
+    if got != n { fail .Blocked { message: "Duplicate candidate truncated during read" } }
+}
+
+priv fn digest_file(entry: bloodspace.core.InventoryEntry, partial: bool, cancel: std.sync.Atomic<bool>, mut buf: std.bytes.Bytes) -> [u8; 32]
+    needs { std.sys.Fs, std.os.Libc, bloodspace.platform.linux.LinuxSys } fails { bloodspace.core.AppError } {
+    check_cancel(cancel)?
+    let fd = open_candidate(entry)?
+    defer std.os.close_quiet(move fd)
+    let hash = std.hash.Blake3.new()
+    let size = entry.logical_bytes
+    if partial {
+        let n = std.num.min(4096u64, size)
+        read_chunk(fd, 0, n, mut buf)?
+        hash.update(buf)
+        if size > n {
+            read_chunk(fd, size - n, n, mut buf)?
+            hash.update(buf)
+        }
+    } else {
+        let offset: u64 = 0
+        while offset < size {
+            check_cancel(cancel)?
+            let n = std.num.min(65536u64, size - offset)
+            read_chunk(fd, offset, n, mut buf)?
+            hash.update(buf)
+            offset += n
+        }
+    }
+    check_identity(fd.borrow().raw_fd(), entry)?
+    hash.finish()
+}
+
+priv fn verify_pair(a: bloodspace.core.InventoryEntry, b: bloodspace.core.InventoryEntry, cancel: std.sync.Atomic<bool>)
+    needs { std.sys.Fs, std.os.Libc, bloodspace.platform.linux.LinuxSys } fails { bloodspace.core.AppError } {
+    check_cancel(cancel)?
+    let left = open_candidate(a)?
+    defer std.os.close_quiet(move left)
+    let right = open_candidate(b)?
+    defer std.os.close_quiet(move right)
+    let x = std.bytes.Bytes.with_capacity(65536)
+    let y = std.bytes.Bytes.with_capacity(65536)
+    let offset: u64 = 0
+    while offset < a.logical_bytes {
+        check_cancel(cancel)?
+        let n = std.num.min(65536u64, a.logical_bytes - offset)
+        read_chunk(left, offset, n, mut x)?
+        read_chunk(right, offset, n, mut y)?
+        if !std.bytes.eq(x, y) { fail .Blocked { message: "Digest match failed byte verification" } }
+        offset += n
+    }
+    check_identity(left.borrow().raw_fd(), a)?
+    check_identity(right.borrow().raw_fd(), b)?
+}
+
+priv fn keeper_order(a: bloodspace.core.InventoryEntry, b: bloodspace.core.InventoryEntry) -> Ordering {
+    if a.mtime_ns != b.mtime_ns { return a.mtime_ns.cmp(b.mtime_ns) }
+    std.bytes.cmp(a.raw_path, b.raw_path)
+}
+
+/// Use sorted inventory indices so untrusted inode, size and digest keys never
+/// enter an unseeded hash table. Collapse aliases before doing any content IO.
+priv fn distinct_files(entries: Vec<bloodspace.core.InventoryEntry>, min_size: u64, cancel: std.sync.Atomic<bool>) -> Vec<u64>
+    fails { bloodspace.core.AppError } {
+    let indices: Vec<u64> = []
+    for i in 0u64..entries.len() {
+        check_cancel(cancel)?
+        let e = entries[i]
+        if e.kind == .File && e.coverage == .Complete && e.logical_bytes >= min_size && e.ino != 0 && e.nlink != 0 {
+            indices.push(i)
+        }
+    }
+    indices.sort_by { i, j =>
+        if entries[i].dev != entries[j].dev { entries[i].dev.cmp(entries[j].dev) }
+        else if entries[i].ino != entries[j].ino { entries[i].ino.cmp(entries[j].ino) }
+        else { keeper_order(entries[i], entries[j]) }
+    }
+    let distinct: Vec<u64> = []
+    for i in indices {
+        check_cancel(cancel)?
+        if !distinct.is_empty() {
+            let j = distinct[distinct.len() - 1]
+            if entries[j].dev == entries[i].dev && entries[j].ino == entries[i].ino { continue }
+        }
+        distinct.push(i)
+    }
+    distinct.sort_by { i, j =>
+        if entries[i].logical_bytes != entries[j].logical_bytes { entries[i].logical_bytes.cmp(entries[j].logical_bytes) }
+        else { keeper_order(entries[i], entries[j]) }
+    }
+    distinct
+}
+
+priv fn digest_end(items: Vec<Fingerprint>, start: u64) -> u64 {
+    let end = start + 1
+    while end < items.len() && std.bytes.eq(items[start].digest, items[end].digest) { end += 1 }
+    end
+}
+
+priv fn make_group(entries: Vec<bloodspace.core.InventoryEntry>, matches: [Fingerprint], verify: bool, cancel: std.sync.Atomic<bool>) -> bloodspace.core.DuplicateGroup
+    needs { std.sys.Fs, std.os.Libc, bloodspace.platform.linux.LinuxSys } fails { bloodspace.core.AppError } {
+    let keeper = matches[0].index
+    let digest = bloodspace.core.bytes_to_hex(matches[0].digest)
+    let group = bloodspace.core.DuplicateGroup {
+        id: "blake3-${digest}", digest_hex: digest, logical_bytes: entries[keeper].logical_bytes,
+    }
+    for item in matches {
+        check_cancel(cancel)?
+        let e = entries[item.index]
+        let first = item.index == keeper
+        if !first && verify { verify_pair(entries[keeper], e, cancel)? }
+        let allocated = e.allocated_bytes ?? 0
+        // Removing one name for a multiply linked inode need not recover anything.
+        if !first && e.nlink == 1 { group.reclaimable_bytes = group.reclaimable_bytes.saturating_add(allocated) }
+        group.members.push(bloodspace.core.DuplicateMember {
+            path: bloodspace.core.escape_path_bytes(e.raw_path), raw_path: e.raw_path.clone(),
+            dev: e.dev, ino: e.ino, logical_bytes: e.logical_bytes, allocated_bytes: allocated,
+            nlink: e.nlink, mtime_ns: e.mtime_ns, is_keeper: first, is_hardlink_group: e.nlink > 1,
+        })
+    }
+    group.byte_verified = verify
+    group
+}
+
+pub fn find_duplicates(entries: Vec<bloodspace.core.InventoryEntry>, opts: DuplicateOptions, cancel: std.sync.Atomic<bool>) -> Vec<bloodspace.core.DuplicateGroup>
+    needs { std.sys.Fs, std.os.Libc, bloodspace.platform.linux.LinuxSys } fails { bloodspace.core.AppError } {
+    bloodspace.platform.linux.ensure_not_root()?
+    check_cancel(cancel)?
+    if opts.max_groups == 0 { return [] }
+    let indices = distinct_files(entries, opts.min_size_bytes, cancel)?
+    let groups: Vec<bloodspace.core.DuplicateGroup> = []
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    let start: u64 = 0
+    while start < indices.len() {
+        check_cancel(cancel)?
+        let end = start + 1
+        while end < indices.len() && entries[indices[end]].logical_bytes == entries[indices[start]].logical_bytes { end += 1 }
+        let batch = indices.view_of()[start..end]
+        start = end
+        if batch.len() < 2 { continue }
+        let samples: Vec<Fingerprint> = []
+        for index in batch {
+            samples.push(Fingerprint { index, digest: digest_file(entries[index], true, cancel, mut buf)? })
+        }
+        // Stable sorts preserve the deterministic keeper order within equal digests.
+        samples.sort_by { a, b => std.bytes.cmp(a.digest, b.digest) }
+        let i: u64 = 0
+        while i < samples.len() {
+            let next = digest_end(samples, i)
+            let candidates = samples.view_of()[i..next]
+            i = next
+            if candidates.len() < 2 { continue }
+            let full: Vec<Fingerprint> = []
+            for item in candidates {
+                let digest = digest_file(entries[item.index], false, cancel, mut buf)?
+                full.push(Fingerprint { index: item.index, digest })
+            }
+            full.sort_by { a, b => std.bytes.cmp(a.digest, b.digest) }
+            let j: u64 = 0
+            while j < full.len() {
+                let stop = digest_end(full, j)
+                if stop > j + 1 {
+                    groups.push(make_group(entries, full.view_of()[j..stop], opts.byte_verify, cancel)?)
+                    if groups.len() == opts.max_groups { return groups }
+                }
+                j = stop
+            }
+        }
+    }
+    groups
+}
