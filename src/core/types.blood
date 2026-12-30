@@ -1,0 +1,681 @@
+namespace bloodspace.core
+
+/// Application version shared across CLI, GUI, and schema envelopes.
+pub const VERSION: str = "0.1.0"
+
+/// Public CLI/JSON contract schema version.
+pub const SCHEMA_VERSION: u64 = 1u64
+
+/// Standard CLI exit codes defined in docs/CLI.md.
+pub const EXIT_OK: u8 = 0u8
+pub const EXIT_OP_FAILURE: u8 = 1u8
+pub const EXIT_INVALID_INPUT: u8 = 2u8
+pub const EXIT_PARTIAL: u8 = 3u8
+pub const EXIT_STALE_OR_BLOCKED: u8 = 4u8
+pub const EXIT_AUTH_REQUIRED: u8 = 5u8
+pub const EXIT_INTERRUPTED: u8 = 130u8
+
+/// Filesystem object classification.
+@derive(Copy, Eq, Show)
+pub enum EntryKind {
+    File,
+    Dir,
+    Symlink,
+    Special,
+}
+
+pub fn EntryKind.code(k: EntryKind) -> str {
+    match k {
+        .File => "file",
+        .Dir => "dir",
+        .Symlink => "symlink",
+        .Special => "special",
+    }
+}
+
+pub fn EntryKind.from_code(s: str) -> Option<EntryKind> {
+    if s == "file" {
+        .Some(.File)
+    } else if s == "dir" {
+        .Some(.Dir)
+    } else if s == "symlink" {
+        .Some(.Symlink)
+    } else if s == "special" {
+        .Some(.Special)
+    } else {
+        .None
+    }
+}
+
+/// Coverage and error status of a scanned inventory entry.
+@derive(Copy, Eq, Show)
+pub enum CoverageState {
+    Complete,
+    Denied,
+    SkippedMount,
+    SkippedPseudoFs,
+    SkippedSymlink,
+    SkippedSpecial,
+    Error,
+}
+
+pub fn CoverageState.code(c: CoverageState) -> str {
+    match c {
+        .Complete => "complete",
+        .Denied => "denied",
+        .SkippedMount => "skipped_mount",
+        .SkippedPseudoFs => "skipped_pseudo_fs",
+        .SkippedSymlink => "skipped_symlink",
+        .SkippedSpecial => "skipped_special",
+        .Error => "error",
+    }
+}
+
+pub fn CoverageState.from_code(s: str) -> CoverageState {
+    if s == "complete" {
+        .Complete
+    } else if s == "denied" {
+        .Denied
+    } else if s == "skipped_mount" {
+        .SkippedMount
+    } else if s == "skipped_pseudo_fs" {
+        .SkippedPseudoFs
+    } else if s == "skipped_symlink" {
+        .SkippedSymlink
+    } else if s == "skipped_special" {
+        .SkippedSpecial
+    } else {
+        .Error
+    }
+}
+
+/// A scanned filesystem inventory record.
+/// Raw bytes are preserved alongside lossless escaped display paths for non-UTF-8 Unix filenames.
+@derive(Eq)
+pub struct InventoryEntry {
+    pub id: u64 = 0u64,
+    pub parent_id: Option<u64> = .None,
+    pub raw_path: Vec<u8> = [],
+    pub display_path: str = "",
+    pub name: str = "",
+    pub dev: u64 = 0u64,
+    pub ino: u64 = 0u64,
+    pub kind: EntryKind = .File,
+    pub logical_bytes: u64 = 0u64,
+    pub allocated_bytes: Option<u64> = .None,
+    pub attributed_allocated_bytes: u64 = 0u64,
+    pub nlink: u64 = 1u64,
+    pub mode: u32 = 0u32,
+    pub uid: u32 = 0u32,
+    pub gid: u32 = 0u32,
+    pub mtime_ns: i64 = 0i64,
+    pub ctime_ns: i64 = 0i64,
+    pub scan_generation: u64 = 0u64,
+    pub coverage: CoverageState = .Complete,
+    pub is_sparse: bool = false,
+    pub is_hardlink_alias: bool = false,
+    pub allocation_uncertain: bool = false,
+    pub error_message: Option<str> = .None,
+}
+
+/// Filesystem volume capacity measurement from statvfs.
+@derive(Eq, Show)
+pub struct VolumeInfo {
+    pub mount_point: str = "",
+    pub fs_type: str = "",
+    pub source: str = "",
+    pub dev: u64 = 0u64,
+    pub total_bytes: u64 = 0u64,
+    pub free_bytes: u64 = 0u64,
+    pub available_bytes: u64 = 0u64,
+    pub used_bytes: u64 = 0u64,
+    pub total_inodes: u64 = 0u64,
+    pub free_inodes: u64 = 0u64,
+    pub read_only: bool = false,
+    pub is_pseudo: bool = false,
+    pub is_bind: bool = false,
+}
+
+/// Parsed Linux mount table entry from /proc/self/mountinfo.
+@derive(Eq, Show)
+pub struct MountInfo {
+    pub mount_id: u64 = 0u64,
+    pub parent_id: u64 = 0u64,
+    pub major: u64 = 0u64,
+    pub minor: u64 = 0u64,
+    pub root: str = "",
+    pub mount_point: str = "",
+    pub fs_type: str = "",
+    pub source: str = "",
+    pub read_only: bool = false,
+    pub is_pseudo: bool = false,
+    pub is_bind: bool = false,
+}
+
+/// Scanner configuration for a single scan execution.
+@derive(Eq)
+pub struct ScanOptions {
+    pub roots: Vec<str> = [],
+    pub cross_mounts: bool = false,
+    pub follow_symlinks: bool = false,
+    pub max_workers: u64 = 4u64,
+    pub max_open_fds: u64 = 128u64,
+    pub max_depth: u64 = 256u64,
+    pub exclude_paths: Vec<str> = [],
+}
+
+/// Live or final statistics of a scan run.
+@derive(Eq, Show)
+pub struct ScanStats {
+    pub entries_scanned: u64 = 0u64,
+    pub dirs_scanned: u64 = 0u64,
+    pub files_scanned: u64 = 0u64,
+    pub symlinks_seen: u64 = 0u64,
+    pub special_skipped: u64 = 0u64,
+    pub hardlink_aliases: u64 = 0u64,
+    pub sparse_files: u64 = 0u64,
+    pub denied_entries: u64 = 0u64,
+    pub error_entries: u64 = 0u64,
+    pub skipped_mounts: u64 = 0u64,
+    pub skipped_pseudo_fs: u64 = 0u64,
+    pub total_logical_bytes: u64 = 0u64,
+    pub total_allocated_bytes: u64 = 0u64,
+    pub elapsed_ms: u64 = 0u64,
+    pub cancelled: bool = false,
+    pub partial: bool = false,
+}
+
+/// Snapshot completion status stored in the local index.
+@derive(Copy, Eq, Show)
+pub enum SnapshotStatus {
+    InProgress,
+    Complete,
+    Partial,
+    Cancelled,
+    Invalidated,
+}
+
+pub fn SnapshotStatus.code(s: SnapshotStatus) -> str {
+    match s {
+        .InProgress => "in_progress",
+        .Complete => "complete",
+        .Partial => "partial",
+        .Cancelled => "cancelled",
+        .Invalidated => "invalidated",
+    }
+}
+
+pub fn SnapshotStatus.from_code(s: str) -> SnapshotStatus {
+    if s == "complete" {
+        .Complete
+    } else if s == "partial" {
+        .Partial
+    } else if s == "cancelled" {
+        .Cancelled
+    } else if s == "invalidated" {
+        .Invalidated
+    } else {
+        .InProgress
+    }
+}
+
+/// Persisted snapshot metadata.
+@derive(Eq, Show)
+pub struct SnapshotMeta {
+    pub id: str = "",
+    pub generation: u64 = 0u64,
+    pub root_path: str = "",
+    pub started_at_ns: i64 = 0i64,
+    pub completed_at_ns: Option<i64> = .None,
+    pub status: SnapshotStatus = .InProgress,
+    pub stats: ScanStats = ScanStats {},
+    pub stale: bool = false,
+    pub stale_reason: Option<str> = .None,
+}
+
+/// Aggregated node for top/explorer/treemap queries.
+@derive(Eq, Show)
+pub struct TreeNode {
+    pub id: u64 = 0u64,
+    pub parent_id: Option<u64> = .None,
+    pub path: str = "",
+    pub name: str = "",
+    pub kind: EntryKind = .Dir,
+    pub logical_bytes: u64 = 0u64,
+    pub allocated_bytes: u64 = 0u64,
+    pub item_count: u64 = 0u64,
+    pub mtime_ns: i64 = 0i64,
+    pub coverage: CoverageState = .Complete,
+    pub allocation_uncertain: bool = false,
+    pub is_other_bucket: bool = false,
+}
+
+/// Growth delta between two snapshots for a path.
+@derive(Eq, Show)
+pub struct GrowthEntry {
+    pub path: str = "",
+    pub kind: EntryKind = .Dir,
+    pub before_logical_bytes: u64 = 0u64,
+    pub after_logical_bytes: u64 = 0u64,
+    pub delta_logical_bytes: i64 = 0i64,
+    pub before_allocated_bytes: u64 = 0u64,
+    pub after_allocated_bytes: u64 = 0u64,
+    pub delta_allocated_bytes: i64 = 0i64,
+}
+
+/// Verified exact duplicate file member.
+@derive(Eq, Show)
+pub struct DuplicateMember {
+    pub path: str = "",
+    pub raw_path: Vec<u8> = [],
+    pub dev: u64 = 0u64,
+    pub ino: u64 = 0u64,
+    pub logical_bytes: u64 = 0u64,
+    pub allocated_bytes: u64 = 0u64,
+    pub nlink: u64 = 1u64,
+    pub mtime_ns: i64 = 0i64,
+    pub is_keeper: bool = false,
+    pub is_hardlink_group: bool = false,
+}
+
+/// Group of verified byte-identical duplicate files (distinct inodes).
+@derive(Eq, Show)
+pub struct DuplicateGroup {
+    pub id: str = "",
+    pub digest_hex: str = "",
+    pub logical_bytes: u64 = 0u64,
+    pub byte_verified: bool = false,
+    pub reclaimable_bytes: u64 = 0u64,
+    pub members: Vec<DuplicateMember> = [],
+}
+
+/// Safety risk classification defined in docs/SAFETY.md.
+@derive(Copy, Eq, Ord, Show)
+pub enum RiskLevel {
+    Informational,
+    Review,
+    HighRisk,
+    Protected,
+}
+
+pub fn RiskLevel.code(r: RiskLevel) -> str {
+    match r {
+        .Informational => "informational",
+        .Review => "review",
+        .HighRisk => "high_risk",
+        .Protected => "protected",
+    }
+}
+
+pub fn RiskLevel.from_code(s: str) -> Option<RiskLevel> {
+    if s == "informational" {
+        .Some(.Informational)
+    } else if s == "review" {
+        .Some(.Review)
+    } else if s == "high_risk" {
+        .Some(.HighRisk)
+    } else if s == "protected" {
+        .Some(.Protected)
+    } else {
+        .None
+    }
+}
+
+pub fn RiskLevel.rank(r: RiskLevel) -> u8 {
+    match r {
+        .Informational => 0u8,
+        .Review => 1u8,
+        .HighRisk => 2u8,
+        .Protected => 3u8,
+    }
+}
+
+/// Allowed cleanup action kinds (narrow allowlist, never arbitrary shell).
+@derive(Copy, Eq, Show)
+pub enum ActionKind {
+    SuggestOnly,
+    Trash,
+    DeletePermanent,
+    ToolManaged,
+    Blocked,
+}
+
+pub fn ActionKind.code(a: ActionKind) -> str {
+    match a {
+        .SuggestOnly => "suggest",
+        .Trash => "trash",
+        .DeletePermanent => "delete",
+        .ToolManaged => "tool_managed",
+        .Blocked => "blocked",
+    }
+}
+
+pub fn ActionKind.from_code(s: str) -> Option<ActionKind> {
+    if s == "suggest" {
+        .Some(.SuggestOnly)
+    } else if s == "trash" {
+        .Some(.Trash)
+    } else if s == "delete" {
+        .Some(.DeletePermanent)
+    } else if s == "tool_managed" {
+        .Some(.ToolManaged)
+    } else if s == "blocked" {
+        .Some(.Blocked)
+    } else {
+        .None
+    }
+}
+
+/// Reversibility guarantee shown honestly to users and agents.
+@derive(Copy, Eq, Show)
+pub enum Reversibility {
+    TrashRecoverable,
+    Irreversible,
+    NoneReadOnly,
+}
+
+pub fn Reversibility.code(r: Reversibility) -> str {
+    match r {
+        .TrashRecoverable => "trash_recoverable",
+        .Irreversible => "irreversible",
+        .NoneReadOnly => "read_only",
+    }
+}
+
+/// Structured evidence supporting a cleanup candidate.
+@derive(Eq, Show)
+pub struct EvidenceItem {
+    pub key: str = "",
+    pub value: str = "",
+}
+
+/// Candidate produced by an evidence-based detector (strictly read-only).
+@derive(Eq, Show)
+pub struct Candidate {
+    pub id: str = "",
+    pub detector: str = "",
+    pub rule_id: Option<str> = .None,
+    pub path: str = "",
+    pub raw_path: Vec<u8> = [],
+    pub root_path: str = "",
+    pub dev: u64 = 0u64,
+    pub ino: u64 = 0u64,
+    pub kind: EntryKind = .Dir,
+    pub logical_bytes: u64 = 0u64,
+    pub allocated_bytes: u64 = 0u64,
+    pub mtime_ns: i64 = 0i64,
+    pub ctime_ns: i64 = 0i64,
+    pub nlink: u64 = 1u64,
+    pub risk: RiskLevel = .Informational,
+    pub proposed_action: ActionKind = .SuggestOnly,
+    pub reversibility: Reversibility = .NoneReadOnly,
+    pub tool_owner: Option<str> = .None,
+    pub reason_code: str = "",
+    pub reason: str = "",
+    pub side_effects: str = "",
+    pub limitations: str = "",
+    pub blocked_reason: Option<str> = .None,
+    pub evidence: Vec<EvidenceItem> = [],
+}
+
+/// Immutable cleanup plan status.
+@derive(Copy, Eq, Show)
+pub enum PlanStatus {
+    Ready,
+    Blocked,
+    Stale,
+    Applied,
+    Partial,
+    Expired,
+}
+
+pub fn PlanStatus.code(s: PlanStatus) -> str {
+    match s {
+        .Ready => "ready",
+        .Blocked => "blocked",
+        .Stale => "stale",
+        .Applied => "applied",
+        .Partial => "partial",
+        .Expired => "expired",
+    }
+}
+
+pub fn PlanStatus.from_code(s: str) -> PlanStatus {
+    if s == "ready" {
+        .Ready
+    } else if s == "blocked" {
+        .Blocked
+    } else if s == "stale" {
+        .Stale
+    } else if s == "applied" {
+        .Applied
+    } else if s == "partial" {
+        .Partial
+    } else {
+        .Expired
+    }
+}
+
+/// Single item inside an immutable cleanup plan.
+@derive(Eq, Show)
+pub struct PlanItem {
+    pub id: str = "",
+    pub detector: str = "",
+    pub rule_id: Option<str> = .None,
+    pub path: str = "",
+    pub raw_path: Vec<u8> = [],
+    pub root_path: str = "",
+    pub dev: u64 = 0u64,
+    pub ino: u64 = 0u64,
+    pub kind: EntryKind = .File,
+    pub logical_bytes: u64 = 0u64,
+    pub allocated_bytes: u64 = 0u64,
+    pub mtime_ns: i64 = 0i64,
+    pub ctime_ns: i64 = 0i64,
+    pub nlink: u64 = 1u64,
+    pub risk: RiskLevel = .Review,
+    pub action: ActionKind = .Trash,
+    pub reversibility: Reversibility = .TrashRecoverable,
+    pub reason_code: str = "",
+    pub reason: str = "",
+    pub side_effects: str = "",
+    pub excluded: bool = false,
+    pub blocked_reason: Option<str> = .None,
+}
+
+/// Immutable, versioned cleanup plan.
+/// Separately reports estimated immediate reclaim vs bytes moved to Trash.
+@derive(Eq, Show)
+pub struct CleanupPlan {
+    pub schema_version: u64 = SCHEMA_VERSION,
+    pub plan_id: str = "",
+    pub snapshot_id: str = "",
+    pub profile: str = "conservative",
+    pub status: PlanStatus = .Ready,
+    pub created_at_ns: i64 = 0i64,
+    pub expires_at_ns: i64 = 0i64,
+    pub config_digest: str = "",
+    pub plan_digest: str = "",
+    pub estimated_immediate_reclaim_bytes: u64 = 0u64,
+    pub estimated_trashed_bytes: u64 = 0u64,
+    pub requires_authorization: bool = true,
+    pub items: Vec<PlanItem> = [],
+    pub excluded_items: Vec<PlanItem> = [],
+}
+
+/// Explicit, scoped, revocable authorization bound to one exact plan digest.
+@derive(Eq, Show)
+pub struct AuthToken {
+    pub token_id: str = "",
+    pub plan_id: str = "",
+    pub plan_digest: str = "",
+    pub config_digest: str = "",
+    pub issued_at_ns: i64 = 0i64,
+    pub expires_at_ns: i64 = 0i64,
+    pub channel: str = "",
+    pub signature: str = "",
+    pub revoked: bool = false,
+}
+
+/// Per-item execution state in the durable operation journal.
+@derive(Copy, Eq, Show)
+pub enum JournalState {
+    Planned,
+    Executing,
+    Trashed,
+    Deleted,
+    Skipped,
+    Failed,
+    Reconciled,
+    Restored,
+}
+
+pub fn JournalState.code(s: JournalState) -> str {
+    match s {
+        .Planned => "planned",
+        .Executing => "executing",
+        .Trashed => "trashed",
+        .Deleted => "deleted",
+        .Skipped => "skipped",
+        .Failed => "failed",
+        .Reconciled => "reconciled",
+        .Restored => "restored",
+    }
+}
+
+pub fn JournalState.from_code(s: str) -> JournalState {
+    if s == "planned" {
+        .Planned
+    } else if s == "executing" {
+        .Executing
+    } else if s == "trashed" {
+        .Trashed
+    } else if s == "deleted" {
+        .Deleted
+    } else if s == "skipped" {
+        .Skipped
+    } else if s == "failed" {
+        .Failed
+    } else if s == "reconciled" {
+        .Reconciled
+    } else {
+        .Restored
+    }
+}
+
+/// Persisted operation journal entry for crash recovery and undo.
+@derive(Eq, Show)
+pub struct JournalItem {
+    pub item_id: str = "",
+    pub path: str = "",
+    pub action: ActionKind = .Trash,
+    pub state: JournalState = .Planned,
+    pub dev: u64 = 0u64,
+    pub ino: u64 = 0u64,
+    pub logical_bytes: u64 = 0u64,
+    pub allocated_bytes: u64 = 0u64,
+    pub trash_file_path: Option<str> = .None,
+    pub trash_info_path: Option<str> = .None,
+    pub restorable: bool = false,
+    pub message: Option<str> = .None,
+    pub updated_at_ns: i64 = 0i64,
+}
+
+/// Persisted cleanup operation outcome.
+@derive(Eq, Show)
+pub struct OperationRecord {
+    pub operation_id: str = "",
+    pub plan_id: str = "",
+    pub plan_digest: str = "",
+    pub started_at_ns: i64 = 0i64,
+    pub completed_at_ns: Option<i64> = .None,
+    pub status: str = "in_progress",
+    pub observed_avail_before_bytes: Option<u64> = .None,
+    pub observed_avail_after_bytes: Option<u64> = .None,
+    pub observed_freed_delta_bytes: Option<i64> = .None,
+    pub trashed_bytes: u64 = 0u64,
+    pub deleted_bytes: u64 = 0u64,
+    pub items_succeeded: u64 = 0u64,
+    pub items_skipped: u64 = 0u64,
+    pub items_failed: u64 = 0u64,
+    pub items: Vec<JournalItem> = [],
+}
+
+/// Result of attempting to restore a trashed operation.
+@derive(Eq, Show)
+pub struct UndoResult {
+    pub operation_id: str = "",
+    pub status: str = "",
+    pub restored_count: u64 = 0u64,
+    pub skipped_count: u64 = 0u64,
+    pub failed_count: u64 = 0u64,
+    pub items: Vec<JournalItem> = [],
+}
+
+/// Shared structured application error across engine, CLI, and GUI.
+@derive(Eq, Show)
+pub enum AppError {
+    InvalidInput { message: str },
+    ConfigInvalid { location: str, message: str },
+    NotFound { message: str },
+    Denied { message: str },
+    StalePlan { message: str },
+    Blocked { message: str },
+    AuthRequired { message: str },
+    Interrupted { message: str },
+    Io { message: str },
+    Db { message: str },
+    Unsupported { message: str },
+    RootForbidden { message: str },
+}
+
+pub fn AppError.exit_code(e: AppError) -> u8 {
+    match e {
+        .InvalidInput { .. } => EXIT_INVALID_INPUT,
+        .ConfigInvalid { .. } => EXIT_INVALID_INPUT,
+        .StalePlan { .. } => EXIT_STALE_OR_BLOCKED,
+        .Blocked { .. } => EXIT_STALE_OR_BLOCKED,
+        .RootForbidden { .. } => EXIT_STALE_OR_BLOCKED,
+        .AuthRequired { .. } => EXIT_AUTH_REQUIRED,
+        .Interrupted { .. } => EXIT_INTERRUPTED,
+        .NotFound { .. } => EXIT_OP_FAILURE,
+        .Denied { .. } => EXIT_OP_FAILURE,
+        .Io { .. } => EXIT_OP_FAILURE,
+        .Db { .. } => EXIT_OP_FAILURE,
+        .Unsupported { .. } => EXIT_OP_FAILURE,
+    }
+}
+
+pub fn AppError.code(e: AppError) -> str {
+    match e {
+        .InvalidInput { .. } => "invalid_input",
+        .ConfigInvalid { .. } => "config_invalid",
+        .NotFound { .. } => "not_found",
+        .Denied { .. } => "permission_denied",
+        .StalePlan { .. } => "stale_plan",
+        .Blocked { .. } => "blocked",
+        .AuthRequired { .. } => "authorization_required",
+        .Interrupted { .. } => "interrupted",
+        .Io { .. } => "io_error",
+        .Db { .. } => "db_error",
+        .Unsupported { .. } => "unsupported",
+        .RootForbidden { .. } => "root_forbidden",
+    }
+}
+
+pub fn AppError.message(e: AppError) -> str {
+    match e {
+        .InvalidInput { message } => message.clone(),
+        .ConfigInvalid { location, message } => "${location}: ${message}",
+        .NotFound { message } => message.clone(),
+        .Denied { message } => message.clone(),
+        .StalePlan { message } => message.clone(),
+        .Blocked { message } => message.clone(),
+        .AuthRequired { message } => message.clone(),
+        .Interrupted { message } => message.clone(),
+        .Io { message } => message.clone(),
+        .Db { message } => message.clone(),
+        .Unsupported { message } => message.clone(),
+        .RootForbidden { message } => message.clone(),
+    }
+}

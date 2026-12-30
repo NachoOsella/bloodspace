@@ -1,0 +1,49 @@
+namespace bloodspace.core
+
+test "format_bytes distinguishes decimal and binary units" {
+    assert format_bytes(0u64, .Decimal) == "0 B"
+    assert format_bytes(999u64, .Decimal) == "999 B"
+    assert format_bytes(1000u64, .Decimal) == "1 KB"
+    assert format_bytes(1500u64, .Decimal) == "1.5 KB"
+    assert format_bytes(1024u64, .Binary) == "1 KiB"
+    assert format_bytes(1536u64, .Binary) == "1.5 KiB"
+    assert format_bytes(1073741824u64, .Binary) == "1 GiB"
+    assert format_bytes(1000000000u64, .Decimal) == "1 GB"
+}
+
+test "parse_byte_size parses decimal and binary units explicitly" {
+    assert parse_byte_size("20GB")? == 20000000000u64
+    assert parse_byte_size("2GiB")? == 2147483648u64
+    assert parse_byte_size("512MB")? == 512000000u64
+    assert parse_byte_size("4096")? == 4096u64
+    assert parse_byte_size("1024B")? == 1024u64
+    let bad = try {
+        let _ = parse_byte_size("20XB")?
+        false
+    } catch {
+        AppError.InvalidInput { .. } => true,
+        _ => ?,
+    }
+    assert bad
+}
+
+test "parse_duration_ns parses standard durations" {
+    assert parse_duration_ns("7d")? == 604800000000000i64
+    assert parse_duration_ns("24h")? == 86400000000000i64
+    assert parse_duration_ns("30m")? == 1800000000000i64
+    assert parse_duration_ns("10s")? == 10000000000i64
+}
+
+test "escape_path_bytes handles UTF-8, newlines, and invalid UTF-8 losslessly" {
+    assert escape_path_bytes("/home/user/docs") == "/home/user/docs"
+    let bad_utf8: [u8; 4] = [47u8, 255u8, 10u8, 97u8]
+    assert escape_path_bytes(bad_utf8) == "/\\xff\\x0aa"
+}
+
+test "sha256_hex and blake3_hex produce 64-char hex" {
+    let s = sha256_hex("bloodspace")
+    let b = blake3_hex("bloodspace")
+    assert s.len() == 64u64
+    assert b.len() == 64u64
+    assert s != b
+}

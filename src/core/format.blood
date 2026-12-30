@@ -1,0 +1,277 @@
+namespace bloodspace.core
+
+/// Unit base for human-readable size formatting.
+@derive(Copy, Eq, Show)
+pub enum SizeUnitBase {
+    Decimal,
+    Binary,
+}
+
+/// Format bytes with explicit decimal (KB/MB/GB/TB) or binary (KiB/MiB/GiB/TiB) units.
+pub fn format_bytes(bytes: u64, base: SizeUnitBase) -> str {
+    let step: u64 = match base {
+        .Decimal => 1000u64,
+        .Binary => 1024u64,
+    }
+    let units: [str; 5] = match base {
+        .Decimal => ["B", "KB", "MB", "GB", "TB"],
+        .Binary => ["B", "KiB", "MiB", "GiB", "TiB"],
+    }
+    if bytes < step {
+        return "${bytes} B"
+    }
+    let idx: u64 = 0u64
+    let whole: u64 = bytes
+    let rem: u64 = 0u64
+    while whole >= step && idx < 4u64 {
+        rem = whole % step
+        whole = whole / step
+        idx += 1u64
+    }
+    let tenths: u64 = (rem * 10u64) / step
+    let unit = units[idx]
+    if whole >= 100u64 || tenths == 0u64 {
+        "${whole} ${unit}"
+    } else {
+        "${whole}.${tenths} ${unit}"
+    }
+}
+
+/// Format signed byte delta with explicit +/- sign.
+pub fn format_signed_bytes(delta: i64, base: SizeUnitBase) -> str {
+    if delta == 0i64 {
+        return "0 B"
+    }
+    if delta > 0i64 {
+        let mag = delta.to_u64()
+        let txt = format_bytes(mag, base)
+        return "+${txt}"
+    }
+    if delta == std.i64.MIN {
+        let txt = format_bytes(9223372036854775808u64, base)
+        return "-${txt}"
+    }
+    let mag = (0i64 - delta).to_u64()
+    let txt = format_bytes(mag, base)
+    "-${txt}"
+}
+
+/// Parse an explicit byte quantity string (e.g. "20GB", "10GiB", "512MB", "4096B", "1024").
+/// Decimal units: KB=1000, MB=1000^2, GB=1000^3, TB=1000^4.
+/// Binary units: KiB=1024, MiB=1024^2, GiB=1024^3, TiB=1024^4.
+pub fn parse_byte_size(raw: str) -> u64 fails { AppError } {
+    let trimmed = trim_ascii(raw)
+    if trimmed.is_empty() {
+        fail AppError.InvalidInput { message: "empty size value" }
+    }
+    parse_byte_size_bytes(raw, trimmed)?
+}
+
+priv fn parse_byte_size_bytes(raw: str, bytes: [u8]) -> u64 fails { AppError } {
+    let n = bytes.len()
+    let split_at: u64 = 0u64
+    while split_at < n && is_ascii_digit(bytes[split_at]) {
+        split_at += 1u64
+    }
+    if split_at == 0u64 {
+        fail AppError.InvalidInput { message: "size must start with digits: '${raw}'" }
+    }
+    let num: u64 = 0u64
+    for i in 0u64..split_at {
+        let d = (bytes[i] - 48u8).to_u64()
+        if num > (std.u64.MAX - d) / 10u64 {
+            fail AppError.InvalidInput { message: "size overflow: '${raw}'" }
+        }
+        num = num * 10u64 + d
+    }
+    let suffix_buf = std.bytes.Bytes.new()
+    for i in split_at..n {
+        let c = bytes[i]
+        if c != 32u8 && c != 9u8 {
+            suffix_buf.push_byte(to_ascii_lower(c))
+        }
+    }
+    let unit = suffix_buf.to_str() ?? ""
+    let mult: u64 = if unit == "" || unit == "b" {
+        1u64
+    } else if unit == "kb" || unit == "k" {
+        1000u64
+    } else if unit == "mb" || unit == "m" {
+        1000000u64
+    } else if unit == "gb" || unit == "g" {
+        1000000000u64
+    } else if unit == "tb" || unit == "t" {
+        1000000000000u64
+    } else if unit == "kib" {
+        1024u64
+    } else if unit == "mib" {
+        1048576u64
+    } else if unit == "gib" {
+        1073741824u64
+    } else if unit == "tib" {
+        1099511627776u64
+    } else {
+        fail AppError.InvalidInput { message: "unknown byte unit '${unit}' in '${raw}' (use B, KB/KiB, MB/MiB, GB/GiB, TB/TiB)" }
+    }
+    if mult > 0u64 && num > std.u64.MAX / mult {
+        fail AppError.InvalidInput { message: "byte size overflows u64: '${raw}'" }
+    }
+    num * mult
+}
+
+/// Parse a duration string like "7d", "24h", "30m", "60s" into nanoseconds.
+pub fn parse_duration_ns(raw: str) -> i64 fails { AppError } {
+    let trimmed = trim_ascii(raw)
+    if trimmed.is_empty() {
+        fail AppError.InvalidInput { message: "empty duration value" }
+    }
+    parse_duration_bytes(raw, trimmed)?
+}
+
+priv fn parse_duration_bytes(raw: str, bytes: [u8]) -> i64 fails { AppError } {
+    let n = bytes.len()
+    let split_at: u64 = 0u64
+    while split_at < n && is_ascii_digit(bytes[split_at]) {
+        split_at += 1u64
+    }
+    if split_at == 0u64 || split_at == n {
+        fail AppError.InvalidInput { message: "duration must look like 7d, 24h, 30m, or 60s: '${raw}'" }
+    }
+    let num: u64 = 0u64
+    for i in 0u64..split_at {
+        let d = (bytes[i] - 48u8).to_u64()
+        if num > 10000000u64 {
+            fail AppError.InvalidInput { message: "duration too large: '${raw}'" }
+        }
+        num = num * 10u64 + d
+    }
+    let suffix_buf = std.bytes.Bytes.new()
+    for i in split_at..n {
+        suffix_buf.push_byte(to_ascii_lower(bytes[i]))
+    }
+    let unit = suffix_buf.to_str() ?? ""
+    let sec_mult: u64 = if unit == "s" {
+        1u64
+    } else if unit == "m" {
+        60u64
+    } else if unit == "h" {
+        3600u64
+    } else if unit == "d" {
+        86400u64
+    } else if unit == "w" {
+        604800u64
+    } else {
+        fail AppError.InvalidInput { message: "unknown duration unit '${unit}' in '${raw}' (use s, m, h, d, w)" }
+    }
+    let total_secs = num * sec_mult
+    if total_secs > 9223372036u64 {
+        fail AppError.InvalidInput { message: "duration overflows nanoseconds: '${raw}'" }
+    }
+    (total_secs * 1000000000u64).to_i64()
+}
+
+/// Lossless escaped display representation of raw Unix path bytes.
+/// Valid UTF-8 printable bytes pass through; control bytes and invalid UTF-8 bytes
+/// are escaped as \xHH so display/export never loses or corrupts path identity.
+pub fn escape_path_bytes(raw: [u8]) -> str {
+    let valid_utf8 = (try std.bytes.validate_utf8(raw)).is_ok()
+    if valid_utf8 && !has_control_bytes(raw) {
+        return std.text.from_utf8_slice(raw) ?? escape_bytes_hex(raw)
+    }
+    escape_bytes_hex(raw)
+}
+
+/// Encode bytes as lowercase hex string.
+pub fn bytes_to_hex(data: [u8]) -> str {
+    let hex_digits = b"0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(data.len() * 2u64)
+    for b in data {
+        let hi = (b >> 4u8).to_u64()
+        let lo = (b & 15u8).to_u64()
+        out.push_byte(hex_digits[hi])
+        out.push_byte(hex_digits[lo])
+    }
+    out.to_str() ?? ""
+}
+
+/// Compute lowercase hex SHA-256 of arbitrary bytes.
+pub fn sha256_hex(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    bytes_to_hex(digest)
+}
+
+/// Compute lowercase hex BLAKE3 of arbitrary bytes.
+pub fn blake3_hex(data: [u8]) -> str {
+    let digest = std.hash.blake3(data)
+    bytes_to_hex(digest)
+}
+
+/// Trim leading and trailing ASCII whitespace.
+pub fn trim_ascii(s: str) -> str {
+    trim_ascii_bytes(s)
+}
+
+priv fn trim_ascii_bytes(b: [u8]) -> str {
+    let len = b.len()
+    let start: u64 = 0u64
+    while start < len && is_ascii_ws(b[start]) {
+        start += 1u64
+    }
+    let end = len
+    while end > start && is_ascii_ws(b[end - 1u64]) {
+        end -= 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        out.push_byte(b[i])
+    }
+    out.to_str() ?? ""
+}
+
+priv fn is_ascii_ws(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+}
+
+priv fn is_ascii_digit(c: u8) -> bool {
+    c >= 48u8 && c <= 57u8
+}
+
+priv fn to_ascii_lower(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 {
+        c + 32u8
+    } else {
+        c
+    }
+}
+
+priv fn has_control_bytes(raw: [u8]) -> bool {
+    for b in raw {
+        if b < 32u8 || b == 127u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn escape_bytes_hex(raw: [u8]) -> str {
+    let hex_digits = b"0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 16u64)
+    let i: u64 = 0u64
+    let n = raw.len()
+    while i < n {
+        let b = raw[i]
+        if b >= 32u8 && b < 127u8 && b != 92u8 {
+            out.push_byte(b)
+            i += 1u64
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+            i += 1u64
+        } else {
+            out.push_str("\\x")
+            out.push_byte(hex_digits[(b >> 4u8).to_u64()])
+            out.push_byte(hex_digits[(b & 15u8).to_u64()])
+            i += 1u64
+        }
+    }
+    out.to_str() ?? ""
+}

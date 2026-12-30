@@ -1,0 +1,234 @@
+namespace bloodspace.config
+
+/// Supported TOML configuration schema version.
+pub const CONFIG_SCHEMA_VERSION: u64 = 1u64
+
+/// Provenance of a rule or configuration item.
+@derive(Copy, Eq, Show)
+pub enum RuleSource {
+    BuiltIn,
+    User,
+    Profile,
+}
+
+pub fn RuleSource.code(s: RuleSource) -> str {
+    match s {
+        .BuiltIn => "built_in",
+        .User => "user",
+        .Profile => "profile",
+    }
+}
+
+/// Scanner section of bloodspace config.
+@derive(Eq, Show)
+pub struct ScanConfig {
+    pub roots: Vec<str> = [],
+    pub cross_mounts: bool = false,
+    pub follow_symlinks: bool = false,
+    pub max_workers: u64 = 4u64,
+    pub max_open_fds: u64 = 128u64,
+    pub watch_active_roots: bool = false,
+}
+
+/// History and index limits section.
+@derive(Copy, Eq, Show)
+pub struct HistoryConfig {
+    pub retention_days: u64 = 90u64,
+    pub max_snapshots: u64 = 64u64,
+    pub max_index_mb: u64 = 512u64,
+}
+
+/// Protected paths section (merged with non-overridable hard protections).
+@derive(Eq, Show)
+pub struct ProtectedConfig {
+    pub paths: Vec<str> = [],
+}
+
+/// Named cleanup profile.
+@derive(Eq, Show)
+pub struct ProfileConfig {
+    pub name: str = "conservative",
+    pub allowed_actions: Vec<bloodspace.core.ActionKind> = [.Trash],
+    pub max_risk: bloodspace.core.RiskLevel = .Review,
+    pub plan_ttl_seconds: u64 = 900u64,
+}
+
+/// Declarative rule entry (no arbitrary shell execution).
+@derive(Eq, Show)
+pub struct RuleConfig {
+    pub id: str = "",
+    pub detector: str = "",
+    pub description: str = "",
+    pub roots: Vec<str> = [],
+    pub exclude: Vec<str> = [],
+    pub min_size_bytes: u64 = 0u64,
+    pub project_inactive_days: u64 = 30u64,
+    pub enabled: bool = true,
+    pub action: bloodspace.core.ActionKind = .SuggestOnly,
+    pub source: RuleSource = .BuiltIn,
+}
+
+/// UI preferences stored alongside engine configuration.
+@derive(Eq, Show)
+pub struct UiConfig {
+    pub theme: str = "system",
+    pub reduced_motion: bool = false,
+    pub locale: str = "en",
+    pub size_unit: str = "binary",
+}
+
+/// Complete validated Bloodspace configuration.
+@derive(Eq, Show)
+pub struct Config {
+    pub schema_version: u64 = CONFIG_SCHEMA_VERSION,
+    pub scan: ScanConfig = ScanConfig {},
+    pub history: HistoryConfig = HistoryConfig {},
+    pub protected: ProtectedConfig = ProtectedConfig {},
+    pub profiles: Vec<ProfileConfig> = [],
+    pub rules: Vec<RuleConfig> = [],
+    pub ui: UiConfig = UiConfig {},
+    pub fingerprint: str = "",
+}
+
+/// Actionable configuration validation diagnostic.
+@derive(Eq, Show)
+pub struct ConfigDiagnostic {
+    pub location: str = "",
+    pub reason: str = "",
+    pub line: u64 = 0u64,
+    pub col: u64 = 0u64,
+}
+
+/// Built-in default configuration matching docs/CLI.md and docs/SAFETY.md.
+pub fn default_config() -> Config {
+    let profiles: Vec<ProfileConfig> = [
+        ProfileConfig {
+            name: "conservative",
+            allowed_actions: [.Trash],
+            max_risk: .Review,
+            plan_ttl_seconds: 900u64,
+        },
+        ProfileConfig {
+            name: "developer",
+            allowed_actions: [.Trash],
+            max_risk: .Review,
+            plan_ttl_seconds: 900u64,
+        },
+        ProfileConfig {
+            name: "readonly",
+            allowed_actions: [.SuggestOnly],
+            max_risk: .Informational,
+            plan_ttl_seconds: 900u64,
+        },
+    ]
+    let rules: Vec<RuleConfig> = [
+        RuleConfig {
+            id: "old_node_modules",
+            detector: "node_dependencies",
+            description: "Suggest node_modules in inactive Node projects with intact lockfiles",
+            roots: [],
+            exclude: [],
+            min_size_bytes: 1048576u64,
+            project_inactive_days: 30u64,
+            enabled: true,
+            action: .SuggestOnly,
+            source: .BuiltIn,
+        },
+        RuleConfig {
+            id: "inactive_build_outputs",
+            detector: "build_artifacts",
+            description: "Suggest regenerable Cargo/Gradle/CMake/Blood build outputs in inactive projects",
+            roots: [],
+            exclude: [],
+            min_size_bytes: 1048576u64,
+            project_inactive_days: 30u64,
+            enabled: true,
+            action: .SuggestOnly,
+            source: .BuiltIn,
+        },
+        RuleConfig {
+            id: "large_old_downloads",
+            detector: "large_old_files",
+            description: "Informational inventory of large old files; never auto-suggested for deletion",
+            roots: [],
+            exclude: [],
+            min_size_bytes: 104857600u64,
+            project_inactive_days: 90u64,
+            enabled: true,
+            action: .SuggestOnly,
+            source: .BuiltIn,
+        },
+        RuleConfig {
+            id: "exact_duplicates",
+            detector: "duplicates",
+            description: "Identify byte-verified duplicate files while preserving a protected keeper",
+            roots: [],
+            exclude: [],
+            min_size_bytes: 1048576u64,
+            project_inactive_days: 0u64,
+            enabled: true,
+            action: .SuggestOnly,
+            source: .BuiltIn,
+        },
+        RuleConfig {
+            id: "pacman_package_cache",
+            detector: "pacman_cache",
+            description: "Read-only inventory of Arch pacman package cache using paccache retention",
+            roots: [],
+            exclude: [],
+            min_size_bytes: 0u64,
+            project_inactive_days: 0u64,
+            enabled: true,
+            action: .SuggestOnly,
+            source: .BuiltIn,
+        },
+        RuleConfig {
+            id: "docker_storage_inventory",
+            detector: "docker_storage",
+            description: "Read-only inventory of Docker disk usage via docker system df",
+            roots: [],
+            exclude: [],
+            min_size_bytes: 0u64,
+            project_inactive_days: 0u64,
+            enabled: true,
+            action: .SuggestOnly,
+            source: .BuiltIn,
+        },
+        RuleConfig {
+            id: "app_browser_caches",
+            detector: "browser_app_caches",
+            description: "Recognized disposable cache directories excluding profiles, cookies, and sessions",
+            roots: [],
+            exclude: [],
+            min_size_bytes: 1048576u64,
+            project_inactive_days: 14u64,
+            enabled: true,
+            action: .SuggestOnly,
+            source: .BuiltIn,
+        },
+        RuleConfig {
+            id: "ai_model_caches",
+            detector: "ai_model_caches",
+            description: "Informational inventory of AI model weights and caches (costly to redownload)",
+            roots: [],
+            exclude: [],
+            min_size_bytes: 10485760u64,
+            project_inactive_days: 0u64,
+            enabled: true,
+            action: .SuggestOnly,
+            source: .BuiltIn,
+        },
+    ]
+    Config {
+        schema_version: CONFIG_SCHEMA_VERSION,
+        scan: ScanConfig {},
+        history: HistoryConfig {},
+        protected: ProtectedConfig {
+            paths: ["~/.ssh", "~/.gnupg", "~/Documents"],
+        },
+        profiles: profiles,
+        rules: rules,
+        ui: UiConfig {},
+        fingerprint: "",
+    }
+}

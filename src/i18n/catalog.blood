@@ -1,0 +1,173 @@
+namespace bloodspace.i18n
+
+/// Supported UI/CLI message locales (English initial, Spanish built-in).
+@derive(Copy, Eq, Show)
+pub enum Locale {
+    En,
+    Es,
+}
+
+pub fn Locale.from_code(code: str) -> Locale {
+    if code == "es" || code == "es-AR" || code == "es-ES" || code == "es_AR" || code == "es_ES" {
+        .Es
+    } else {
+        .En
+    }
+}
+
+pub fn Locale.code(loc: Locale) -> str {
+    match loc {
+        .En => "en",
+        .Es => "es",
+    }
+}
+
+/// Externalized UI and CLI message keys (sentence-case).
+@derive(Copy, Eq, Show)
+pub enum MsgKey {
+    AppTitle,
+    NavOverview,
+    NavExplorer,
+    NavCleanup,
+    NavDuplicates,
+    NavHistory,
+    NavSettings,
+    ActionScan,
+    ActionCancel,
+    ActionRefresh,
+    ActionReviewPlan,
+    ActionApplyPlan,
+    ActionRestore,
+    ActionCopyPath,
+    ActionExclude,
+    StateEmptyTitle,
+    StateEmptyBody,
+    StateScanning,
+    StatePartial,
+    StateStale,
+    StateError,
+    MetricUsed,
+    MetricAvailable,
+    MetricTotal,
+    MetricEstimatedReclaimable,
+    MetricEstimatedTrashed,
+    MetricImmediateReclaim,
+    MetricObservedFreed,
+    RiskInformational,
+    RiskReview,
+    RiskHigh,
+    RiskProtected,
+    UnitLogical,
+    UnitAllocated,
+    AllocationUncertain,
+    OtherBucket,
+    KeeperProtected,
+    TrashSameVolumeNote,
+    AuthRequiredNote,
+    NoUndoNote,
+}
+
+/// Look up localized message string by key.
+pub fn t(loc: Locale, key: MsgKey) -> str {
+    match loc {
+        .En => msg_en(key),
+        .Es => msg_es(key),
+    }
+}
+
+priv fn msg_en(key: MsgKey) -> str {
+    match key {
+        .AppTitle => "Bloodspace",
+        .NavOverview => "Overview",
+        .NavExplorer => "Explorer",
+        .NavCleanup => "Cleanup",
+        .NavDuplicates => "Duplicates",
+        .NavHistory => "History",
+        .NavSettings => "Settings",
+        .ActionScan => "Scan folder",
+        .ActionCancel => "Cancel scan",
+        .ActionRefresh => "Rescan",
+        .ActionReviewPlan => "Review plan",
+        .ActionApplyPlan => "Apply authorized plan",
+        .ActionRestore => "Restore from Trash",
+        .ActionCopyPath => "Copy full path",
+        .ActionExclude => "Exclude item",
+        .StateEmptyTitle => "No scan has been run yet",
+        .StateEmptyBody => "Select a folder or scan your home directory to inspect disk usage.",
+        .StateScanning => "Scanning filesystem",
+        .StatePartial => "Partial coverage",
+        .StateStale => "Snapshot may be stale",
+        .StateError => "Scan error",
+        .MetricUsed => "Used",
+        .MetricAvailable => "Available",
+        .MetricTotal => "Total capacity",
+        .MetricEstimatedReclaimable => "Estimated reclaimable",
+        .MetricEstimatedTrashed => "Estimated moved to Trash",
+        .MetricImmediateReclaim => "Estimated immediate free space",
+        .MetricObservedFreed => "Observed capacity change",
+        .RiskInformational => "Informational",
+        .RiskReview => "Review required",
+        .RiskHigh => "High risk",
+        .RiskProtected => "Protected",
+        .UnitLogical => "Logical size",
+        .UnitAllocated => "Allocated size",
+        .AllocationUncertain => "Physical allocation uncertain (hard links, sparse, or shared extents)",
+        .OtherBucket => "Other",
+        .KeeperProtected => "Protected keeper (cannot delete last copy)",
+        .TrashSameVolumeNote => "Moving to Trash on the same volume keeps disk space allocated until Trash is emptied.",
+        .AuthRequiredNote => "Explicit authorization bound to this exact plan digest is required before execution.",
+        .NoUndoNote => "This action is irreversible and cannot be undone.",
+    }
+}
+
+priv fn msg_es(key: MsgKey) -> str {
+    match key {
+        .AppTitle => "Bloodspace",
+        .NavOverview => "Resumen",
+        .NavExplorer => "Explorador",
+        .NavCleanup => "Limpieza",
+        .NavDuplicates => "Duplicados",
+        .NavHistory => "Historial",
+        .NavSettings => "Configuración",
+        .ActionScan => "Escanear carpeta",
+        .ActionCancel => "Cancelar escaneo",
+        .ActionRefresh => "Reescanear",
+        .ActionReviewPlan => "Revisar plan",
+        .ActionApplyPlan => "Aplicar plan autorizado",
+        .ActionRestore => "Restaurar de la Papelera",
+        .ActionCopyPath => "Copiar ruta completa",
+        .ActionExclude => "Excluir elemento",
+        .StateEmptyTitle => "Todavía no se ejecutó ningún escaneo",
+        .StateEmptyBody => "Seleccioná una carpeta o escaneá tu directorio personal para analizar el uso del disco.",
+        .StateScanning => "Escaneando sistema de archivos",
+        .StatePartial => "Cobertura parcial",
+        .StateStale => "La captura puede estar desactualizada",
+        .StateError => "Error de escaneo",
+        .MetricUsed => "Usado",
+        .MetricAvailable => "Disponible",
+        .MetricTotal => "Capacidad total",
+        .MetricEstimatedReclaimable => "Recuperable estimado",
+        .MetricEstimatedTrashed => "Estimado a Papelera",
+        .MetricImmediateReclaim => "Espacio liberado inmediato estimado",
+        .MetricObservedFreed => "Cambio observado en capacidad",
+        .RiskInformational => "Informativo",
+        .RiskReview => "Requiere revisión",
+        .RiskHigh => "Riesgo alto",
+        .RiskProtected => "Protegido",
+        .UnitLogical => "Tamaño lógico",
+        .UnitAllocated => "Tamaño asignado",
+        .AllocationUncertain => "Asignación física incierta (enlaces duros, disperso o bloques compartidos)",
+        .OtherBucket => "Otros",
+        .KeeperProtected => "Copia protegida (no se puede eliminar la última copia)",
+        .TrashSameVolumeNote => "Mover a la Papelera en el mismo volumen mantiene el espacio ocupado hasta vaciarla.",
+        .AuthRequiredNote => "Se requiere autorización explícita vinculada al resumen exacto de este plan.",
+        .NoUndoNote => "Esta acción es irreversible y no se puede deshacer.",
+    }
+}
+
+test "catalog provides English and Spanish strings" {
+    assert t(.En, .NavOverview) == "Overview"
+    assert t(.Es, .NavOverview) == "Resumen"
+    assert Locale.from_code("es-AR") == .Es
+    assert Locale.from_code("en") == .En
+}
