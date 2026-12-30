@@ -535,6 +535,12 @@ pub fn on_msg(mut s: GuiState, move msg: GuiMsg, mut cmds: ui.Cmds<GuiMsg>) {
 /// `GuiState.action_requests`; this loop has no engine attached, so a host that wants them served
 /// drives `draw_app` and `on_msg` itself and calls `take_action_requests` after each turn.
 pub fn run_native_gui(move initial_state: GuiState) -> u8 needs { ui.WindowHost } {
+    run_native_gui_with(move initial_state, { _ => {} })
+}
+
+/// Opens the native window with `OpenMono Nerd` registered via `gui_fonts()`, calling `after_msg`
+/// after every processed message so the host can drain `action_requests` live.
+pub fn run_native_gui_with(move initial_state: GuiState, after_msg: (mut GuiState) -> ()) -> u8 needs { ui.WindowHost } {
     let r = ui.app.Runner.open<ui.app.Main, GuiMsg>()
     defer r.close()
     r.set_fonts(gui_fonts())
@@ -578,6 +584,7 @@ pub fn run_native_gui(move initial_state: GuiState) -> u8 needs { ui.WindowHost 
                 .On { slot, msg } => {
                     let sink = r.begin_on_any(slot)
                     on_msg(mut s, move msg, mut sink)
+                    after_msg(mut s)
                     pump = r.end_on_any(slot, move sink)
                 }
                 .ShellChange { .. } => {
