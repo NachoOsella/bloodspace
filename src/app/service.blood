@@ -1,0 +1,1058 @@
+/// Unified application service used by both the CLI and the native GUI.
+/// Read-only commands only touch application state inside XDG directories.
+namespace bloodspace.app
+
+pub struct AppPaths {
+    pub config_path: str,
+    pub index_db_path: str,
+    pub state_db_path: str,
+    pub state_dir: str,
+    pub trash_dir: str,
+    pub home_dir: str,
+    pub config_dir: str,
+    pub cache_dir: str,
+}
+
+pub struct StatusReport {
+    pub volumes: Vec<bloodspace.core.VolumeInfo>,
+    pub latest_snapshot: Option<bloodspace.core.SnapshotMeta>,
+    pub snapshot_count: u64,
+    pub config_path: str,
+    pub index_db_path: str,
+    pub state_db_path: str,
+    pub state_dir: str,
+    pub trash_dir: str,
+    pub home_dir: str,
+    pub euid: u32,
+    pub running_as_root: bool,
+    pub now_ns: i64,
+}
+
+pub struct GrowthReport {
+    pub root: Option<str>,
+    pub since_ns: i64,
+    pub latest: Option<bloodspace.core.SnapshotMeta>,
+    pub baseline: Option<bloodspace.core.SnapshotMeta>,
+    pub entries: Vec<bloodspace.core.GrowthEntry>,
+}
+
+pub struct DoctorCheck {
+    pub id: str,
+    pub status: str,
+    pub detail: str,
+    pub ok: bool,
+}
+
+pub struct DoctorReport {
+    pub version: str,
+    pub euid: u32,
+    pub ok: bool,
+    pub checks: Vec<DoctorCheck>,
+    pub now_ns: i64,
+}
+
+priv fn wall_ns() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns
+}
+
+priv fn normalize_config(cfg: bloodspace.config.Config) -> bloodspace.config.Config {
+    let out = cfg.clone()
+    out.fingerprint = bloodspace.core.sha256_hex(bloodspace.config.render_config_toml(out))
+    out
+}
+
+pub fn resolve_app_paths(config_override: Option<str>) -> AppPaths
+    needs { std.sys.Env, std.sys.Fs } fails { bloodspace.core.AppError } {
+    let xdg = bloodspace.platform.linux.resolve_xdg_paths()?
+    bloodspace.platform.linux.ensure_private_dir(xdg.config_dir)?
+    bloodspace.platform.linux.ensure_private_dir(xdg.cache_dir)?
+    bloodspace.platform.linux.ensure_private_dir(xdg.state_dir)?
+    let config_path = match config_override {
+        .Some(raw) => {
+            let expanded = bloodspace.platform.linux.expand_tilde(raw, xdg.home_dir)
+            if expanded.starts_with("/") {
+                std.path.normalize(expanded)
+            } else {
+                fail .InvalidInput { message: "--config must be an absolute path or start with ~/" }
+            }
+        },
+        .None => std.path.join(xdg.config_dir, "config.toml"),
+    }
+    AppPaths {
+        config_path,
+        index_db_path: std.path.join(xdg.cache_dir, "index.db"),
+        state_db_path: std.path.join(xdg.state_dir, "state.db"),
+        state_dir: xdg.state_dir,
+        trash_dir: xdg.trash_dir,
+        home_dir: xdg.home_dir,
+        config_dir: xdg.config_dir,
+        cache_dir: xdg.cache_dir,
+    }
+}
+
+pub fn load_config(paths: AppPaths) -> bloodspace.config.Config
+    needs { std.sys.Fs } fails { bloodspace.core.AppError } {
+    bloodspace.config.load_config_file(paths.config_path, paths.home_dir)?
+}
+
+pub fn save_config(paths: AppPaths, cfg: bloodspace.config.Config) -> bloodspace.config.Config
+    needs { std.sys.Fs } fails { bloodspace.core.AppError } {
+    let text = bloodspace.config.render_config_toml(cfg)
+    let validated = bloodspace.config.parse_and_validate_toml(text, paths.home_dir)?
+    let rendered = bloodspace.config.render_config_toml(validated)
+    std.sys.Fs.write_atomic(paths.config_path, rendered) catch {
+        _ => fail .Io { message: "cannot atomically replace configuration" },
+    }
+    validated
+}
+
+priv fn open_index_db(path: str) -> bsqlite.Database
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodspace.core.AppError } {
+    bloodspace.index.open_index(path) catch {
+        _ => fail .Db { message: "cannot open local index database" },
+    }
+}
+
+priv fn open_state_db(path: str) -> bsqlite.Database
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodspace.core.AppError } {
+    bloodspace.index.open_state(path) catch {
+        _ => fail .Db { message: "cannot open local state database" },
+    }
+}
+
+priv fn load_all_entries(mut db: bsqlite.Database, snap_id: str) -> Vec<bloodspace.core.InventoryEntry>
+    needs { std.sys.Fs } fails { bloodspace.core.AppError } {
+    let out: Vec<bloodspace.core.InventoryEntry> = []
+    let offset: u64 = 0u64
+    loop {
+        let batch = bloodspace.index.load_snapshot_entries(mut db, snap_id, 4096u64, offset) catch {
+            _ => fail .Db { message: "cannot read index entries" },
+        }
+        if batch.is_empty() { break }
+        let n = batch.len()
+        for entry in batch { out.push(entry.clone()) }
+        offset += n
+    }
+    out
+}
+
+priv fn new_snapshot_id(root: str, now: i64) -> str
+    needs { std.sys.Random } fails { bloodspace.core.AppError } {
+    let random = std.sys.Random.bytes(8u64) catch {
+        std.os.Errno { .. } => return "s_${bloodspace.core.sha256_hex("${root}|${now}")[0u64..24u64].clone()}",
+    }
+    let suffix = bloodspace.core.bytes_to_hex(random.view_of())
+    let seed = "${root}|${now}|${suffix}"
+    "s_${bloodspace.core.sha256_hex(seed)[0u64..24u64].clone()}"
+}
+
+priv fn root_scope(roots: Vec<str>) -> str
+    needs { std.sys.Env, std.sys.Fs } fails { bloodspace.core.AppError } {
+    if roots.is_empty() {
+        fail .InvalidInput { message: "select at least one root to scan" }
+    }
+    let raw = roots[0u64].trim()
+    if raw.is_empty() || raw.contains("\0") {
+        fail .InvalidInput { message: "scan root cannot be empty" }
+    }
+    if raw.starts_with("/") {
+        return std.path.normalize(raw)
+    }
+    if raw.starts_with("~") {
+        let home = std.sys.Env.var("HOME") ?? ""
+        let expanded = bloodspace.platform.linux.expand_tilde(raw, home)
+        if expanded.starts_with("/") { return std.path.normalize(expanded) }
+    }
+    let cwd = std.sys.Fs.resolve(".") ?? fail .Io { message: "cannot resolve the current directory" }
+    std.path.normalize(std.path.join(cwd, raw))
+}
+
+pub fn run_scan(
+    paths: AppPaths,
+    roots: Vec<str>,
+    cross_mounts: bool,
+    follow_symlinks: bool,
+    cfg: bloodspace.config.Config,
+) -> bloodspace.core.SnapshotMeta
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, bloodspace.platform.linux.LinuxSys }
+    fails { bloodspace.core.AppError } {
+    let effective = normalize_config(cfg)
+    let root_path = root_scope(roots)?
+    let now = wall_ns()
+    let db = open_index_db(paths.index_db_path)?
+    defer bsqlite.Database.close(move db)
+    let _ = bloodspace.index.reconcile_interrupted_scans(mut db, now) catch {
+        _ => fail .Db { message: "cannot reconcile interrupted scans" },
+    }
+    let snap_id = new_snapshot_id(root_path, now)?
+    let generation = bloodspace.index.begin_snapshot(mut db, snap_id, root_path, now) catch {
+        _ => fail .Db { message: "cannot start snapshot in index" },
+    }
+    let opts = bloodspace.core.ScanOptions {
+        roots: roots.clone(),
+        cross_mounts,
+        follow_symlinks,
+        max_workers: effective.scan.max_workers,
+        max_open_fds: effective.scan.max_open_fds,
+        max_depth: 256u64,
+        exclude_paths: [],
+    }
+    let cancel = std.sync.Atomic.new(false)
+    let result = bloodspace.scan.scan_tree(opts, generation, cancel)?
+    bloodspace.index.insert_entries_batch(mut db, snap_id, result.entries.view_of()) catch {
+        _ => fail .Db { message: "cannot persist scan entries" },
+    }
+    let status: bloodspace.core.SnapshotStatus = if result.stats.cancelled {
+        .Cancelled
+    } else if result.stats.partial {
+        .Partial
+    } else {
+        .Complete
+    }
+    let completed = wall_ns()
+    bloodspace.index.finish_snapshot(mut db, snap_id, status, result.stats, completed) catch {
+        _ => fail .Db { message: "cannot finish snapshot in index" },
+    }
+    let _ = bloodspace.index.prune_snapshots(mut db, effective.history.retention_days, effective.history.max_snapshots, completed) catch {
+        _ => 0u64
+    }
+    match bloodspace.index.latest_snapshot(mut db, .Some(root_path.clone())) catch {
+        _ => fail .Db { message: "cannot reload snapshot metadata" },
+    } {
+        .Some(meta) => meta,
+        .None => bloodspace.core.SnapshotMeta {
+            id: snap_id.clone(),
+            generation,
+            root_path: root_path.clone(),
+            started_at_ns: now,
+            completed_at_ns: .Some(completed),
+            status,
+            stats: result.stats,
+            stale: false,
+            stale_reason: .None,
+        },
+    }
+}
+
+pub fn get_status(paths: AppPaths) -> StatusReport
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, bloodspace.platform.linux.LinuxSys }
+    fails { bloodspace.core.AppError } {
+    let volumes = bloodspace.platform.linux.list_volumes()?
+    let db = open_index_db(paths.index_db_path)?
+    defer bsqlite.Database.close(move db)
+    let snapshots = bloodspace.index.list_snapshots(mut db, .None, 1000000u64) catch {
+        _ => fail .Db { message: "cannot list snapshots" },
+    }
+    let latest = snapshots.get_cloned(0u64)
+    let euid = bloodspace.platform.linux.LinuxSys.geteuid()
+    StatusReport {
+        volumes,
+        latest_snapshot: latest,
+        snapshot_count: snapshots.len(),
+        config_path: paths.config_path.clone(),
+        index_db_path: paths.index_db_path.clone(),
+        state_db_path: paths.state_db_path.clone(),
+        state_dir: paths.state_dir.clone(),
+        trash_dir: paths.trash_dir.clone(),
+        home_dir: paths.home_dir.clone(),
+        euid,
+        running_as_root: euid == 0u32,
+        now_ns: wall_ns(),
+    }
+}
+
+pub fn query_top_entries(
+    paths: AppPaths,
+    root: Option<str>,
+    use_allocated: bool,
+    limit: u64,
+    offset: u64,
+) -> (bloodspace.core.SnapshotMeta, Vec<bloodspace.core.TreeNode>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodspace.core.AppError } {
+    let db = open_index_db(paths.index_db_path)?
+    defer bsqlite.Database.close(move db)
+    let snapshot = match bloodspace.index.latest_snapshot(mut db, root) catch {
+        _ => fail .Db { message: "cannot read snapshot metadata" },
+    } {
+        .Some(meta) => meta,
+        .None => fail .NotFound { message: "no scan snapshot exists; run scan first" },
+    }
+    let nodes = bloodspace.index.query_top(mut db, snapshot.id, root, use_allocated, limit, offset) catch {
+        _ => fail .Db { message: "cannot query top entries" },
+    }
+    (snapshot, nodes)
+}
+
+pub fn query_find_entries(
+    paths: AppPaths,
+    filter: bloodspace.index.FindFilter,
+    detector_filter: Option<str>,
+    cfg: bloodspace.config.Config,
+) -> (bloodspace.core.SnapshotMeta, Vec<bloodspace.core.InventoryEntry>, Vec<bloodspace.core.Candidate>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc, bloodspace.platform.linux.LinuxSys }
+    fails { bloodspace.core.AppError } {
+    let db = open_index_db(paths.index_db_path)?
+    defer bsqlite.Database.close(move db)
+    let root_filter = filter.scope
+    let snapshot = match bloodspace.index.latest_snapshot(mut db, root_filter) catch {
+        _ => fail .Db { message: "cannot read snapshot metadata" },
+    } {
+        .Some(meta) => meta,
+        .None => fail .NotFound { message: "no scan snapshot exists; run scan first" },
+    }
+    let entries = bloodspace.index.query_find(mut db, snapshot.id, filter) catch {
+        _ => fail .Db { message: "cannot query inventory entries" },
+    }
+    let candidates: Vec<bloodspace.core.Candidate> = []
+    match detector_filter {
+        .Some(name) => {
+            if !bloodspace.detect.is_known_detector(name) {
+                fail .InvalidInput { message: "unknown detector '${name}'" }
+            }
+            let all_entries = load_all_entries(mut db, snapshot.id)?
+            let groups: Vec<bloodspace.core.DuplicateGroup> = if name == "duplicates" {
+                find_duplicates_for(name, all_entries.clone(), 1u64, 1000u64, [])?
+            } else {
+                []
+            }
+            let effective = normalize_config(cfg)
+            let found = bloodspace.detect.evaluate_detectors(
+                all_entries.view_of(),
+                groups.view_of(),
+                effective,
+                paths.home_dir,
+                wall_ns(),
+                false,
+            )
+            for c in found {
+                if c.detector != name { continue }
+                let scope_ok = match filter.scope {
+                    .Some(scope) => bloodspace.detect.path_is_within(c.path, scope) || c.path == scope,
+                    .None => true,
+                }
+                if scope_ok { candidates.push(c.clone()) }
+            }
+        },
+        .None => {},
+    }
+    (snapshot, entries, candidates)
+}
+
+priv fn find_duplicates_for(
+    _label: str,
+    entries: Vec<bloodspace.core.InventoryEntry>,
+    min_size: u64,
+    limit: u64,
+    keepers: [bloodspace.gui.KeeperChoice],
+) -> Vec<bloodspace.core.DuplicateGroup>
+    needs { std.sys.Fs, std.os.Libc, bloodspace.platform.linux.LinuxSys } fails { bloodspace.core.AppError } {
+    let cancel = std.sync.Atomic.new(false)
+    let opts = bloodspace.scan.DuplicateOptions { min_size_bytes: min_size, max_groups: limit, byte_verify: true }
+    let groups = bloodspace.scan.find_duplicates(entries, opts, cancel)?
+    if keepers.is_empty() { return groups }
+    let out: Vec<bloodspace.core.DuplicateGroup> = []
+    for g in groups {
+        let ng = g.clone()
+        for k in keepers {
+            if k.group_id != ng.id { continue }
+            let chosen: u64 = 999999999u64
+            for j in 0u64..ng.members.len() {
+                if ng.members[j].path == k.path { chosen = j }
+            }
+            if chosen < ng.members.len() {
+                for j in 0u64..ng.members.len() {
+                    ng.members[j].is_keeper = j == chosen
+                }
+                let reclaim: u64 = 0u64
+                for j in 0u64..ng.members.len() {
+                    if j != chosen && ng.members[j].nlink == 1u64 {
+                        reclaim = reclaim.saturating_add(ng.members[j].allocated_bytes)
+                    }
+                }
+                ng.reclaimable_bytes = reclaim
+            }
+        }
+        out.push(move ng)
+    }
+    out
+}
+
+pub fn run_duplicates(
+    paths: AppPaths,
+    root: Option<str>,
+    min_size: u64,
+    limit: u64,
+) -> (bloodspace.core.SnapshotMeta, Vec<bloodspace.core.DuplicateGroup>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, bloodspace.platform.linux.LinuxSys }
+    fails { bloodspace.core.AppError } {
+    let db = open_index_db(paths.index_db_path)?
+    defer bsqlite.Database.close(move db)
+    let existing = bloodspace.index.latest_snapshot(mut db, root) catch {
+        _ => fail .Db { message: "cannot read snapshot metadata" },
+    }
+    let pair = match existing {
+        .Some(snap) => {
+            let loaded = load_all_entries(mut db, snap.id)?
+            (snap, loaded)
+        },
+        .None => match root {
+            .Some(path) => {
+                let opts = bloodspace.core.ScanOptions { roots: [path.clone()], max_depth: 256u64 }
+                let cancel = std.sync.Atomic.new(false)
+                let started = wall_ns()
+                let result = bloodspace.scan.scan_tree(opts, 0u64, cancel)?
+                let meta = bloodspace.core.SnapshotMeta {
+                    id: "",
+                    generation: 0u64,
+                    root_path: path.clone(),
+                    started_at_ns: started,
+                    completed_at_ns: .Some(wall_ns()),
+                    status: .Complete,
+                    stats: result.stats,
+                    stale: false,
+                    stale_reason: .None,
+                }
+                (meta, result.entries)
+            },
+            .None => fail .NotFound { message: "no scan snapshot exists; run scan first or pass --root" },
+        },
+    }
+    let meta = pair.0
+    let entries = pair.1
+    let groups = find_duplicates_for("duplicates", entries, min_size, limit, [])?
+    (meta, groups)
+}
+
+pub fn run_growth(
+    paths: AppPaths,
+    since_ns: i64,
+    root: Option<str>,
+    limit: u64,
+) -> GrowthReport
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodspace.core.AppError } {
+    if since_ns < 0i64 {
+        fail .InvalidInput { message: "growth duration cannot be negative" }
+    }
+    let db = open_index_db(paths.index_db_path)?
+    defer bsqlite.Database.close(move db)
+    let snapshots = bloodspace.index.list_snapshots(mut db, root, 1000u64) catch {
+        _ => fail .Db { message: "cannot list snapshots" },
+    }
+    if snapshots.is_empty() {
+        fail .NotFound { message: "no scan snapshot exists; run scan first" }
+    }
+    let latest = snapshots[0u64].clone()
+    let latest_time = latest.completed_at_ns ?? latest.started_at_ns
+    let cutoff = latest_time.saturating_sub(since_ns)
+    let baseline: Option<bloodspace.core.SnapshotMeta> = .None
+    for i in 1u64..snapshots.len() {
+        let candidate = snapshots[i].clone()
+        let t = candidate.completed_at_ns ?? candidate.started_at_ns
+        if t <= cutoff {
+            baseline = .Some(candidate)
+            break
+        }
+    }
+    let entries: Vec<bloodspace.core.GrowthEntry> = match baseline {
+        .Some(base) => bloodspace.index.query_growth(mut db, base.id, latest.id, limit) catch {
+            _ => fail .Db { message: "cannot compute growth" },
+        },
+        .None => [],
+    }
+    GrowthReport { root: root.clone(), since_ns, latest: .Some(latest), baseline, entries }
+}
+
+pub fn create_cleanup_plan(
+    paths: AppPaths,
+    profile: str,
+    target_bytes: Option<u64>,
+    root: Option<str>,
+    include_tool_probes: bool,
+    cfg: bloodspace.config.Config,
+) -> bloodspace.core.CleanupPlan
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc, bloodspace.platform.linux.LinuxSys }
+    fails { bloodspace.core.AppError } {
+    create_cleanup_plan_with(paths, profile, target_bytes, root, include_tool_probes, [], [], cfg)?
+}
+
+pub fn create_cleanup_plan_with(
+    paths: AppPaths,
+    profile: str,
+    target_bytes: Option<u64>,
+    root: Option<str>,
+    include_tool_probes: bool,
+    excluded_ids: Vec<str>,
+    keepers: Vec<bloodspace.gui.KeeperChoice>,
+    cfg: bloodspace.config.Config,
+) -> bloodspace.core.CleanupPlan
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc, bloodspace.platform.linux.LinuxSys }
+    fails { bloodspace.core.AppError } {
+    let effective = normalize_config(cfg)
+    let db = open_index_db(paths.index_db_path)?
+    defer bsqlite.Database.close(move db)
+    let snapshot = match bloodspace.index.latest_snapshot(mut db, root) catch {
+        _ => fail .Db { message: "cannot read snapshot metadata" },
+    } {
+        .Some(meta) => meta,
+        .None => fail .NotFound { message: "no scan snapshot exists; run scan first" },
+    }
+    let entries = load_all_entries(mut db, snapshot.id)?
+    let groups = find_duplicates_for("duplicates", entries.clone(), 1u64, 1000u64, keepers.view_of())?
+    let now = wall_ns()
+    let candidates = bloodspace.detect.evaluate_detectors(
+        entries.view_of(),
+        groups.view_of(),
+        effective,
+        paths.home_dir,
+        now,
+        include_tool_probes,
+    )
+    let req = bloodspace.plan.PlanRequest {
+        snapshot_id: snapshot.id.clone(),
+        profile_name: profile.clone(),
+        target_bytes,
+        include_ids: [],
+        exclude_ids: excluded_ids.clone(),
+    }
+    let plan = bloodspace.plan.build_plan(req, candidates.view_of(), effective, paths.home_dir, now)?
+    let state = open_state_db(paths.state_db_path)?
+    defer bsqlite.Database.close(move state)
+    bloodspace.index.save_plan(mut state, plan.clone()) catch {
+        _ => fail .Db { message: "cannot persist cleanup plan" },
+    }
+    plan
+}
+
+pub fn inspect_cleanup_plan(paths: AppPaths, plan_id: str) -> bloodspace.core.CleanupPlan
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodspace.core.AppError } {
+    let db = open_state_db(paths.state_db_path)?
+    defer bsqlite.Database.close(move db)
+    let plan = match bloodspace.index.load_plan(mut db, plan_id) catch {
+        _ => fail .Db { message: "cannot load cleanup plan" },
+    } {
+        .Some(p) => p,
+        .None => fail .NotFound { message: "no such plan: ${plan_id}" },
+    }
+    if !bloodspace.plan.verify_plan_integrity(plan) {
+        fail .StalePlan { message: "plan digest does not match its contents" }
+    }
+    let now = wall_ns()
+    if now >= plan.expires_at_ns {
+        fail .StalePlan { message: "plan has expired" }
+    }
+    match plan.status {
+        .Stale => fail .StalePlan { message: "plan is stale" },
+        .Expired => fail .StalePlan { message: "plan has expired" },
+        _ => {},
+    }
+    plan
+}
+
+pub fn authorize_cleanup_plan(paths: AppPaths, plan_id: str, channel: str) -> bloodspace.core.AuthToken
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodspace.core.AppError } {
+    let plan = inspect_cleanup_plan(paths, plan_id)?
+    let secret = bloodspace.cleanup.load_or_create_auth_secret(paths.state_dir)?
+    let token = bloodspace.cleanup.issue_authorization(plan, channel, wall_ns(), secret)?
+    let db = open_state_db(paths.state_db_path)?
+    defer bsqlite.Database.close(move db)
+    bloodspace.index.save_auth_token(mut db, token) catch {
+        _ => fail .Db { message: "cannot persist authorization token" },
+    }
+    token
+}
+
+pub fn revoke_plan_authorization(paths: AppPaths, token_id: str) -> () 
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodspace.core.AppError } {
+    if token_id.is_empty() {
+        fail .InvalidInput { message: "token id is required" }
+    }
+    let db = open_state_db(paths.state_db_path)?
+    defer bsqlite.Database.close(move db)
+    bloodspace.index.revoke_auth_token(mut db, token_id) catch {
+        _ => fail .NotFound { message: "no such authorization token: ${token_id}" },
+    }
+    bloodspace.cleanup.revoke_authorization(paths.state_dir, token_id)?
+}
+
+pub fn apply_cleanup_plan(paths: AppPaths, plan_id: str, cfg: bloodspace.config.Config)
+    -> bloodspace.core.OperationRecord
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, bloodspace.platform.linux.LinuxSys }
+    fails { bloodspace.core.AppError } {
+    let effective = normalize_config(cfg)
+    let db = open_state_db(paths.state_db_path)?
+    defer bsqlite.Database.close(move db)
+    let plan = match bloodspace.index.load_plan(mut db, plan_id) catch {
+        _ => fail .Db { message: "cannot load cleanup plan" },
+    } {
+        .Some(p) => p,
+        .None => fail .NotFound { message: "no such plan: ${plan_id}" },
+    }
+    let token = bloodspace.index.load_auth_for_plan(mut db, plan_id) catch {
+        _ => fail .Db { message: "cannot load authorization token" },
+    }
+    let secret: [u8; 32] = match token {
+        .Some(_) => bloodspace.cleanup.load_or_create_auth_secret(paths.state_dir)?,
+        .None => [0u8; 32],
+    }
+    let ctx = bloodspace.cleanup.ExecuteContext {
+        state_dir: paths.state_dir.clone(),
+        trash_dir: paths.trash_dir.clone(),
+        home_dir: paths.home_dir.clone(),
+        config: effective,
+        auth_secret: secret,
+    }
+    let op = bloodspace.cleanup.apply_plan(plan, token, ctx, wall_ns())?
+    bloodspace.cleanup.save_operation(paths.state_dir, op.clone())?
+    bloodspace.index.save_operation(mut db, op.clone()) catch {
+        _ => fail .Db { message: "cannot persist operation record" },
+    }
+    let plan_status: bloodspace.core.PlanStatus = if op.status == "completed" {
+        .Applied
+    } else if op.status == "failed" {
+        .Blocked
+    } else {
+        .Partial
+    }
+    let _ = bloodspace.index.update_plan_status(mut db, plan_id, plan_status) catch {
+        _ => fail .Db { message: "cannot update plan status" },
+    }
+    op
+}
+
+pub fn list_operation_history(paths: AppPaths, limit: u64) -> Vec<bloodspace.core.OperationRecord>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodspace.core.AppError } {
+    let db = open_state_db(paths.state_db_path)?
+    defer bsqlite.Database.close(move db)
+    let incomplete = bloodspace.index.list_incomplete_operations(mut db) catch {
+        _ => fail .Db { message: "cannot list incomplete operations" },
+    }
+    let now = wall_ns()
+    for op in incomplete {
+        if op.completed_at_ns.is_some() && op.status != "in_progress" { continue }
+        let reconciled = bloodspace.cleanup.reconcile_crashed_operation(op, now)
+        bloodspace.cleanup.save_operation(paths.state_dir, reconciled.clone())?
+        bloodspace.index.finish_operation(mut db, reconciled) catch {
+            _ => fail .Db { message: "cannot persist reconciled operation" },
+        }
+    }
+    bloodspace.index.list_operations(mut db, limit) catch {
+        _ => fail .Db { message: "cannot read operation history" },
+    }
+}
+
+pub fn undo_cleanup_operation(paths: AppPaths, op_id: str) -> bloodspace.core.UndoResult
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, bloodspace.platform.linux.LinuxSys }
+    fails { bloodspace.core.AppError } {
+    let db = open_state_db(paths.state_db_path)?
+    defer bsqlite.Database.close(move db)
+    let op = match bloodspace.index.load_operation(mut db, op_id) catch {
+        _ => fail .Db { message: "cannot load operation" },
+    } {
+        .Some(o) => o,
+        .None => fail .NotFound { message: "no such operation: ${op_id}" },
+    }
+    let result = bloodspace.cleanup.undo_operation(op, wall_ns())?
+    let updated = op.clone()
+    updated.items = result.items.clone()
+    updated.completed_at_ns = .Some(wall_ns())
+    updated.status = if result.status == "completed" { "undone" } else { result.status.clone() }
+    bloodspace.cleanup.save_operation(paths.state_dir, updated)?
+    for i in 0u64..result.items.len() {
+        bloodspace.index.update_journal_item(mut db, op.operation_id, result.items[i]) catch {
+            _ => fail .Db { message: "cannot persist restored journal item" },
+        }
+    }
+    result
+}
+
+priv fn is_private_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    st.kind is .Dir && (st.mode & 0o7777u16) == 0o700u16
+}
+
+pub fn run_doctor(paths: AppPaths) -> DoctorReport
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, bloodspace.platform.linux.LinuxSys }
+    fails { bloodspace.core.AppError } {
+    let checks: Vec<DoctorCheck> = []
+    checks.push(DoctorCheck {
+        id: "version".clone(), status: "ok".clone(),
+        detail: "Bloodspace ${bloodspace.core.VERSION} (schema v${bloodspace.core.SCHEMA_VERSION})".clone(), ok: true,
+    })
+    let euid = bloodspace.platform.linux.LinuxSys.geteuid()
+    let root_ok = euid != 0u32
+    checks.push(DoctorCheck {
+        id: "euid".clone(), status: if root_ok { "ok".clone() } else { "fail".clone() },
+        detail: if root_ok { "running as uid ${euid}".clone() } else { "refusing elevated root operation".clone() },
+        ok: root_ok,
+    })
+    let abi_ok = bloodspace.platform.linux.LinuxSys.abi_version() == 1u32
+    let open_ok = try {
+        let fd = bloodspace.platform.linux.LinuxSys.openat2(
+            std.os.AT_FDCWD, "/", bloodspace.platform.linux.O_DIRECTORY_U64, 0u64,
+        )?
+        let _ = bloodspace.platform.linux.LinuxSys.close_fd(fd)
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    let bsize: u64 = 0u64
+    let frsize: u64 = 0u64
+    let blocks: u64 = 0u64
+    let bfree: u64 = 0u64
+    let bavail: u64 = 0u64
+    let files: u64 = 0u64
+    let ffree: u64 = 0u64
+    let flag: u64 = 0u64
+    let statvfs_ok = try {
+        let _ = bloodspace.platform.linux.LinuxSys.statvfs(
+            paths.home_dir, mut bsize, mut frsize, mut blocks, mut bfree, mut bavail, mut files, mut ffree, mut flag,
+        )?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    let linux_ok = abi_ok && open_ok && statvfs_ok
+    checks.push(DoctorCheck {
+        id: "linux_abi".clone(), status: if linux_ok { "ok".clone() } else { "fail".clone() },
+        detail: "abi=${abi_ok}, openat2=${open_ok}, statvfs=${statvfs_ok}".clone(), ok: linux_ok,
+    })
+    let config_dir = paths.config_dir.clone()
+    let cache_dir = paths.cache_dir.clone()
+    let xdg_ok = is_private_dir(config_dir) && is_private_dir(cache_dir) && is_private_dir(paths.state_dir)
+    checks.push(DoctorCheck {
+        id: "xdg_dirs".clone(), status: if xdg_ok { "ok".clone() } else { "fail".clone() },
+        detail: "config=${config_dir}, cache=${cache_dir}, state=${paths.state_dir}".clone(), ok: xdg_ok,
+    })
+    let index_ok = try {
+        let db = open_index_db(paths.index_db_path)?
+        bsqlite.Database.close(move db)
+        true
+    } catch {
+        _ => false,
+    }
+    checks.push(DoctorCheck {
+        id: "index_db".clone(), status: if index_ok { "ok".clone() } else { "fail".clone() },
+        detail: paths.index_db_path.clone(), ok: index_ok,
+    })
+    let state_ok = try {
+        let db = open_state_db(paths.state_db_path)?
+        bsqlite.Database.close(move db)
+        true
+    } catch {
+        _ => false,
+    }
+    checks.push(DoctorCheck {
+        id: "state_db".clone(), status: if state_ok { "ok".clone() } else { "fail".clone() },
+        detail: paths.state_db_path.clone(), ok: state_ok,
+    })
+    match std.sys.which("paccache", .BinaryOnly) {
+        .Some(p) => checks.push(DoctorCheck {
+            id: "paccache".clone(), status: "ok".clone(),
+            detail: p.clone(), ok: true,
+        }),
+        .None => checks.push(DoctorCheck {
+            id: "paccache".clone(), status: "warn".clone(),
+            detail: "not found on PATH; pacman cache probes remain disabled".clone(), ok: false,
+        }),
+    }
+    match std.sys.which("docker", .BinaryOnly) {
+        .Some(p) => checks.push(DoctorCheck {
+            id: "docker".clone(), status: "ok".clone(),
+            detail: p.clone(), ok: true,
+        }),
+        .None => checks.push(DoctorCheck {
+            id: "docker".clone(), status: "warn".clone(),
+            detail: "not found on PATH; Docker storage probes remain disabled".clone(), ok: false,
+        }),
+    }
+    let wgpu_system = std.sys.Fs.exists("/usr/include/webgpu/webgpu.h") catch {
+        std.sys.IoError { .. } => false,
+    }
+    let wgpu_local = std.sys.Fs.exists("/usr/local/include/webgpu/webgpu.h") catch {
+        std.sys.IoError { .. } => false,
+    }
+    let wgpu_header = wgpu_system || wgpu_local
+    checks.push(DoctorCheck {
+        id: "wgpu_native".clone(), status: "info".clone(),
+        detail: if wgpu_header {
+            "webgpu headers found; build native GUI with scripts/blood-cc-wgpu.sh".clone()
+        } else {
+            "wgpu-native v29 headers not found; headless CLI and tests work, live GUI requires it".clone()
+        },
+        ok: true,
+    })
+    let fatal = false
+    for c in checks {
+        if c.status == "fail" { fatal = true }
+    }
+    DoctorReport {
+        version: bloodspace.core.VERSION.clone(),
+        euid,
+        ok: !fatal,
+        checks,
+        now_ns: wall_ns(),
+    }
+}
+
+priv fn queue_children(
+    mut db: bsqlite.Database,
+    snap_id: str,
+    root_id: u64,
+    limit: u64,
+) -> Vec<bloodspace.core.TreeNode> needs { std.sys.Fs } fails { bloodspace.core.AppError } {
+    let nodes: Vec<bloodspace.core.TreeNode> = []
+    if limit == 0u64 { return nodes }
+    let queue: Vec<u64> = [root_id]
+    let seen = Set.new<u64>()
+    let _ = seen.insert(root_id)
+    let cursor: u64 = 0u64
+    while cursor < queue.len() && nodes.len() < limit {
+        let parent = queue[cursor]
+        cursor += 1u64
+        let children = bloodspace.index.query_children(mut db, snap_id, .Some(parent), true, 256u64, 0u64) catch {
+            _ => fail .Db { message: "cannot hydrate tree nodes" },
+        }
+        for child in children {
+            if nodes.len() >= limit { break }
+            if !seen.insert(child.id) { continue }
+            if child.kind is .Dir { queue.push(child.id) }
+            nodes.push(child.clone())
+        }
+    }
+    nodes
+}
+
+pub fn build_gui_data(paths: AppPaths, cfg: bloodspace.config.Config) -> bloodspace.gui.UiData
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc, bloodspace.platform.linux.LinuxSys }
+    fails { bloodspace.core.AppError } {
+    let effective = normalize_config(cfg)
+    let now = wall_ns()
+    let volumes = bloodspace.platform.linux.list_volumes() catch {
+        _ => [],
+    }
+    let db = open_index_db(paths.index_db_path)?
+    defer bsqlite.Database.close(move db)
+    let snapshots = bloodspace.index.list_snapshots(mut db, .None, 64u64) catch {
+        _ => fail .Db { message: "cannot list snapshots" },
+    }
+    let latest = snapshots.get_cloned(0u64)
+    let root: Option<bloodspace.core.TreeNode> = .None
+    let nodes: Vec<bloodspace.core.TreeNode> = []
+    let candidates: Vec<bloodspace.core.Candidate> = []
+    let duplicate_groups: Vec<bloodspace.core.DuplicateGroup> = []
+    let growth: Vec<bloodspace.core.GrowthEntry> = []
+    let estimated: Option<u64> = .None
+    match latest {
+        .Some(snap) => {
+            let entries = load_all_entries(mut db, snap.id)?
+            duplicate_groups = find_duplicates_for("duplicates", entries.clone(), 1u64, 100u64, [])?
+            candidates = bloodspace.detect.evaluate_detectors(
+                entries.view_of(),
+                duplicate_groups.view_of(),
+                effective,
+                paths.home_dir,
+                now,
+                false,
+            )
+            let roots = bloodspace.index.query_children(mut db, snap.id, .None, true, 1u64, 0u64) catch {
+                _ => fail .Db { message: "cannot read snapshot root" },
+            }
+            root = roots.get_cloned(0u64)
+            match root {
+                .Some(r) => { nodes = queue_children(mut db, snap.id, r.id, 2000u64)? },
+                .None => {},
+            }
+            if snapshots.len() >= 2u64 {
+                growth = bloodspace.index.query_growth(mut db, snapshots[1u64].id, snap.id, 20u64) catch {
+                    _ => [],
+                }
+            }
+            let reclaim: u64 = 0u64
+            for c in candidates {
+                let eligible = c.blocked_reason is .None &&
+                    !(c.risk is .Protected | .Informational) &&
+                    (c.proposed_action is .Trash | .DeletePermanent)
+                if eligible { reclaim = reclaim.saturating_add(c.allocated_bytes) }
+            }
+            estimated = .Some(reclaim)
+        },
+        .None => {},
+    }
+    let state = open_state_db(paths.state_db_path)?
+    defer bsqlite.Database.close(move state)
+    let plans = bloodspace.index.list_plans(mut state, 1u64) catch {
+        _ => fail .Db { message: "cannot read saved plans" },
+    }
+    let plan = plans.get_cloned(0u64)
+    let operations = list_operation_history(paths, 50u64) catch {
+        _ => [],
+    }
+    let last_operation = operations.get_cloned(0u64)
+    let rule_matches: Vec<bloodspace.gui.RuleMatchPreview> = []
+    for rule in effective.rules {
+        let count: u64 = 0u64
+        let bytes: u64 = 0u64
+        for c in candidates {
+            if c.rule_id is .Some(rid) {
+                if rid == rule.id {
+                    count += 1u64
+                    bytes = bytes.saturating_add(c.allocated_bytes)
+                }
+            }
+        }
+        rule_matches.push(bloodspace.gui.RuleMatchPreview {
+            rule_id: rule.id.clone(), match_count: count, matched_bytes: bytes,
+        })
+    }
+    let active_volume: u64 = 0u64
+    match (latest, volumes) {
+        (.Some(snap), _) => {
+            for i in 0u64..volumes.len() {
+                if bloodspace.detect.path_is_within(snap.root_path, volumes[i].mount_point) {
+                    active_volume = i
+                }
+            }
+        },
+        _ => {},
+    }
+    bloodspace.gui.UiData {
+        now_ns: now,
+        volumes,
+        active_volume,
+        snapshot: latest,
+        root,
+        nodes,
+        estimated_reclaimable_bytes: estimated,
+        candidates,
+        plan,
+        last_operation,
+        operations,
+        duplicate_groups,
+        snapshots,
+        growth,
+        config: effective,
+        config_diagnostics: [],
+        rule_matches,
+    }
+}
+
+priv fn set_banner(mut state: bloodspace.gui.GuiState, tone: bloodspace.gui.Tone, detail: str) {
+    state.status_banner = .Some(bloodspace.gui.StatusBanner {
+        tone,
+        key: .Dismiss,
+        detail: detail.clone(),
+    })
+}
+
+priv fn refresh_gui(paths: AppPaths, mut state: bloodspace.gui.GuiState, cfg: bloodspace.config.Config)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc, bloodspace.platform.linux.LinuxSys } {
+    let data = try {
+        build_gui_data(paths, cfg)?
+    } catch {
+        _ => return,
+    }
+    let has_snapshot = data.snapshot is .Some(_)
+    bloodspace.gui.set_data(mut state, move data)
+    state.load_state = if has_snapshot {
+        .Ready
+    } else {
+        .Empty
+    }
+}
+
+pub fn drain_gui_actions(
+    paths: AppPaths,
+    mut state: bloodspace.gui.GuiState,
+    mut cfg: bloodspace.config.Config,
+ ) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc, bloodspace.platform.linux.LinuxSys } {
+    let actions = bloodspace.gui.take_action_requests(mut state)
+    for action in actions {
+        match action {
+            .ScanRoot { path } => {
+                let ok = try {
+                    let _snap = run_scan(
+                        paths.clone(), [path.clone()], cfg.scan.cross_mounts, cfg.scan.follow_symlinks, cfg,
+                    )?
+                    true
+                } catch {
+                    _ => false,
+                }
+                if ok {
+                    refresh_gui(paths.clone(), mut state, cfg)
+                } else {
+                    state.load_state = .Error { message: "scan failed; see diagnostics".clone() }
+                }
+            },
+            .CancelScan => {},
+            .LoadDirectory { node_id: _, path: _ } => {},
+            .BuildPlan { profile, excluded_ids, keepers } => {
+                let built = try {
+                    let _plan = create_cleanup_plan_with(
+                        paths.clone(), profile, .None, .None, false, excluded_ids, keepers, cfg,
+                    )?
+                    true
+                } catch {
+                    _ => false,
+                }
+                if built {
+                    refresh_gui(paths.clone(), mut state, cfg)
+                } else {
+                    set_banner(mut state, .Warning, "plan could not be built")
+                }
+            },
+            .AuthorizeAndApply { plan_id, plan_digest, config_digest } => {
+                let ok = try {
+                    let plan = inspect_cleanup_plan(paths.clone(), plan_id)?
+                    if plan.plan_digest != plan_digest || plan.config_digest != config_digest {
+                        fail bloodspace.core.AppError.StalePlan { message: "plan changed before authorization" }
+                    }
+                    if plan.config_digest != cfg.fingerprint {
+                        fail bloodspace.core.AppError.StalePlan { message: "configuration changed before authorization" }
+                    }
+                    let _ = authorize_cleanup_plan(paths.clone(), plan_id, "gui")?
+                    let _ = apply_cleanup_plan(paths.clone(), plan_id, cfg)?
+                    true
+                } catch {
+                    _ => false,
+                }
+                if ok {
+                    state.plan_authorized = false
+                    state.authorized_digest = ""
+                    refresh_gui(paths.clone(), mut state, cfg)
+                } else {
+                    set_banner(mut state, .Warning, "authorization or cleanup was refused")
+                }
+            },
+            .RestoreOperation { operation_id } => {
+                let ok = try {
+                    let _ = undo_cleanup_operation(paths.clone(), operation_id)?
+                    true
+                } catch {
+                    _ => false,
+                }
+                if ok {
+                    refresh_gui(paths.clone(), mut state, cfg)
+                } else {
+                    set_banner(mut state, .Warning, "restore was refused or incomplete")
+                }
+            },
+            .SaveConfig { config } => {
+                let saved = try {
+                    let _cfg = save_config(paths.clone(), config)?
+                    true
+                } catch {
+                    _ => false,
+                }
+                if saved {
+                    cfg = normalize_config(cfg)
+                    refresh_gui(paths.clone(), mut state, cfg)
+                } else {
+                    set_banner(mut state, .Danger, "configuration is invalid and was not saved")
+                }
+            },
+            .CopyPath { path: _ } => {},
+        }
+    }
+}
