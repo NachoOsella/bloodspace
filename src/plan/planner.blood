@@ -1,0 +1,401 @@
+namespace bloodspace.plan
+
+priv const NS_PER_SECOND: i64 = 1000000000i64
+priv const MAX_PLAN_TTL_SECONDS: u64 = 86400u64
+
+/// A request to plan cleanup. Selection can only narrow what policy allows.
+pub struct PlanRequest {
+    pub snapshot_id: str,
+    pub profile_name: str,
+    pub target_bytes: Option<u64> = .None,
+    pub include_ids: Vec<str> = [],
+    pub exclude_ids: Vec<str> = [],
+}
+
+/// Length-prefixed encoding so no field value can imitate a field boundary.
+priv fn put(mut out: std.bytes.Bytes, value: str) {
+    out.push_u64(value.len())
+    out.push_byte(':')
+    out.push_str(value)
+    out.push_byte(';')
+}
+
+priv fn put_optional(mut out: std.bytes.Bytes, value: Option<str>) {
+    match value {
+        .Some(v) => {
+            put(mut out, "some")
+            put(mut out, v)
+        },
+        .None => put(mut out, "none"),
+    }
+}
+
+/// Canonical SHA-256 over every field that authorizes or confines a mutation.
+/// Excluded items are informational and are never executed, so they are not
+/// covered.
+pub fn compute_plan_digest(plan: bloodspace.core.CleanupPlan) -> str {
+    let out = std.bytes.Bytes.new()
+    put(mut out, "bloodspace-plan-v1")
+    put(mut out, "${plan.schema_version}")
+    put(mut out, plan.plan_id)
+    put(mut out, plan.snapshot_id)
+    put(mut out, plan.profile)
+    put(mut out, "${plan.created_at_ns}")
+    put(mut out, "${plan.expires_at_ns}")
+    put(mut out, plan.config_digest)
+    put(mut out, "${plan.estimated_immediate_reclaim_bytes}")
+    put(mut out, "${plan.estimated_trashed_bytes}")
+    put(mut out, "${plan.items.len()}")
+    for i in 0u64..plan.items.len() {
+        put(mut out, plan.items[i].id)
+        put(mut out, plan.items[i].path)
+        put(mut out, bloodspace.core.bytes_to_hex(plan.items[i].raw_path))
+        put(mut out, plan.items[i].root_path)
+        put(mut out, plan.items[i].detector)
+        put_optional(mut out, plan.items[i].rule_id)
+        put(mut out, "${plan.items[i].dev}")
+        put(mut out, "${plan.items[i].ino}")
+        put(mut out, plan.items[i].kind.code())
+        put(mut out, "${plan.items[i].logical_bytes}")
+        put(mut out, "${plan.items[i].allocated_bytes}")
+        put(mut out, "${plan.items[i].mtime_ns}")
+        put(mut out, "${plan.items[i].ctime_ns}")
+        put(mut out, "${plan.items[i].nlink}")
+        put(mut out, plan.items[i].action.code())
+        put(mut out, plan.items[i].risk.code())
+        put(mut out, plan.items[i].reversibility.code())
+        put(mut out, plan.items[i].reason_code)
+        put(mut out, plan.items[i].reason)
+        put(mut out, if plan.items[i].excluded { "excluded" } else { "included" })
+        put_optional(mut out, plan.items[i].blocked_reason)
+    }
+    bloodspace.core.sha256_hex(out.view_of())
+}
+
+/// Recompute the canonical digest and compare in constant time.
+pub fn verify_plan_integrity(plan: bloodspace.core.CleanupPlan) -> bool {
+    if plan.plan_digest.len() != 64u64 {
+        return false
+    }
+    std.crypto.ct_eq(compute_plan_digest(plan), plan.plan_digest)
+}
+
+priv fn selection_reason(c: bloodspace.core.Candidate, req: PlanRequest) -> Option<str> {
+    if req.exclude_ids.contains(c.id) {
+        return .Some("user_excluded: excluded by request")
+    }
+    if !req.include_ids.is_empty() && !req.include_ids.contains(c.id) {
+        return .Some("not_selected: not in the requested selection")
+    }
+    .None
+}
+
+priv fn policy_reason(
+    c: bloodspace.core.Candidate,
+    profile: bloodspace.config.ProfileConfig,
+) -> Option<str> {
+    match c.blocked_reason {
+        .Some(why) => return .Some(why.clone()),
+        .None => {},
+    }
+    if c.risk is .Protected {
+        return .Some("protected: protected items are never eligible")
+    }
+    if c.risk is .Informational {
+        return .Some("informational_only: facts only, no cleanup recommendation")
+    }
+    if c.risk.rank() > profile.max_risk.rank() {
+        let risk = c.risk.code()
+        return .Some("risk_exceeds_profile: risk ${risk} exceeds profile ${profile.name}")
+    }
+    match c.proposed_action {
+        .SuggestOnly => return .Some("suggestion_only: the detector proposes no filesystem action"),
+        .Blocked => return .Some("blocked_action: action is blocked"),
+        .ToolManaged => return .Some("tool_managed: managed by its owning tool; read-only here"),
+        .Trash => {},
+        .DeletePermanent => {},
+    }
+    if !profile.allowed_actions.contains(c.proposed_action) {
+        let action = c.proposed_action.code()
+        return .Some("action_not_allowed: profile ${profile.name} does not allow '${action}'")
+    }
+    .None
+}
+
+priv fn identity_reason(c: bloodspace.core.Candidate) -> Option<str> {
+    if c.id.is_empty() || c.ino == 0u64 {
+        return .Some("missing_identity: target has no stable identity")
+    }
+    if !c.raw_path.is_empty() && !std.bytes.eq(c.raw_path, c.path) {
+        return .Some("non_utf8_path: cleanup of non-UTF-8 names is not supported yet")
+    }
+    let path: str = bloodspace.detect.normalize_abs_path(c.path) ?? ""
+    let root: str = bloodspace.detect.normalize_abs_path(c.root_path) ?? ""
+    if path != c.path || root != c.root_path {
+        return .Some("unnormalized_path: target or root is not a normalized absolute path")
+    }
+    if root == "/" || path == root || !bloodspace.detect.path_is_within(path, root) {
+        return .Some("outside_authorized_root: target is not strictly inside an authorized root")
+    }
+    if c.kind is .Symlink || c.kind is .Special {
+        return .Some("unsupported_object_type: symlinks and special files are never removed")
+    }
+    if c.kind is .File && c.nlink != 1u64 {
+        return .Some("hard_linked_target: other names keep the data, so nothing can be claimed")
+    }
+    .None
+}
+
+priv fn to_item(
+    c: bloodspace.core.Candidate,
+    excluded_reason: Option<str>,
+    hard_protected: bool,
+) -> bloodspace.core.PlanItem {
+    let risk: bloodspace.core.RiskLevel = if hard_protected { .Protected } else { c.risk }
+    let action: bloodspace.core.ActionKind = if hard_protected { .Blocked } else { c.proposed_action }
+    let reversibility: bloodspace.core.Reversibility = if hard_protected { .NoneReadOnly } else { c.reversibility }
+    bloodspace.core.PlanItem {
+        id: c.id.clone(),
+        detector: c.detector.clone(),
+        rule_id: c.rule_id.clone(),
+        path: c.path.clone(),
+        raw_path: c.raw_path.clone(),
+        root_path: c.root_path.clone(),
+        dev: c.dev,
+        ino: c.ino,
+        kind: c.kind,
+        logical_bytes: c.logical_bytes,
+        allocated_bytes: c.allocated_bytes,
+        mtime_ns: c.mtime_ns,
+        ctime_ns: c.ctime_ns,
+        nlink: c.nlink,
+        risk: risk,
+        action: action,
+        reversibility: reversibility,
+        reason_code: c.reason_code.clone(),
+        reason: c.reason.clone(),
+        side_effects: c.side_effects.clone(),
+        excluded: excluded_reason.is_some(),
+        blocked_reason: excluded_reason.clone(),
+    }
+}
+
+/// True when `path` itself or one of its ancestors is a member of `set`.
+priv fn covered_by(path: str, set: Set<str>) -> bool {
+    let cur = path.clone()
+    while cur != "/" && !cur.is_empty() {
+        if set.contains(cur) {
+            return true
+        }
+        cur = bloodspace.detect.parent_dir(cur)
+    }
+    false
+}
+
+priv struct Choice {
+    idx: u64,
+    path: str,
+    bytes: u64,
+}
+
+/// Build an immutable, digest-sealed cleanup plan. Read-only: nothing on disk
+/// is inspected or changed. Every candidate is re-checked against hard
+/// protections and the profile, whatever the detector claimed.
+pub fn build_plan(
+    req: PlanRequest,
+    candidates: [bloodspace.core.Candidate],
+    cfg: bloodspace.config.Config,
+    home_dir: str,
+    now_ns: i64,
+) -> bloodspace.core.CleanupPlan fails { bloodspace.core.AppError } {
+    let found: Option<bloodspace.config.ProfileConfig> = .None
+    for p in cfg.profiles {
+        if p.name == req.profile_name {
+            found = .Some(p.clone())
+            break
+        }
+    }
+    let .Some(profile) = found else {
+        fail bloodspace.core.AppError.InvalidInput { message: "unknown cleanup profile '${req.profile_name}'" }
+    }
+    let ttl = profile.plan_ttl_seconds
+    if ttl == 0u64 || ttl > MAX_PLAN_TTL_SECONDS {
+        fail bloodspace.core.AppError.InvalidInput { message: "profile ${profile.name}: plan TTL must be 1..86400 seconds" }
+    }
+    if now_ns < 0i64 || now_ns > std.i64.MAX - MAX_PLAN_TTL_SECONDS.to_i64() * NS_PER_SECOND {
+        fail bloodspace.core.AppError.InvalidInput { message: "plan timestamp is out of range" }
+    }
+
+    let order: Vec<Choice> = []
+    for i in 0u64..candidates.len() {
+        order.push(Choice { idx: i, path: "${candidates[i].path}\n${candidates[i].id}", bytes: 0u64 })
+    }
+    order.sort_by(|a: Choice, b: Choice| -> std.Ordering { a.path.cmp(b.path) })
+
+    // Reason per candidate index; absent means still eligible.
+    let reasons: Map<u64, str> = Map.new()
+    let hard: Set<u64> = Set.new()
+    let protected_dirs: Set<str> = Set.new()
+    let user_excluded: Set<str> = Set.new()
+    for n in 0u64..order.len() {
+        let i = order[n].idx
+        let c = candidates[i].clone()
+        if c.risk is .Protected && !(c.kind is .File) && c.path.starts_with("/") {
+            protected_dirs.insert(c.path.clone())
+        }
+        if req.exclude_ids.contains(c.id) {
+            user_excluded.insert(c.path.clone())
+        }
+        if !c.path.starts_with("/") {
+            reasons.insert(i, "virtual_resource: not a filesystem target")
+            continue
+        }
+        let v = bloodspace.detect.check_hard_protection(c.path, cfg.protected.paths, home_dir)
+        if v.is_protected {
+            hard.insert(i)
+            reasons.insert(i, "${v.reason_code}: ${v.reason}")
+            continue
+        }
+        let why: Option<str> = match selection_reason(c, req) {
+            .Some(r) => .Some(r.clone()),
+            .None => match policy_reason(c, profile) {
+                .Some(r) => .Some(r.clone()),
+                .None => identity_reason(c),
+            },
+        }
+        match why {
+            .Some(r) => {
+                reasons.insert(i, r.clone())
+            },
+            .None => {},
+        }
+    }
+
+    // Ancestors sort first, so one pass removes duplicate and nested targets.
+    let accepted: Set<str> = Set.new()
+    for n in 0u64..order.len() {
+        let i = order[n].idx
+        if reasons.contains(i) {
+            continue
+        }
+        let path = candidates[i].path.clone()
+        if covered_by(path, protected_dirs) {
+            reasons.insert(i, "inside_protected_candidate: an enclosing directory is protected")
+        } else if covered_by(path, user_excluded) {
+            reasons.insert(i, "within_user_excluded: an enclosing item was excluded by request")
+        } else if covered_by(path, accepted) {
+            reasons.insert(i, "overlapping_target: already covered by another item in this plan")
+        } else {
+            accepted.insert(path)
+        }
+    }
+
+    // A directory must not take an explicitly excluded descendant with it.
+    for n in 0u64..order.len() {
+        let i = order[n].idx
+        if reasons.contains(i) {
+            continue
+        }
+        let path = candidates[i].path.clone()
+        for x in user_excluded.items_view() {
+            if bloodspace.detect.path_is_within(x, path) && x != path {
+                reasons.insert(i, "contains_user_excluded: holds an item excluded by request")
+                let _ = accepted.remove(path)
+                break
+            }
+        }
+    }
+
+    // A duplicate may only be removed while its keeper survives the whole plan.
+    for n in 0u64..order.len() {
+        let i = order[n].idx
+        if reasons.contains(i) || candidates[i].detector != "duplicates" {
+            continue
+        }
+        let safe = match bloodspace.detect.duplicate_keeper_path(candidates[i].reason) {
+            .Some(keeper) => keeper != candidates[i].path && !covered_by(keeper, accepted),
+            .None => false,
+        }
+        if !safe {
+            reasons.insert(i, "keeper_not_preserved: the retained copy is unknown or also scheduled for removal")
+            let _ = accepted.remove(candidates[i].path)
+        }
+    }
+
+    // Optional size target: largest first, deterministic on ties.
+    match req.target_bytes {
+        .Some(target) => {
+            let by_size: Vec<Choice> = []
+            for n in 0u64..order.len() {
+                let i = order[n].idx
+                if !reasons.contains(i) {
+                    by_size.push(Choice { idx: i, path: candidates[i].path.clone(), bytes: candidates[i].allocated_bytes })
+                }
+            }
+            by_size.sort_by(|a: Choice, b: Choice| -> std.Ordering {
+                if a.bytes > b.bytes {
+                    .Less
+                } else if a.bytes < b.bytes {
+                    .Greater
+                } else {
+                    a.path.cmp(b.path)
+                }
+            })
+            let total: u64 = 0u64
+            for n in 0u64..by_size.len() {
+                if total >= target {
+                    reasons.insert(by_size[n].idx, "target_reached: not needed to meet the requested size")
+                } else {
+                    total += by_size[n].bytes
+                }
+            }
+        },
+        .None => {},
+    }
+
+    let items: Vec<bloodspace.core.PlanItem> = []
+    let excluded: Vec<bloodspace.core.PlanItem> = []
+    let immediate: u64 = 0u64
+    let trashed: u64 = 0u64
+    let id_seed = std.bytes.Bytes.new()
+    put(mut id_seed, req.snapshot_id)
+    put(mut id_seed, profile.name)
+    put(mut id_seed, "${now_ns}")
+    put(mut id_seed, cfg.fingerprint)
+    for n in 0u64..order.len() {
+        let i = order[n].idx
+        match reasons.lookup(i) {
+            .Some(why) => excluded.push(to_item(candidates[i], .Some(why.clone()), hard.contains(i))),
+            .None => {
+                if candidates[i].proposed_action is .DeletePermanent {
+                    immediate += candidates[i].allocated_bytes
+                } else {
+                    trashed += candidates[i].allocated_bytes
+                }
+                put(mut id_seed, candidates[i].id)
+                items.push(to_item(candidates[i], .None, false))
+            },
+        }
+    }
+
+    let seed_digest = bloodspace.core.sha256_hex(id_seed.view_of())
+    let short = seed_digest[0u64..24u64].clone()
+    let status: bloodspace.core.PlanStatus = if items.is_empty() { .Blocked } else { .Ready }
+    let plan = bloodspace.core.CleanupPlan {
+        schema_version: bloodspace.core.SCHEMA_VERSION,
+        plan_id: "p_${short}",
+        snapshot_id: req.snapshot_id.clone(),
+        profile: profile.name.clone(),
+        status: status,
+        created_at_ns: now_ns,
+        expires_at_ns: now_ns + ttl.to_i64() * NS_PER_SECOND,
+        config_digest: cfg.fingerprint.clone(),
+        estimated_immediate_reclaim_bytes: immediate,
+        estimated_trashed_bytes: trashed,
+        requires_authorization: true,
+        items: items,
+        excluded_items: excluded,
+    }
+    plan.plan_digest = compute_plan_digest(plan)
+    plan
+}
