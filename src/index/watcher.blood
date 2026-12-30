@@ -96,7 +96,8 @@ pub fn poll_hints(mut w: ScopeWatcher, wait_ms: u64) -> Vec<InvalidationHint>
 }
 
 /// Coalesce many events into one update per root. Lost coverage takes priority.
-pub fn apply_hints_to_index( mut db: bsqlite.Database, hints: [InvalidationHint]) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn apply_hints_to_index(mut db: bsqlite.Database, hints: [InvalidationHint]) -> u64
+    needs { std.sys.Fs } fails { bsqlite.Error } {
     if hints.is_empty() { return 0 }
     db.transaction_immediate() { mut tx =>
         let seen = Set.new<str>()

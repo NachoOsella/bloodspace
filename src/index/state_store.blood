@@ -50,7 +50,7 @@ priv const STATE_V1: str = """
     );
     """
 
-pub fn migrate_state( mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn migrate_state(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     migrate(mut db, "state", [STATE_V1])?
 }
 
@@ -108,7 +108,8 @@ priv const ITEM_COLUMNS: str = """
     blocked_reason
     """
 
-priv fn save_items( mut db: bsqlite.Database, id: str, excluded: bool, items: [bloodspace.core.PlanItem]) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn save_items(mut db: bsqlite.Database, id: str, excluded: bool, items: [bloodspace.core.PlanItem])
+    needs { std.sys.Fs } fails { bsqlite.Error } {
     for i in 0..items.len() {
         let item = items[i]
         let sql = "INSERT INTO plan_items(plan_id,bucket,pos,${ITEM_COLUMNS}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
@@ -123,7 +124,8 @@ priv fn save_items( mut db: bsqlite.Database, id: str, excluded: bool, items: [b
     }
 }
 
-pub fn save_plan( mut db: bsqlite.Database, plan: bloodspace.core.CleanupPlan) needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn save_plan(mut db: bsqlite.Database, plan: bloodspace.core.CleanupPlan)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
     if plan.schema_version != bloodspace.core.SCHEMA_VERSION { fail .Unsupported }
     db.transaction_immediate() { mut tx =>
         let _ = tx.exec_params("INSERT INTO plans(${PLAN_COLUMNS}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", [
@@ -137,7 +139,8 @@ pub fn save_plan( mut db: bsqlite.Database, plan: bloodspace.core.CleanupPlan) n
     }?
 }
 
-priv fn load_items( mut db: bsqlite.Database, id: str, excluded: bool) -> Vec<bloodspace.core.PlanItem> needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn load_items(mut db: bsqlite.Database, id: str, excluded: bool) -> Vec<bloodspace.core.PlanItem>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
     let rows = db.query_params("SELECT ${ITEM_COLUMNS} FROM plan_items WHERE plan_id=? AND bucket=? ORDER BY pos",
         [txt(id), flag(excluded)])?
     let items: Vec<bloodspace.core.PlanItem> = []
@@ -156,7 +159,8 @@ priv fn load_items( mut db: bsqlite.Database, id: str, excluded: bool) -> Vec<bl
     items
 }
 
-priv fn plans( mut db: bsqlite.Database, id: Option<str>, limit: u64) -> Vec<bloodspace.core.CleanupPlan> needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn plans(mut db: bsqlite.Database, id: Option<str>, limit: u64) -> Vec<bloodspace.core.CleanupPlan>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
     db.transaction() { mut tx =>
         let rows = tx.query_params("SELECT ${PLAN_COLUMNS} FROM plans WHERE (?1 IS NULL OR plan_id=?1) ORDER BY created_at_ns DESC,plan_id LIMIT ?2", [opt_text(id), page(limit)])?
         let out: Vec<bloodspace.core.CleanupPlan> = []
@@ -177,15 +181,18 @@ priv fn plans( mut db: bsqlite.Database, id: Option<str>, limit: u64) -> Vec<blo
     }?
 }
 
-pub fn load_plan( mut db: bsqlite.Database, plan_id: str) -> Option<bloodspace.core.CleanupPlan> needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn load_plan(mut db: bsqlite.Database, plan_id: str) -> Option<bloodspace.core.CleanupPlan>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
     plans(mut db, .Some(plan_id.clone()), 1)?.get_cloned(0)
 }
 
-pub fn list_plans( mut db: bsqlite.Database, limit: u64) -> Vec<bloodspace.core.CleanupPlan> needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn list_plans(mut db: bsqlite.Database, limit: u64) -> Vec<bloodspace.core.CleanupPlan>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
     plans(mut db, .None, limit)?
 }
 
-pub fn update_plan_status( mut db: bsqlite.Database, plan_id: str, status: bloodspace.core.PlanStatus) needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn update_plan_status(mut db: bsqlite.Database, plan_id: str, status: bloodspace.core.PlanStatus)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
     if db.exec_params("UPDATE plans SET status=? WHERE plan_id=?", [txt(status.code()), txt(plan_id)])? != 1 {
         fail .NotFound
     }
@@ -196,7 +203,8 @@ priv const TOKEN_COLUMNS: str = """
     revoked
     """
 
-pub fn save_auth_token( mut db: bsqlite.Database, tok: bloodspace.core.AuthToken) needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn save_auth_token(mut db: bsqlite.Database, tok: bloodspace.core.AuthToken)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
     let _ = db.exec_params("INSERT INTO auth_tokens(${TOKEN_COLUMNS}) VALUES (?,?,?,?,?,?,?,?,?)", [
         txt(tok.token_id), txt(tok.plan_id), txt(tok.plan_digest), txt(tok.config_digest),
         .Int(tok.issued_at_ns), .Int(tok.expires_at_ns), txt(tok.channel), txt(tok.signature),
@@ -206,7 +214,8 @@ pub fn save_auth_token( mut db: bsqlite.Database, tok: bloodspace.core.AuthToken
 
 /// Return the newest record even if revoked. Never fall back to older approvals.
 /// A stored token still requires independent signature, expiry and scope validation.
-pub fn load_auth_for_plan( mut db: bsqlite.Database, plan_id: str) -> Option<bloodspace.core.AuthToken> needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn load_auth_for_plan(mut db: bsqlite.Database, plan_id: str) -> Option<bloodspace.core.AuthToken>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
     let rows = db.query_params("SELECT ${TOKEN_COLUMNS} FROM auth_tokens WHERE plan_id=? ORDER BY issued_at_ns DESC,rowid DESC LIMIT 1", [txt(plan_id)])?
     if rows.len() == 0 { return .None }
     let r = rows.rows[0]
@@ -217,7 +226,8 @@ pub fn load_auth_for_plan( mut db: bsqlite.Database, plan_id: str) -> Option<blo
     })
 }
 
-pub fn revoke_auth_token( mut db: bsqlite.Database, token_id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn revoke_auth_token(mut db: bsqlite.Database, token_id: str)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
     if db.exec_params("UPDATE auth_tokens SET revoked=1 WHERE token_id=?", [txt(token_id)])? != 1 {
         fail .NotFound
     }
@@ -234,7 +244,8 @@ priv const JOURNAL_COLUMNS: str = """
     trash_info_path, restorable, message, updated_at_ns
     """
 
-pub fn save_operation( mut db: bsqlite.Database, op: bloodspace.core.OperationRecord) needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn save_operation(mut db: bsqlite.Database, op: bloodspace.core.OperationRecord)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
     db.transaction_immediate() { mut tx =>
         let _ = tx.exec_params("INSERT INTO operations(${OP_COLUMNS}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", [
             txt(op.operation_id), txt(op.plan_id), txt(op.plan_digest), .Int(op.started_at_ns),
@@ -258,7 +269,8 @@ pub fn save_operation( mut db: bsqlite.Database, op: bloodspace.core.OperationRe
 }
 
 /// Update recovery information without replacing the original target identity.
-pub fn update_journal_item( mut db: bsqlite.Database, op_id: str, item: bloodspace.core.JournalItem) needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn update_journal_item(mut db: bsqlite.Database, op_id: str, item: bloodspace.core.JournalItem)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
     let sql = """
         UPDATE journal SET state=?,trash_file_path=?,trash_info_path=?,restorable=?,message=?,updated_at_ns=?
         WHERE operation_id=? AND item_id=? AND path=? AND action=? AND dev=? AND ino=?
@@ -273,7 +285,8 @@ pub fn update_journal_item( mut db: bsqlite.Database, op_id: str, item: bloodspa
     if n != 1 { fail .Constraint }
 }
 
-pub fn finish_operation( mut db: bsqlite.Database, op: bloodspace.core.OperationRecord) needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn finish_operation(mut db: bsqlite.Database, op: bloodspace.core.OperationRecord)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
     if op.completed_at_ns.is_none() || op.status == "in_progress" { fail .Usage }
     db.transaction_immediate() { mut tx =>
         let sql = """
@@ -303,7 +316,8 @@ pub fn finish_operation( mut db: bsqlite.Database, op: bloodspace.core.Operation
     checkpoint(mut db)?
 }
 
-priv fn journal_items( mut db: bsqlite.Database, id: str) -> Vec<bloodspace.core.JournalItem> needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn journal_items(mut db: bsqlite.Database, id: str) -> Vec<bloodspace.core.JournalItem>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
     let rows = db.query_params("SELECT ${JOURNAL_COLUMNS} FROM journal WHERE operation_id=? ORDER BY pos", [txt(id)])?
     let items: Vec<bloodspace.core.JournalItem> = []
     for r in rows.rows {
@@ -318,7 +332,8 @@ priv fn journal_items( mut db: bsqlite.Database, id: str) -> Vec<bloodspace.core
     items
 }
 
-priv fn operations( mut db: bsqlite.Database, id: Option<str>, incomplete: bool, limit: u64) -> Vec<bloodspace.core.OperationRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn operations(mut db: bsqlite.Database, id: Option<str>, incomplete: bool, limit: u64) -> Vec<bloodspace.core.OperationRecord>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
     db.transaction() { mut tx =>
         let sql = """
             SELECT ${OP_COLUMNS} FROM operations
@@ -345,14 +360,17 @@ priv fn operations( mut db: bsqlite.Database, id: Option<str>, incomplete: bool,
     }?
 }
 
-pub fn load_operation( mut db: bsqlite.Database, op_id: str) -> Option<bloodspace.core.OperationRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn load_operation(mut db: bsqlite.Database, op_id: str) -> Option<bloodspace.core.OperationRecord>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
     operations(mut db, .Some(op_id.clone()), false, 1)?.get_cloned(0)
 }
 
-pub fn list_operations( mut db: bsqlite.Database, limit: u64) -> Vec<bloodspace.core.OperationRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn list_operations(mut db: bsqlite.Database, limit: u64) -> Vec<bloodspace.core.OperationRecord>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
     operations(mut db, .None, false, limit)?
 }
 
-pub fn list_incomplete_operations( mut db: bsqlite.Database) -> Vec<bloodspace.core.OperationRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn list_incomplete_operations(mut db: bsqlite.Database) -> Vec<bloodspace.core.OperationRecord>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
     operations(mut db, .None, true, std.u64.MAX)?
 }

@@ -118,11 +118,13 @@ priv fn connect(path: str, durable: bool) -> bsqlite.Database
     db.set_busy_timeout(std.time.millis(2000))
     let _ = db.exec("PRAGMA journal_mode = WAL")?
     let _ = db.exec(if durable { "PRAGMA synchronous = FULL" } else { "PRAGMA synchronous = NORMAL" })?
-    let _ = db.exec("PRAGMA foreign_keys = ON")?
     move db
 }
 
-priv fn migrate( mut db: bsqlite.Database, store: str, migrations: [str]) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn migrate(mut db: bsqlite.Database, store: str, migrations: [str])
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    // Also cover caller-owned connections, including in-memory databases.
+    let _ = db.exec("PRAGMA foreign_keys = ON")?
     db.transaction_immediate() { mut tx =>
         let _ = tx.exec("CREATE TABLE IF NOT EXISTS schema_migrations(version INTEGER PRIMARY KEY, store TEXT NOT NULL)")?
         let versions = tx.query("SELECT version, store FROM schema_migrations ORDER BY version")?
@@ -191,7 +193,7 @@ priv const INDEX_V2: str = """
     CREATE INDEX rollup_allocated ON entry_rollups(snap_id, allocated DESC, id);
     """
 
-pub fn migrate_index( mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn migrate_index(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     migrate(mut db, "index", [INDEX_V1, INDEX_V2])?
 }
 
@@ -203,7 +205,8 @@ pub fn open_index(path: str) -> bsqlite.Database
     move db
 }
 
-pub fn begin_snapshot( mut db: bsqlite.Database, snap_id: str, root_path: str, started_at_ns: i64) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn begin_snapshot(mut db: bsqlite.Database, snap_id: str, root_path: str, started_at_ns: i64) -> u64
+    needs { std.sys.Fs } fails { bsqlite.Error } {
     db.transaction_immediate() { mut tx =>
         let _ = tx.exec("UPDATE generations SET counter = counter + 1")?
         let rows = tx.query("SELECT counter FROM generations")?
@@ -215,11 +218,15 @@ pub fn begin_snapshot( mut db: bsqlite.Database, snap_id: str, root_path: str, s
     }?
 }
 
-priv fn checkpoint( mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = db.exec("PRAGMA wal_checkpoint(PASSIVE)")?
+priv fn checkpoint(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let mode = db.query("PRAGMA journal_mode")?
+    if mode.len() != 1 { fail .Corrupt }
+    if string_col(mode.rows[0], 0)? == "wal" {
+        let _ = db.exec("PRAGMA wal_checkpoint(PASSIVE)")?
+    }
 }
 
-pub fn finish_snapshot( mut db: bsqlite.Database, snap_id: str, status: bloodspace.core.SnapshotStatus,
+pub fn finish_snapshot(mut db: bsqlite.Database, snap_id: str, status: bloodspace.core.SnapshotStatus,
     stats: bloodspace.core.ScanStats, completed_at_ns: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
     if status == .InProgress { fail .Usage }
     let sql = """
@@ -265,18 +272,23 @@ pub fn finish_snapshot( mut db: bsqlite.Database, snap_id: str, status: bloodspa
 }
 
 /// Call at exclusive writer startup before starting any new scans.
-pub fn reconcile_interrupted_scans( mut db: bsqlite.Database, now_ns: i64) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn reconcile_interrupted_scans(mut db: bsqlite.Database, now_ns: i64) -> u64
+    needs { std.sys.Fs } fails { bsqlite.Error } {
     db.exec_params("UPDATE snapshots SET status='partial',partial=1,completed_at_ns=?,stale=1,stale_reason='interrupted_scan' WHERE status='in_progress'", [.Int(now_ns)])?.to_u64()
 }
 
-pub fn mark_snapshot_stale( mut db: bsqlite.Database, root_path: str, reason: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn mark_snapshot_stale(mut db: bsqlite.Database, root_path: str, reason: str) -> u64
+    needs { std.sys.Fs } fails { bsqlite.Error } {
     db.exec_params("UPDATE snapshots SET stale=1,stale_reason=? WHERE root_path=? AND stale=0", [txt(reason), txt(root_path)])?.to_u64()
 }
 
-pub fn list_snapshots( mut db: bsqlite.Database, root_filter: Option<str>, limit: u64) -> Vec<bloodspace.core.SnapshotMeta> needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn list_snapshots(mut db: bsqlite.Database, root_filter: Option<str>, limit: u64) -> Vec<bloodspace.core.SnapshotMeta>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
     let sql = """
         SELECT id,generation,root_path,started_at_ns,completed_at_ns,status,stale,stale_reason,
-        entries_scanned,dirs_scanned,files_scanned,symlinks_seen,special_skipped,hardlink_aliases,sparse_files,denied_entries,error_entries,skipped_mounts,skipped_pseudo_fs,total_logical_bytes,total_allocated_bytes,elapsed_ms,cancelled,partial
+        entries_scanned,dirs_scanned,files_scanned,symlinks_seen,special_skipped,hardlink_aliases,
+        sparse_files,denied_entries,error_entries,skipped_mounts,skipped_pseudo_fs,
+        total_logical_bytes,total_allocated_bytes,elapsed_ms,cancelled,partial
         FROM snapshots WHERE (?1 IS NULL OR root_path=?1) ORDER BY generation DESC LIMIT ?2
         """
     let rows = db.query_params(sql, [opt_text(root_filter), page(limit)])?
@@ -312,12 +324,14 @@ pub fn list_snapshots( mut db: bsqlite.Database, root_filter: Option<str>, limit
     out
 }
 
-pub fn latest_snapshot( mut db: bsqlite.Database, root_filter: Option<str>) -> Option<bloodspace.core.SnapshotMeta> needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn latest_snapshot(mut db: bsqlite.Database, root_filter: Option<str>) -> Option<bloodspace.core.SnapshotMeta>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
     list_snapshots(mut db, root_filter, 1)?.get_cloned(0)
 }
 
 /// Never remove a running scan. Retention applies to finished snapshots globally.
-pub fn prune_snapshots( mut db: bsqlite.Database, retention_days: u64, max_snapshots: u64, now_ns: i64) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn prune_snapshots(mut db: bsqlite.Database, retention_days: u64, max_snapshots: u64, now_ns: i64) -> u64
+    needs { std.sys.Fs } fails { bsqlite.Error } {
     let day = 86400000000000u64
     let cutoff = if retention_days > std.i64.MAX.to_u64() / day { std.i64.MIN }
         else { now_ns.saturating_sub((retention_days * day).to_i64()) }
@@ -336,7 +350,8 @@ priv const ENTRY_COLUMNS: str = """
     coverage,is_sparse,is_hardlink_alias,allocation_uncertain,error_message
     """
 
-pub fn insert_entries_batch( mut db: bsqlite.Database, snap_id: str, entries: [bloodspace.core.InventoryEntry]) needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn insert_entries_batch(mut db: bsqlite.Database, snap_id: str, entries: [bloodspace.core.InventoryEntry])
+    needs { std.sys.Fs } fails { bsqlite.Error } {
     db.transaction_immediate() { mut tx =>
         let active = tx.query_params("SELECT 1 FROM snapshots WHERE id=? AND status='in_progress'", [txt(snap_id)])?
         if active.len() != 1 { fail bsqlite.Error.NotFound }
@@ -373,7 +388,8 @@ priv fn decode_entries(rows: bsqlite.RowSet) -> Vec<bloodspace.core.InventoryEnt
     out
 }
 
-pub fn load_snapshot_entries( mut db: bsqlite.Database, snap_id: str, limit: u64, offset: u64) -> Vec<bloodspace.core.InventoryEntry> needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn load_snapshot_entries(mut db: bsqlite.Database, snap_id: str, limit: u64, offset: u64) -> Vec<bloodspace.core.InventoryEntry>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
     let rows = db.query_params("SELECT ${ENTRY_COLUMNS} FROM entries WHERE snap_id=? ORDER BY id LIMIT ? OFFSET ?",
         [txt(snap_id), page(limit), page(offset)])?
     decode_entries(rows)?
@@ -405,7 +421,8 @@ priv fn scope_prefix(scope: Option<str>) -> bsqlite.OwnedVal {
     .Null
 }
 
-pub fn query_find( mut db: bsqlite.Database, snap_id: str, filter: FindFilter) -> Vec<bloodspace.core.InventoryEntry> needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn query_find(mut db: bsqlite.Database, snap_id: str, filter: FindFilter) -> Vec<bloodspace.core.InventoryEntry>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
     let sql = """
         SELECT ${ENTRY_COLUMNS} FROM entries
         WHERE snap_id=?1 AND (?2 IS NULL OR display_path=?2 OR instr(display_path,?3)=1)
@@ -467,7 +484,8 @@ priv fn aggregate(mut nodes: Vec<Totals>) fails { bsqlite.Error } {
 
 // A transaction publishes the complete rollup or none of it. Any new batch
 // invalidates the cache, including when a query ran during a partial scan.
-priv fn ensure_rollups( mut db: bsqlite.Database, snap_id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn ensure_rollups(mut db: bsqlite.Database, snap_id: str)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
     if db.query_params("SELECT 1 FROM entry_rollups WHERE snap_id=? LIMIT 1", [txt(snap_id)])?.len() > 0 { return }
     if db.query_params("SELECT 1 FROM snapshots WHERE id=?", [txt(snap_id)])?.len() != 1 { fail .NotFound }
     let nodes: Vec<Totals> = []
@@ -491,8 +509,9 @@ priv fn ensure_rollups( mut db: bsqlite.Database, snap_id: str) needs { std.sys.
     }
 }
 
-priv fn tree_page( mut db: bsqlite.Database, snap_id: str, prefix: Option<str>, children: bool,
-    parent: Option<u64>, allocated: bool, limit: u64, offset: u64) -> Vec<bloodspace.core.TreeNode> needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn tree_page(mut db: bsqlite.Database, snap_id: str, prefix: Option<str>, children: bool,
+    parent: Option<u64>, allocated: bool, limit: u64, offset: u64) -> Vec<bloodspace.core.TreeNode>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
     let order = if allocated { "r.allocated" } else { "r.logical" }
     let sql = """
         SELECT e.id,e.parent_id,e.display_path,e.name,e.kind,r.logical,r.allocated,r.item_count,
@@ -521,19 +540,19 @@ priv fn tree_page( mut db: bsqlite.Database, snap_id: str, prefix: Option<str>, 
     out
 }
 
-pub fn query_top( mut db: bsqlite.Database, snap_id: str, parent_prefix: Option<str>, use_allocated: bool,
+pub fn query_top(mut db: bsqlite.Database, snap_id: str, parent_prefix: Option<str>, use_allocated: bool,
     limit: u64, offset: u64) -> Vec<bloodspace.core.TreeNode> needs { std.sys.Fs } fails { bsqlite.Error } {
     tree_page(mut db, snap_id, parent_prefix, false, .None, use_allocated, limit, offset)?
 }
 
-pub fn query_children( mut db: bsqlite.Database, snap_id: str, parent_id: Option<u64>, use_allocated: bool,
+pub fn query_children(mut db: bsqlite.Database, snap_id: str, parent_id: Option<u64>, use_allocated: bool,
     limit: u64, offset: u64) -> Vec<bloodspace.core.TreeNode> needs { std.sys.Fs } fails { bsqlite.Error } {
     tree_page(mut db, snap_id, .None, true, parent_id, use_allocated, limit, offset)?
 }
 
 /// Compare the union of raw path identities, including additions and removals.
 /// Display paths alone can be ambiguous for non-UTF-8 names.
-pub fn query_growth( mut db: bsqlite.Database, before_snap_id: str, after_snap_id: str,
+pub fn query_growth(mut db: bsqlite.Database, before_snap_id: str, after_snap_id: str,
     limit: u64) -> Vec<bloodspace.core.GrowthEntry> needs { std.sys.Fs } fails { bsqlite.Error } {
     let sql = """
         SELECT e.display_path, e.kind,

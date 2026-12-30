@@ -61,3 +61,32 @@ test "config rejects wrong schemas, types, limits, detectors, actions and unsafe
         assert (try parse_and_validate_toml("schema_version=1\n${field}", "/fixture")).is_err()
     }
 }
+
+test "config semantic diagnostics target the second rule and preserve TOML parse coordinates" {
+    let text = "schema_version=1\n[[rules]]\nid='old_node_modules'\n[[rules]]\nid='exact_duplicates'\n  surprise=0\n"
+    let errors = validate_toml_diagnostics(text, "/fixture")
+    assert errors[0].location == "rules[1].surprise"
+    assert errors[0].line == 6 && errors[0].col == 3
+    let syntax = validate_toml_diagnostics("schema_version=1\n[scan]\na=]", "/fixture")
+    assert syntax[0].location == "toml" && syntax[0].line == 3 && syntax[0].col == 3
+    let limits = parse_and_validate_toml("schema_version=1\nscan.max_workers=64\nscan.max_open_fds=16", "/fixture")?
+    assert limits.scan.max_workers == 64 && limits.scan.max_open_fds == 16
+}
+
+@target(os: "linux")
+test "config refuses invalid UTF-8, symlinks and nonregular inputs instead of using defaults" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("cfg")?
+        let link = dir.join("link")?
+        std.sys.Fs.write(path, [255u8])?
+        assert (try load_config_file(path, dir.path())).is_err()
+        assert (try load_config_file(dir.path(), dir.path())).is_err()
+        std.sys.write_text(path, "schema_version=1")?
+        std.sys.Fs.symlink(path, link)?
+        assert (try load_config_file(link, dir.path())).is_err()
+        assert (try edit_config_value(link, "scan.max_workers", "8", dir.path())).is_err()
+        assert std.sys.Fs.read_text(path)? == "schema_version=1"
+    }
+}
