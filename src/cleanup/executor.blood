@@ -73,6 +73,9 @@ priv fn static_reason(
     user_protected: [str],
     home_dir: str,
 ) -> Option<str> {
+    if !bloodspace.detect.is_known_detector(item.detector) {
+        return .Some("detector is unknown or unsupported")
+    }
     if item.excluded || item.blocked_reason.is_some() {
         return .Some("item is excluded from the plan")
     }

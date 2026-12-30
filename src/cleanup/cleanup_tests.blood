@@ -444,6 +444,26 @@ test "executor enforces hard protections even for a sealed and approved plan" {
     }
 }
 
+test "executor refuses unknown detectors even in a sealed approved plan" {
+    provide { std.sys.Host, std.os.Libc, bloodspace.platform.linux.LinuxSys } {
+        let tmp = std.test.TempDir.with_prefix("bs-unknown-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let home = "${tmp.path()}/home"
+        let target = "${home}/work/unknown.bin"
+        bloodspace.detect.fixture_write(target, "payload")?
+        let ctx = context(home)
+        let t0 = now()
+        let cands: Vec<bloodspace.core.Candidate> = [candidate(target, "${home}/work")?]
+        let plan = plan_of(cands, "conservative", ctx, t0)?
+        let forged = plan.clone()
+        forged.items[0u64].detector = "not_a_real_detector"
+        forged.plan_digest = bloodspace.plan.compute_plan_digest(forged)
+        assert outcome(try apply_plan(forged, .Some(approve(forged, ctx, t0)?), ctx, t0)) == "stale_plan"
+        assert read(target) == "payload"
+        assert !exists("${ctx.trash_dir}/files/unknown.bin")
+    }
+}
+
 test "read-only actions never touch the filesystem" {
     provide { std.sys.Host, std.os.Libc, bloodspace.platform.linux.LinuxSys } {
         let tmp = std.test.TempDir.with_prefix("bs-ro-")?
