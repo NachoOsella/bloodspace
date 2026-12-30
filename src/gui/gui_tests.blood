@@ -1122,3 +1122,58 @@ test "gui helpers: related paths compare whole components" {
     assert bloodspace.gui.path_related("/a/b/c", "/a/b")
     assert !bloodspace.gui.path_related("/a/b", "/a/bc")
 }
+
+test "gui typography: OpenMono FontSet binds all four weight slots" {
+    let fs = bloodspace.gui.gui_fonts()
+    assert fs.len() == 4u64
+    assert bloodspace.gui.font_body().face == bloodspace.gui.FACE_OPENMONO_REGULAR
+    assert bloodspace.gui.font_strong().face == bloodspace.gui.FACE_OPENMONO_MEDIUM
+    assert bloodspace.gui.font_eyebrow().face == bloodspace.gui.FACE_OPENMONO_MEDIUM
+    assert bloodspace.gui.font_heading().face == bloodspace.gui.FACE_OPENMONO_SEMIBOLD
+    assert bloodspace.gui.font_title().face == bloodspace.gui.FACE_OPENMONO_SEMIBOLD
+    assert bloodspace.gui.font_mono().face == bloodspace.gui.FACE_OPENMONO_REGULAR
+}
+
+test "gui palette: dark and light surfaces stay neutral monochrome" {
+    for dark in [true, false] {
+        let p = if dark { bloodspace.gui.Palette.dark() } else { bloodspace.gui.Palette.light() }
+        // In linear sRGB, bright light-theme channels have steeper slope than dark-theme channels.
+        let limit: f32 = if dark { 0.006 } else { 0.04 }
+        for c in [p.bg_base, p.bg_rail, p.bg_pane, p.bg_well, p.bg_float, p.bg_hover, p.bg_selected] {
+            let hi = std.num.max<f32>(c.r, std.num.max<f32>(c.g, c.b))
+            let lo = std.num.min<f32>(c.r, std.num.min<f32>(c.g, c.b))
+            assert hi - lo < limit
+        }
+    }
+}
+
+test "gui lint: OpenMono exact glyph metrics stay clean across views and compact mode" {
+    let tm = ui.OutlineText { advance: 7.8, line: 16.25, ascent: 12.55, cap: 8.97 }
+    let cases: Vec<(str, bloodspace.gui.GuiState, f32, f32)> = [
+        ("overview dark", demo_on(.Overview), 1440.0, 900.0),
+        ("explorer inspector", with(demo_on(.Explorer), .ToggleInspector), 1440.0, 900.0),
+        ("cleanup", demo_on(.Cleanup), 1440.0, 900.0),
+        ("plan review", with(demo_on(.Cleanup), .OpenPlanReview), 1440.0, 900.0),
+        ("plan danger", with(with_deletion(), .OpenPlanReview), 1440.0, 900.0),
+        ("palette", with(demo_on(.Explorer), .TogglePalette), 1440.0, 900.0),
+        ("shortcuts", with(demo_on(.Overview), .ToggleShortcuts), 1440.0, 900.0),
+        ("duplicates", demo_on(.Duplicates), 1440.0, 900.0),
+        ("history", demo_on(.History), 1440.0, 900.0),
+        ("settings", demo_on(.Settings), 1440.0, 900.0),
+        ("compact explorer", demo_on(.Explorer), 1024.0, 700.0),
+        ("compact cleanup", demo_on(.Cleanup), 1024.0, 700.0),
+    ]
+    for (name, st, vw, vh) in cases {
+        for dark in [true, false] {
+            let s = st.clone()
+            s.theme_mode = if dark { .Dark } else { .Light }
+            let sc = ui.Scene.open<bloodspace.gui.GuiMsg>(4096u64, vw, vh)
+            let sh = ui.FakeShell {}
+            let _ = sc.step_with(s, mut sh, tm, bloodspace.gui.draw_app)
+            let theme = theme_of(s)
+            let all = ui.lint_layout(sc, ui.LayoutLintConfig { theme, ..ui.LayoutLintConfig {} })
+            ui.lint_contrast(sc, ui.ContrastConfig { theme, ..ui.ContrastConfig {} }, mut all)
+            for f in all { std.test.fail_msg("openmono ${name} dark=${dark}: ${f.rule.slug()} ${f.detail}") }
+        }
+    }
+}
