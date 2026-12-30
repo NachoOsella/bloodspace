@@ -295,7 +295,7 @@ priv fn suggestions(s: GuiState, p: Palette, w: f32, mut v: ui.View<GuiMsg>) {
             shown += 1u64
             bleed_row(mut v, i, 36.0, row_style(p, false, s.reduced_motion)) { mut v =>
                 v.on_click(.ReviewCandidate { id: c.id.clone() })
-                let where_w: f32 = if wide { 244.0 } else { 168.0 }
+                let where_w: f32 = if wide { 216.0 } else { 164.0 }
                 let place = fit(mut v, short_path(c.path), font_body(), where_w, true)
                 cell(mut v, "path", place, where_w, ink(font_body(), p.text_primary))
                 let room = w - where_w - EFFECT_W - 80.0 - SP_16 * 3.0

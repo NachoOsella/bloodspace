@@ -61,7 +61,7 @@ priv fn group_detail(s: GuiState, p: Palette, grp: bloodspace.core.DuplicateGrou
     }
     v.col("members", ui.Box { gap: SP_2 }) { mut v =>
         heading(mut v, "title", g(s.locale, .DupChoose), p)
-        let head = ink(font_caption(), p.text_muted)
+        let head = ink(font_eyebrow(), p.text_muted)
         v.row("head", ui.Box { h: .Fixed { pt: HEAD_H }, gap: SP_12, align: .Center, pad: ui.Insets.xy(SP_12, 0.0) }) { mut v =>
             v.spacer("mark", .Fixed { pt: 16.0 }, .Fixed { pt: 1.0 })
             line(mut v, "place", g(s.locale, .Location), head)

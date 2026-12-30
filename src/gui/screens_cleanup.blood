@@ -91,7 +91,7 @@ priv fn group_bar(s: GuiState, p: Palette, at: u64, order: [u64], spaced: bool, 
         if open && !has_id(s.excluded_candidate_ids, c.id) { picked += 1u64 }
     }
     v.col_at("group", at, ui.Box { pad: ui.Insets { left: 0.0, top: if spaced { SP_16 } else { 0.0 }, right: 0.0, bottom: SP_2 } }) { mut v =>
-        v.row("bar", ui.Box { h: .Fixed { pt: HEAD_H }, gap: SP_12, align: .Center, style: v.style(ui.Style { radius: RADIUS_ROW, bg: .Some(p.bg_well), pad: ui.Insets { left: SP_12, top: 0.0, right: SP_12 + ICON + SP_12, bottom: 0.0 }, ..ui.Style {} }) }) { mut v =>
+        v.row("bar", ui.Box { h: .Fixed { pt: HEAD_H }, gap: SP_12, align: .Center, style: v.style(ui.Style { radius: RADIUS_ROW, bg: .Some(p.bg_well), border_w: 1.0, border: .Some(p.line_subtle), pad: ui.Insets { left: SP_12, top: 0.0, right: SP_12 + ICON + SP_12, bottom: 0.0 }, ..ui.Style {} }) }) { mut v =>
             txt(mut v, "title", if open { detector_text(s.locale, head.detector) } else { g(s.locale, .LeftAlone) }, ink(font_strong(), p.text_primary))
             v.describe_heading()
             line(mut v, "count", if open { selected_text(s.locale, picked, total) } else { count_text(s.locale, total) }, ink(figures(font_caption()), p.text_muted))
@@ -185,23 +185,41 @@ priv fn checks(s: GuiState, p: Palette, c: bloodspace.core.Candidate, mut v: ui.
     }
 }
 
-/// The selection in one line. The two estimates stay apart because they are different promises:
-/// what goes to Trash keeps using the disk.
+/// The selection in one compact centered dock. The two estimates stay apart because they are
+/// different promises: what goes to Trash keeps using the disk.
 priv fn selection_bar(s: GuiState, p: Palette, compact: bool, sum: SelectionSum, mut v: ui.View<GuiMsg>) {
     let room = workspace_width(s, compact, v.vp().w)
     let w = std.num.min<f32>(room - gutter(compact) * 2.0, 1080.0)
     let tool = sum.count - sum.trash_count - sum.gone_count
-    v.row("dock", ui.Box { h: .Fixed { pt: 72.0 }, align: .Start, justify: .Center }) { mut v =>
-        v.row("bar", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 56.0 }, gap: SP_24, align: .Center, style: v.style(ui.Style { pad: ui.Insets { left: SP_16, top: 0.0, right: 14.0, bottom: 0.0 }, ..float_style(p, RADIUS_PANE) }) }) { mut v =>
-            txt(mut v, "count", selected_text(s.locale, sum.count, sum.selectable), ink(figures(font_strong()), p.text_primary))
-            v.describe_live_polite()
-            v.rect("split", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: SP_24 }, style: v.style(ui.Style { bg: .Some(p.line), ..ui.Style {} }) })
+    let pill = v.style(ui.Style {
+        radius: RADIUS_ROW,
+        bg: .Some(p.bg_well),
+        border_w: 1.0,
+        border: .Some(p.line_subtle),
+        pad: ui.Insets.xy(10.0, 0.0),
+        ..ui.Style {}
+    })
+    let sep = v.style(ui.Style { bg: .Some(p.line_subtle), ..ui.Style {} })
+    v.row("dock", ui.Box { h: .Fixed { pt: 72.0 }, align: .Center, justify: .Center }) { mut v =>
+        v.row("bar", ui.Box { w: .Hug, h: .Fixed { pt: 52.0 }, gap: SP_16, align: .Center, style: v.style(ui.Style { pad: ui.Insets { left: SP_12, top: 0.0, right: SP_12, bottom: 0.0 }, ..float_style(p, RADIUS_PANE) }) }) { mut v =>
+            v.row("count-pill", ui.Box { w: .Hug, h: .Fixed { pt: CONTROL_H }, align: .Center, style: pill }) { mut v =>
+                txt(mut v, "count", selected_text(s.locale, sum.count, sum.selectable), ink(figures(font_strong()), p.text_primary))
+                v.describe_live_polite()
+            }
+            v.rect("split-a", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 22.0 }, style: sep })
             v.decorative()
             figure(mut v, "trash", bloodspace.i18n.t(s.locale, .MetricEstimatedTrashed), estimate_text(bytes_text(s, sum.trash_bytes)), p.text_primary, p)
-            figure(mut v, "gone", bloodspace.i18n.t(s.locale, .MetricImmediateReclaim), estimate_text(bytes_text(s, sum.gone_bytes)), if sum.gone_count > 0u64 { p.danger_ink } else { p.text_primary }, p)
-            if tool > 0u64 && w >= 1000.0 { figure(mut v, "tool", g(s.locale, .ActTool), estimate_text(bytes_text(s, sum.bytes - sum.trash_bytes - sum.gone_bytes)), p.text_primary, p) }
-            v.space()
-            v.row("acts", ui.Box { w: .Hug, gap: SP_8 }) { mut v =>
+            v.rect("split-b", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 22.0 }, style: sep })
+            v.decorative()
+            figure(mut v, "gone", bloodspace.i18n.t(s.locale, .MetricImmediateReclaim), estimate_text(bytes_text(s, sum.gone_bytes)), if sum.gone_count > 0u64 { p.danger_ink } else { p.text_secondary }, p)
+            if tool > 0u64 && w >= 1000.0 {
+                v.rect("split-c", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 22.0 }, style: sep })
+                v.decorative()
+                figure(mut v, "tool", g(s.locale, .ActTool), estimate_text(bytes_text(s, sum.bytes - sum.trash_bytes - sum.gone_bytes)), p.text_primary, p)
+            }
+            v.rect("split-d", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 22.0 }, style: sep })
+            v.decorative()
+            v.row("acts", ui.Box { w: .Hug, gap: SP_8, align: .Center }) { mut v =>
                 btn(mut v, "clear", g(s.locale, .ClearSelection), .Quiet, p, .ClearSelection)
                 btn(mut v, "review", bloodspace.i18n.t(s.locale, .ActionReviewPlan), .Primary, p, .OpenPlanReview)
             }
@@ -211,7 +229,7 @@ priv fn selection_bar(s: GuiState, p: Palette, compact: bool, sum: SelectionSum,
 
 /// A figure under its name.
 priv fn figure(mut v: ui.View<GuiMsg>, key: str, label: str, value: str, color: ui.Color, p: Palette) {
-    v.col(key, ui.Box { w: .Hug, gap: SP_2 }) { mut v =>
+    v.col(key, ui.Box { w: .Hug, gap: SP_4 }) { mut v =>
         txt(mut v, "label", label, ink(font_caption(), p.text_muted))
         txt(mut v, "value", value, ink(figures(font_strong()), color))
     }
@@ -332,7 +350,7 @@ pub fn draw_plan_review(s: GuiState, p: Palette, compact: bool, mut v: ui.View<G
     let h = std.num.min<f32>(vp.h - SP_48, 49.0 + body + footer)
     v.stack("plan-review", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, bg: .Some(p.scrim), ..ui.Style {} }) }) { mut v =>
         v.col("center", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
-            v.col("panel", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: v.style(ui.Style { overlay: true, ..float_style(p, RADIUS_SHEET) }) }) { mut v =>
+            v.col("panel", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: v.style(ui.Style { overlay: true, clip_children: true, ..float_style(p, RADIUS_SHEET) }) }) { mut v =>
                 v.describe_dialog()
                 v.key(.Escape, ui.Mods {}, .ClosePlanReview)
                 v.key(.Enter, ui.Mods { cmd: true }, .ApplyPlan)
@@ -377,10 +395,11 @@ priv fn plan_body(s: GuiState, p: Palette, w: f32, mut v: ui.View<GuiMsg>) {
     if plan.excluded_items.is_empty() { return }
     v.col("excluded", ui.Box { gap: SP_12 }) { mut v =>
         heading(mut v, "title", g(s.locale, .PlanExcluded), p)
+        hairline(mut v, "rule", p.line_subtle)
         for i in 0u64..plan.excluded_items.len() {
             let it = plan.excluded_items[i]
             v.row_ix(i, ui.Box { gap: SP_12, align: .Start }) { mut v =>
-                draw_icon(mut v, "mark", .Lock, 14.0, p.faint)
+                v.col("mark-wrap", ui.Box { w: .Hug, pad: ui.Insets { left: 0.0, top: SP_2, right: 0.0, bottom: 0.0 } }) { mut v => draw_icon(mut v, "mark", .Lock, 14.0, p.faint) }
                 v.col("words", ui.Box { gap: SP_4 }) { mut v =>
                     para(mut v, "path", it.path, ink(font_mono(), p.text_secondary))
                     para(mut v, "why", match it.blocked_reason { .Some(r) => r.clone(), .None => g(s.locale, .ExcludedMark) }, ink(font_caption(), p.text_muted))

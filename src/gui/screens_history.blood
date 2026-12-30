@@ -45,7 +45,7 @@ priv fn growth(s: GuiState, p: Palette, w: f32, mut v: ui.View<GuiMsg>) {
         let rest = a.to_i64() - b.to_i64() - listed
         most = std.num.max<u64>(most, rest.abs().to_u64())
         v.col("table", ui.Box {}) { mut v =>
-            let head = ink(font_caption(), p.text_muted)
+            let head = ink(font_eyebrow(), p.text_muted)
             v.row("head", ui.Box { h: .Fixed { pt: ROW_H }, gap: SP_16, align: .Center }) { mut v =>
                 line(mut v, "path", g(s.locale, .ByFolder), head)
                 num(mut v, "before", g(s.locale, .GrowthBefore), HIST_CELL, head)
@@ -78,9 +78,9 @@ priv fn growth_row(s: GuiState, p: Palette, w: f32, name: str, before: str, afte
     let part = std.num.max<f32>((delta.abs().to_f64() / most.to_f64()).to_f32() * half, if delta == 0i64 { 0.0 } else { 2.0 })
     v.row("bar", ui.Box { w: .Fixed { pt: HIST_BAR }, h: .Fixed { pt: 16.0 }, align: .Center }) { mut v =>
         v.decorative()
-        v.row("less", ui.Box { w: .Fixed { pt: half }, h: .Fixed { pt: 6.0 }, justify: .End }) { mut v => if delta < 0i64 { v.rect("fill", ui.Box { w: .Fixed { pt: part }, h: .Fill, style: v.style(ui.Style { bg: .Some(p.measure), ..ui.Style {} }) }) } }
+        v.row("less", ui.Box { w: .Fixed { pt: half }, h: .Fixed { pt: 6.0 }, justify: .End }) { mut v => if delta < 0i64 { v.rect("fill", ui.Box { w: .Fixed { pt: part }, h: .Fill, style: v.style(ui.Style { radius: SP_2, bg: .Some(p.measure), ..ui.Style {} }) }) } }
         v.rect("axis", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(p.line_strong), ..ui.Style {} }) })
-        v.row("more", ui.Box { w: .Fixed { pt: half }, h: .Fixed { pt: 6.0 } }) { mut v => if delta > 0i64 { v.rect("fill", ui.Box { w: .Fixed { pt: part }, h: .Fill, style: v.style(ui.Style { bg: .Some(p.measure), ..ui.Style {} }) }) } }
+        v.row("more", ui.Box { w: .Fixed { pt: half }, h: .Fixed { pt: 6.0 } }) { mut v => if delta > 0i64 { v.rect("fill", ui.Box { w: .Fixed { pt: part }, h: .Fill, style: v.style(ui.Style { radius: SP_2, bg: .Some(p.measure), ..ui.Style {} }) }) } }
     }
 }
 
@@ -104,8 +104,8 @@ priv fn snapshots(s: GuiState, p: Palette, w: f32, mut v: ui.View<GuiMsg>) {
             return
         }
         v.col("table", ui.Box {}) { mut v =>
-            let head = ink(font_caption(), p.text_muted)
-            let when_w: f32 = 152.0
+            let head = ink(font_eyebrow(), p.text_muted)
+            let when_w: f32 = 168.0
             let word_w: f32 = 136.0
             v.row("head", ui.Box { h: .Fixed { pt: ROW_H }, gap: SP_16, align: .Center }) { mut v =>
                 cell(mut v, "when", g(s.locale, .WhenWord), when_w, head)
