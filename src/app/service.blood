@@ -443,13 +443,19 @@ pub fn run_growth(
     let latest_time = latest.completed_at_ns ?? latest.started_at_ns
     let cutoff = latest_time.saturating_sub(since_ns)
     let baseline: Option<bloodspace.core.SnapshotMeta> = .None
+    let oldest_in_window: Option<bloodspace.core.SnapshotMeta> = .None
     for i in 1u64..snapshots.len() {
         let candidate = snapshots[i].clone()
+        if candidate.root_path != latest.root_path { continue }
         let t = candidate.completed_at_ns ?? candidate.started_at_ns
         if t <= cutoff {
             baseline = .Some(candidate)
             break
         }
+        oldest_in_window = .Some(candidate)
+    }
+    if baseline is .None {
+        baseline = oldest_in_window
     }
     let entries: Vec<bloodspace.core.GrowthEntry> = match baseline {
         .Some(base) => bloodspace.index.query_growth(mut db, base.id, latest.id, limit) catch {
