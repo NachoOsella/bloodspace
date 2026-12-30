@@ -309,6 +309,7 @@ test "gui plan: applying needs an explicit one-shot authorization of that digest
     assert click(mut r, apply)
     assert r.s.action_requests.len() == 1u64
     assert r.s.action_requests[0u64] is .AuthorizeAndApply { plan_id: "plan-7f22", plan_digest: "c417e09ab2d86f10", config_digest: "c0f1a2" }
+    assert r.s.authorized_apply_digest == "c417e09ab2d86f10"
     assert !r.s.plan_authorized && !bloodspace.gui.can_apply(r.s)
     bloodspace.gui.reduce(mut r.s, .ApplyPlan)
     assert r.s.action_requests.len() == 1u64

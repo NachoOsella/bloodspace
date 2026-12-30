@@ -156,6 +156,8 @@ pub struct GuiState {
     pub plan_authorized: bool = false
     /// Digest the authorization was given for; it covers that exact plan and nothing else.
     pub authorized_digest: str = ""
+    /// One-shot digest from an authorized ApplyPlan click, consumed by the host action drain.
+    pub authorized_apply_digest: str = ""
     /// Exclusions or keepers changed after the plan was built.
     pub plan_outdated: bool = false
     pub plan_requested: bool = false
@@ -251,6 +253,7 @@ pub fn GuiState.from_data(move data: UiData, move load_state: AppLoadState) -> G
 /// Replaces the engine snapshot. The only way data should enter a live state: it refreshes the
 /// derived rows and withdraws any authorization that no longer matches the plan.
 pub fn set_data(mut s: GuiState, move data: UiData) {
+    s.authorized_apply_digest = ""
     let old_digest = plan_digest(s.data)
     // What cannot be undone starts unticked: the user opts in, item by item. An incoming plan that
     // already lists the item records that choice.
@@ -428,6 +431,7 @@ pub fn can_apply(s: GuiState) -> bool {
 priv fn withdraw_authorization(mut s: GuiState) {
     s.plan_authorized = false
     s.authorized_digest = ""
+    s.authorized_apply_digest = ""
 }
 
 /// Selections changed: whatever was planned no longer describes them.
@@ -776,13 +780,15 @@ pub fn reduce(mut s: GuiState, move msg: GuiMsg) {
         }
         .ApplyPlan => {
             if s.plan_review_open && can_apply(s) && s.data.plan is .Some(plan) {
+                let digest = plan.plan_digest.clone()
                 s.action_requests.push(.AuthorizeAndApply {
                     plan_id: plan.plan_id.clone(),
-                    plan_digest: plan.plan_digest.clone(),
+                    plan_digest: digest.clone(),
                     config_digest: plan.config_digest.clone(),
                 })
                 // One authorization covers one attempt.
                 withdraw_authorization(mut s)
+                s.authorized_apply_digest = digest
                 s.apply_requested = true
                 s.plan_review_open = false
                 banner(mut s, .Neutral, .BannerApplyRequested, "")
