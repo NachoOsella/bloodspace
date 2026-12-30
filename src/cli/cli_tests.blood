@@ -478,7 +478,7 @@ test "gui bridge: real data, empty state, action draining and authorization" {
 
         // A forged host action without the one-shot GUI authorization receipt is refused.
         state.action_requests.push(.AuthorizeAndApply {
-            plan_id: plan_id.clone(), plan_digest: plan_digest.clone(), config_digest: config_digest.clone(),
+            plan_id: plan_id, plan_digest: plan_digest.clone(), config_digest: config_digest,
         })
         bloodspace.app.drain_gui_actions(paths, mut state, mut cfg)
         assert std.sys.Fs.exists(target_path)?

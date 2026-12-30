@@ -661,7 +661,7 @@ pub fn undo_cleanup_operation(paths: AppPaths, op_id: str) -> bloodspace.core.Un
         protected.push(p.clone())
     }
     let result = bloodspace.cleanup.undo_operation(
-        op, wall_ns(), paths.home_dir.clone(), protected, .Some(paths.trash_dir.clone()),
+        op, wall_ns(), paths.home_dir, protected, paths.trash_dir,
     )?
     let updated = op.clone()
     updated.items = result.items.clone()
