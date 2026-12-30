@@ -655,7 +655,14 @@ pub fn undo_cleanup_operation(paths: AppPaths, op_id: str) -> bloodspace.core.Un
         .Some(o) => o,
         .None => fail .NotFound { message: "no such operation: ${op_id}" },
     }
-    let result = bloodspace.cleanup.undo_operation(op, wall_ns())?
+    let cfg = load_config(paths)?
+    let protected: Vec<str> = []
+    for p in cfg.protected.paths {
+        protected.push(p.clone())
+    }
+    let result = bloodspace.cleanup.undo_operation(
+        op, wall_ns(), paths.home_dir.clone(), protected, .Some(paths.trash_dir.clone()),
+    )?
     let updated = op.clone()
     updated.items = result.items.clone()
     updated.completed_at_ns = .Some(wall_ns())

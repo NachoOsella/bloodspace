@@ -512,7 +512,7 @@ test "trash apply writes trashinfo, journals, undoes and refuses restore collisi
 
         // Something new now lives at one original path: never overwrite it.
         bloodspace.detect.fixture_write(one, "new work")?
-        let undo = undo_operation(loaded, now())?
+        let undo = undo_operation(loaded, now(), home, ctx.config.protected.paths, .Some(ctx.trash_dir.clone()))?
         assert undo.status == "partial"
         assert undo.restored_count == 3u64
         assert undo.failed_count == 1u64
@@ -562,7 +562,7 @@ test "permanent delete needs the profile, stays beneath the target and cannot be
         assert read(outside) == "precious"
         assert std.sys.Fs.list(work)?.is_empty()
 
-        let undo = undo_operation(op, now())?
+        let undo = undo_operation(op, now(), home, ctx.config.protected.paths, .Some(ctx.trash_dir.clone()))?
         assert undo.restored_count == 0u64
         assert undo.skipped_count == 2u64
         let note = undo.items[0u64].message ?? ""
@@ -718,7 +718,8 @@ test "crash recovery reconciles executing items without rerunning anything" {
 
         save_operation("${home}/.local/state/bloodspace", settled)?
         let loaded = load_operation("${home}/.local/state/bloodspace", "op_crashed")?
-        let undo = undo_operation(loaded, 43i64)?
+        let no_protected: Vec<str> = []
+        let undo = undo_operation(loaded, 43i64, home, no_protected, .Some(trash.clone()))?
         assert undo.restored_count == 1u64
         assert read(moved) == "moved"
         assert (try load_operation(home, "../etc")).is_err()
@@ -750,10 +751,62 @@ test "undo refuses a journal that points outside a Trash entry or into protected
         }
         let items: Vec<bloodspace.core.JournalItem> = [outside_layout, into_ssh]
         let op = bloodspace.core.OperationRecord { operation_id: "op_forged", items: items }
-        let undo = undo_operation(op, 1i64)?
+        let no_protected: Vec<str> = []
+        let undo = undo_operation(op, 1i64, home, no_protected, .Some(trash.clone()))?
         assert undo.restored_count == 0u64
         assert undo.failed_count == 2u64
         assert read(source) == "attacker bytes"
         assert !exists("${home}/.ssh/authorized_keys")
+    }
+}
+
+test "undo refuses user protected destinations and Trash paths outside the configured root" {
+    provide { std.sys.Host, std.os.Libc, bloodspace.platform.linux.LinuxSys } {
+        let tmp = std.test.TempDir.with_prefix("bs-undo-boundary-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let home = "${tmp.path()}/home"
+        let work = "${home}/work"
+        let trash = "${home}/.local/share/Trash"
+        let staged = "${trash}/files/staged.bin"
+        bloodspace.detect.fixture_write(staged, "staged")?
+        bloodspace.detect.fixture_write("${trash}/info/staged.bin.trashinfo", "[Trash Info]\n")?
+        bloodspace.detect.fixture_write("${home}/keep/.keep", "")?
+        let c = candidate(staged, trash)?
+        let protected_item = bloodspace.core.JournalItem {
+            item_id: "1", path: "${home}/keep/new.bin", action: .Trash, state: .Trashed,
+            restorable: true, dev: c.dev, ino: c.ino, logical_bytes: c.logical_bytes,
+            allocated_bytes: c.allocated_bytes,
+            trash_file_path: .Some(staged.clone()),
+            trash_info_path: .Some("${trash}/info/staged.bin.trashinfo"),
+        }
+        let protected_roots: Vec<str> = ["~/keep"]
+        let protected_op = bloodspace.core.OperationRecord {
+            operation_id: "op_protected", items: [protected_item.clone()],
+        }
+        let undo = undo_operation(protected_op, 1i64, home, protected_roots, .Some(trash.clone()))?
+        assert undo.restored_count == 0u64 && undo.failed_count == 1u64
+        assert !exists("${home}/keep/new.bin")
+        assert exists(staged)
+
+        let other = "${home}/other"
+        let outside_file = "${other}/files/plain.bin"
+        bloodspace.detect.fixture_write(outside_file, "staged")?
+        bloodspace.detect.fixture_write("${other}/info/plain.bin.trashinfo", "[Trash Info]\n")?
+        let oc = candidate(outside_file, "${other}/files")?
+        let outside_item = bloodspace.core.JournalItem {
+            item_id: "2", path: "${work}/restored.bin", action: .Trash, state: .Trashed,
+            restorable: true, dev: oc.dev, ino: oc.ino, logical_bytes: oc.logical_bytes,
+            allocated_bytes: oc.allocated_bytes,
+            trash_file_path: .Some(outside_file.clone()),
+            trash_info_path: .Some("${other}/info/plain.bin.trashinfo"),
+        }
+        let outside_op = bloodspace.core.OperationRecord {
+            operation_id: "op_outside", items: [outside_item],
+        }
+        let no_protected: Vec<str> = []
+        let undo_outside = undo_operation(outside_op, 1i64, home, no_protected, .Some(trash.clone()))?
+        assert undo_outside.restored_count == 0u64 && undo_outside.failed_count == 1u64
+        assert exists(outside_file)
+        assert !exists("${work}/restored.bin")
     }
 }
