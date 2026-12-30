@@ -1,0 +1,31 @@
+# Blood compiler store and build outputs
+.blood/
+build/
+dist/
+out/
+bloodspace
+*.o
+*.a
+*.so
+*.dylib
+*.ll
+*.bc
+
+# Local swarm/analysis scratch artifacts
+artifacts/
+.tmp/
+
+# Test fixture runtime outputs and local DBs
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Editor and OS files
+.DS_Store
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
