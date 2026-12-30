@@ -1,0 +1,654 @@
+/// Human-readable CLI output, embedded docs and shell completions.
+namespace bloodspace.cli
+
+priv fn bytes_text(bytes: u64, base: bloodspace.core.SizeUnitBase) -> str {
+    bloodspace.core.format_bytes(bytes, base)
+}
+
+priv fn emit(text: str) needs { std.sys.Stdio } {
+    let _ = (try std.sys.Stdio.write_out(text)).is_ok()
+}
+
+priv fn pick(locale: bloodspace.i18n.Locale, en: str, es: str) -> str {
+    match locale {
+        .En => en.clone(),
+        .Es => es.clone(),
+    }
+}
+
+pub fn human_scan(locale: bloodspace.i18n.Locale, snap: bloodspace.core.SnapshotMeta)
+    needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    out.push_str(pick(locale, "Scan ${snap.id} (${snap.status.code()})\n", "Escaneo ${snap.id} (${snap.status.code()})\n"))
+    out.push_str("  root: ${snap.root_path}\n")
+    out.push_str("  entries: ${snap.stats.entries_scanned} (${snap.stats.dirs_scanned} dirs, ${snap.stats.files_scanned} files)\n")
+    out.push_str("  logical: ${bytes_text(snap.stats.total_logical_bytes, .Binary)} (${snap.stats.total_logical_bytes} bytes)\n")
+    out.push_str("  allocated: ${bytes_text(snap.stats.total_allocated_bytes, .Binary)} (${snap.stats.total_allocated_bytes} bytes)\n")
+    if snap.stats.denied_entries > 0u64 || snap.stats.error_entries > 0u64 {
+        out.push_str(pick(locale, "  coverage gaps: ${snap.stats.denied_entries} denied, ${snap.stats.error_entries} errors\n", "  cobertura incompleta: ${snap.stats.denied_entries} sin permiso, ${snap.stats.error_entries} errores\n"))
+    }
+    if snap.stats.skipped_mounts > 0u64 {
+        out.push_str("  skipped mounts: ${snap.stats.skipped_mounts}\n")
+    }
+    if snap.stale {
+        out.push_str("  stale: ${snap.stale_reason ?? "yes"}\n")
+    }
+    out.push_str("  elapsed: ${snap.stats.elapsed_ms} ms\n")
+    let text = out.to_str() ?? ""
+    emit(text)
+}
+
+pub fn human_status(locale: bloodspace.i18n.Locale, r: bloodspace.app.StatusReport)
+    needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    out.push_str(pick(locale, "Bloodspace status\n", "Estado de Bloodspace\n"))
+    if r.running_as_root {
+        out.push_str("  warning: running as root is not supported for cleanup\n")
+    }
+    out.push_str("  version: ${bloodspace.core.VERSION} (schema v${bloodspace.core.SCHEMA_VERSION})\n")
+    out.push_str("  home: ${r.home_dir}\n")
+    out.push_str("  config: ${r.config_path}\n")
+    out.push_str("  index: ${r.index_db_path}\n")
+    out.push_str("  state: ${r.state_db_path}\n")
+    out.push_str("  trash: ${r.trash_dir}\n")
+    out.push_str("  snapshots: ${r.snapshot_count}\n")
+    match r.latest_snapshot {
+        .Some(snap) => {
+            let when = match snap.completed_at_ns { .Some(t) => std.time.format_rfc3339(std.time.Timestamp { ns: t }), .None => "incomplete" }
+            out.push_str(pick(locale, "  latest scan: ${snap.id} (${snap.root_path}) at ${when}\n", "  último escaneo: ${snap.id} (${snap.root_path}) en ${when}\n"))
+            if snap.stale { out.push_str("  latest scan is stale: ${snap.stale_reason ?? "yes"}\n") }
+        },
+        .None => out.push_str(pick(locale, "  latest scan: none\n", "  último escaneo: ninguno\n")),
+    }
+    out.push_str(pick(locale, "\nVolumes\n", "\nVolúmenes\n"))
+    for v in r.volumes {
+        out.push_str("  ${v.mount_point} (${v.fs_type}, ${v.source}): used ${bytes_text(v.used_bytes, .Binary)} of ${bytes_text(v.total_bytes, .Binary)}, available ${bytes_text(v.available_bytes, .Binary)}")
+        if v.read_only { out.push_str(" [read-only]") }
+        out.push_byte('\n')
+    }
+    let text = out.to_str() ?? ""
+    emit(text)
+}
+
+pub fn human_top(
+    locale: bloodspace.i18n.Locale,
+    snapshot: bloodspace.core.SnapshotMeta,
+    root: Option<str>,
+    use_allocated: bool,
+    cursor: u64,
+    items: [bloodspace.core.TreeNode],
+)
+    needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    let scope = match root { .Some(r) => r.clone(), .None => "(all)" }
+    out.push_str(pick(locale, "Top entries for ${scope} from scan ${snapshot.id} (${if use_allocated { "allocated" } else { "logical" }} size)\n", "Elementos más grandes en ${scope} del escaneo ${snapshot.id} (tamaño ${if use_allocated { "asignado" } else { "lógico" }})\n"))
+    if items.is_empty() {
+        out.push_str(pick(locale, "  no entries matched\n", "  no hay elementos\n"))
+    }
+    for i in 0u64..items.len() {
+        let n = items[i]
+        let size = if use_allocated { n.allocated_bytes } else { n.logical_bytes }
+        let label = if use_allocated { bytes_text(n.allocated_bytes, .Binary) } else { bytes_text(n.logical_bytes, .Binary) }
+        out.push_str("  ${cursor + i}. ${label}  [${n.kind.code()}]  ${n.path}")
+        if n.allocation_uncertain { out.push_str("  (allocation uncertain)") }
+        if n.coverage.code() != "complete" { out.push_str("  (${n.coverage.code()})") }
+        if n.is_other_bucket { out.push_str("  (other)") }
+        out.push_byte('\n')
+        if size == 0u64 && n.item_count > 0u64 {
+            out.push_str("     ${n.item_count} items\n")
+        }
+    }
+    let text = out.to_str() ?? ""
+    emit(text)
+}
+
+pub fn human_find(
+    locale: bloodspace.i18n.Locale,
+    snapshot: bloodspace.core.SnapshotMeta,
+    entries: [bloodspace.core.InventoryEntry],
+    candidates: [bloodspace.core.Candidate],
+    detector: Option<str>,
+)
+    needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    out.push_str(pick(locale, "Find results from scan ${snapshot.id}\n", "Resultados de búsqueda del escaneo ${snapshot.id}\n"))
+    if entries.is_empty() {
+        out.push_str(pick(locale, "  no inventory entries matched\n", "  no coincidieron entradas\n"))
+    }
+    for e in entries {
+        let alloc = match e.allocated_bytes { .Some(a) => bytes_text(a, .Binary), .None => "unknown" }
+        out.push_str("  ${bytes_text(e.logical_bytes, .Binary)} logical, ${alloc} allocated  [${e.kind.code()}]  ${e.display_path}")
+        if e.coverage.code() != "complete" { out.push_str("  (${e.coverage.code()})") }
+        out.push_byte('\n')
+    }
+    match detector {
+        .Some(name) => {
+            out.push_str(pick(locale, "\nCandidates for detector ${name}\n", "\nCandidatos del detector ${name}\n"))
+            if candidates.is_empty() {
+                out.push_str("  none\n")
+            }
+            for c in candidates {
+                out.push_str("  [${c.risk.code()}/${c.proposed_action.code()}] ${bytes_text(c.allocated_bytes, .Binary)}  ${c.path}\n")
+                out.push_str("    ${c.reason_code}: ${c.reason}\n")
+                if c.blocked_reason is .Some(why) { out.push_str("    blocked: ${why}\n") }
+            }
+        },
+        .None => {},
+    }
+    let text = out.to_str() ?? ""
+    emit(text)
+}
+
+pub fn human_duplicates(
+    locale: bloodspace.i18n.Locale,
+    snapshot: bloodspace.core.SnapshotMeta,
+    groups: [bloodspace.core.DuplicateGroup],
+)
+    needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    out.push_str(pick(locale, "Duplicate groups from scan ${snapshot.id} (read-only; nothing is deleted)\n", "Grupos de duplicados del escaneo ${snapshot.id} (solo lectura; no se elimina nada)\n"))
+    if groups.is_empty() {
+        out.push_str(pick(locale, "  no byte-identical duplicates found\n", "  no se encontraron duplicados idénticos\n"))
+    }
+    for g in groups {
+        out.push_str("  ${g.id}  ${bytes_text(g.logical_bytes, .Binary)} each  reclaimable ${bytes_text(g.reclaimable_bytes, .Binary)}  verified=${g.byte_verified}\n")
+        for m in g.members {
+            let marker = if m.is_keeper { "keeper" } else if m.nlink > 1u64 { "linked" } else { "copy" }
+            out.push_str("    [${marker}] ${m.path}\n")
+        }
+    }
+    let text = out.to_str() ?? ""
+    emit(text)
+}
+
+pub fn human_growth(locale: bloodspace.i18n.Locale, report: bloodspace.app.GrowthReport)
+    needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    out.push_str(pick(locale, "Growth over ${report.since_ns} ns\n", "Crecimiento en ${report.since_ns} ns\n"))
+    match (report.latest, report.baseline) {
+        (.Some(latest), .Some(base)) => {
+            out.push_str("  baseline: ${base.id} (${base.root_path})\n")
+            out.push_str("  latest:   ${latest.id} (${latest.root_path})\n")
+        },
+        (.Some(latest), .None) => {
+            out.push_str("  latest:   ${latest.id}\n")
+            out.push_str("  baseline: none retained at or before the requested window; no comparison available\n")
+        },
+        _ => out.push_str("  no snapshots available\n"),
+    }
+    if report.entries.is_empty() && report.baseline is .Some(_) {
+        out.push_str(pick(locale, "  no growth entries\n", "  sin cambios de crecimiento\n"))
+    }
+    for e in report.entries {
+        out.push_str("  ${bloodspace.core.format_signed_bytes(e.delta_logical_bytes, .Binary)} logical, ${bloodspace.core.format_signed_bytes(e.delta_allocated_bytes, .Binary)} allocated  ${e.path}\n")
+    }
+    let text = out.to_str() ?? ""
+    emit(text)
+}
+
+pub fn human_rules_list(locale: bloodspace.i18n.Locale, cfg: bloodspace.config.Config)
+    needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    out.push_str(pick(locale, "Rules (${cfg.rules.len()})\n", "Reglas (${cfg.rules.len()})\n"))
+    for rule in cfg.rules {
+        let state = if rule.enabled { "enabled" } else { "disabled" }
+        out.push_str("  ${rule.id}  detector=${rule.detector}  ${state}  source=${rule.source.code()}  action=${rule.action.code()}\n")
+        if !rule.description.is_empty() { out.push_str("    ${rule.description}\n") }
+    }
+    let text = out.to_str() ?? ""
+    emit(text)
+}
+
+pub fn human_rule_explain(locale: bloodspace.i18n.Locale, rule: bloodspace.config.RuleConfig, explanation: str)
+    needs { std.sys.Stdio } {
+    let _ = locale
+    emit(explanation)
+    if explanation.len() == 0u64 { emit("rule: ${rule.id}\n") }
+}
+
+pub fn human_config_show(locale: bloodspace.i18n.Locale, cfg: bloodspace.config.Config)
+    needs { std.sys.Stdio } {
+    let _ = locale
+    let text = bloodspace.config.render_config_toml(cfg)
+    emit(text)
+}
+
+pub fn human_config_validate(locale: bloodspace.i18n.Locale, diagnostics: [bloodspace.config.ConfigDiagnostic])
+    needs { std.sys.Stdio } {
+    if diagnostics.is_empty() {
+        emit(pick(locale, "Configuration is valid.\n", "La configuración es válida.\n"))
+        return
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str(pick(locale, "Configuration is invalid.\n", "La configuración es inválida.\n"))
+    for d in diagnostics {
+        out.push_str("  ${d.location} (${d.line}:${d.col}): ${d.reason}\n")
+    }
+    let text = out.to_str() ?? ""
+    emit(text)
+}
+
+pub fn human_plan(locale: bloodspace.i18n.Locale, plan: bloodspace.core.CleanupPlan, inspect: bool)
+    needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    let title = if inspect { "Plan inspection" } else { "Cleanup plan" }
+    let title_es = if inspect { "Inspección del plan" } else { "Plan de limpieza" }
+    out.push_str(pick(locale, "${title}\n", "${title_es}\n"))
+    out.push_str("  plan_id: ${plan.plan_id}\n")
+    out.push_str("  snapshot_id: ${plan.snapshot_id}\n")
+    out.push_str("  profile: ${plan.profile}\n")
+    out.push_str("  status: ${plan.status.code()}\n")
+    out.push_str("  digest: ${plan.plan_digest}\n")
+    out.push_str("  config_digest: ${plan.config_digest}\n")
+    out.push_str("  expires: ${std.time.format_rfc3339(std.time.Timestamp { ns: plan.expires_at_ns })}\n")
+    out.push_str(pick(locale, "  estimated immediate reclaim: ", "  liberación inmediata estimada: "))
+    out.push_str("${bytes_text(plan.estimated_immediate_reclaim_bytes, .Binary)} (${plan.estimated_immediate_reclaim_bytes} bytes)\n")
+    out.push_str(pick(locale, "  estimated moved to Trash: ", "  estimado a Papelera: "))
+    out.push_str("${bytes_text(plan.estimated_trashed_bytes, .Binary)} (${plan.estimated_trashed_bytes} bytes)\n")
+    out.push_str("  requires_authorization: ${plan.requires_authorization}\n")
+    out.push_str(pick(locale, "  items: ${plan.items.len()} included, ${plan.excluded_items.len()} excluded\n", "  elementos: ${plan.items.len()} incluidos, ${plan.excluded_items.len()} excluidos\n"))
+    if plan.items.is_empty() {
+        out.push_str("  no items are eligible for cleanup\n")
+    }
+    for it in plan.items {
+        out.push_str("  - [${it.risk.code()}/${it.action.code()}/${it.reversibility.code()}] ${bytes_text(it.allocated_bytes, .Binary)} (${it.allocated_bytes} bytes)\n")
+        out.push_str("    path: ${it.path}\n")
+        out.push_str("    detector: ${it.detector}  reason: ${it.reason_code}: ${it.reason}\n")
+        if inspect {
+            out.push_str("    identity: id=${it.id} dev=${it.dev} ino=${it.ino} kind=${it.kind.code()} nlink=${it.nlink}\n")
+            out.push_str("    root: ${it.root_path}\n")
+            out.push_str("    side effects: ${it.side_effects}\n")
+        }
+    }
+    if !plan.excluded_items.is_empty() {
+        out.push_str("  excluded:\n")
+        for it in plan.excluded_items {
+            out.push_str("  - ${it.path}: ${it.blocked_reason ?? it.reason}\n")
+        }
+    }
+    if inspect {
+        out.push_str("  apply requires a fresh interactive authorization bound to this digest.\n")
+    }
+    let text = out.to_str() ?? ""
+    emit(text)
+}
+
+pub fn human_authorize(locale: bloodspace.i18n.Locale, plan_id: str, token: bloodspace.core.AuthToken)
+    needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    out.push_str(pick(locale, "Authorized plan ${plan_id}\n", "Plan ${plan_id} autorizado\n"))
+    out.push_str("  token_id: ${token.token_id}\n")
+    out.push_str("  channel: ${token.channel}\n")
+    out.push_str("  plan_digest: ${token.plan_digest}\n")
+    out.push_str("  issued: ${std.time.format_rfc3339(std.time.Timestamp { ns: token.issued_at_ns })}\n")
+    out.push_str("  expires: ${std.time.format_rfc3339(std.time.Timestamp { ns: token.expires_at_ns })}\n")
+    out.push_str("  one authorization applies only to this exact digest.\n")
+    let text = out.to_str() ?? ""
+    emit(text)
+}
+
+pub fn human_apply(locale: bloodspace.i18n.Locale, op: bloodspace.core.OperationRecord)
+    needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    out.push_str(pick(locale, "Operation ${op.operation_id}: ${op.status}\n", "Operación ${op.operation_id}: ${op.status}\n"))
+    out.push_str("  plan: ${op.plan_id}\n")
+    out.push_str("  started: ${std.time.format_rfc3339(std.time.Timestamp { ns: op.started_at_ns })}\n")
+    match op.completed_at_ns {
+        .Some(t) => out.push_str("  completed: ${std.time.format_rfc3339(std.time.Timestamp { ns: t })}\n"),
+        .None => out.push_str("  completed: in progress\n"),
+    }
+    out.push_str("  estimated moved to Trash: ${bytes_text(op.trashed_bytes, .Binary)} (${op.trashed_bytes} bytes)\n")
+    out.push_str("  permanently deleted: ${bytes_text(op.deleted_bytes, .Binary)} (${op.deleted_bytes} bytes)\n")
+    match op.observed_freed_delta_bytes {
+        .Some(delta) => out.push_str("  observed capacity change: ${bloodspace.core.format_signed_bytes(delta, .Binary)}\n"),
+        .None => out.push_str("  observed capacity change: unknown (measurement unavailable)\n"),
+    }
+    out.push_str("  items: ${op.items_succeeded} succeeded, ${op.items_skipped} skipped, ${op.items_failed} failed\n")
+    for it in op.items {
+        out.push_str("  - [${it.state.code()}] ${it.path}")
+        match it.message {
+            .Some(m) => out.push_str("  (${m})"),
+            .None => {},
+        }
+        out.push_byte('\n')
+    }
+    let text = out.to_str() ?? ""
+    emit(text)
+}
+
+pub fn human_history(locale: bloodspace.i18n.Locale, ops: [bloodspace.core.OperationRecord])
+    needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    out.push_str(pick(locale, "Operations (${ops.len()})\n", "Operaciones (${ops.len()})\n"))
+    if ops.is_empty() {
+        out.push_str("  no operations recorded\n")
+    }
+    for op in ops {
+        out.push_str("  ${op.operation_id}  plan=${op.plan_id}  status=${op.status}  trashed=${bytes_text(op.trashed_bytes, .Binary)}  deleted=${bytes_text(op.deleted_bytes, .Binary)}\n")
+        match op.observed_freed_delta_bytes {
+            .Some(delta) => out.push_str("    observed capacity change: ${bloodspace.core.format_signed_bytes(delta, .Binary)}\n"),
+            .None => out.push_str("    observed capacity change: unknown\n"),
+        }
+        out.push_str("    items: ${op.items_succeeded} succeeded, ${op.items_skipped} skipped, ${op.items_failed} failed\n")
+    }
+    let text = out.to_str() ?? ""
+    emit(text)
+}
+
+pub fn human_undo(locale: bloodspace.i18n.Locale, result: bloodspace.core.UndoResult)
+    needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    out.push_str(pick(locale, "Undo ${result.operation_id}: ${result.status}\n", "Deshacer ${result.operation_id}: ${result.status}\n"))
+    out.push_str("  restored: ${result.restored_count}, skipped: ${result.skipped_count}, failed: ${result.failed_count}\n")
+    for it in result.items {
+        out.push_str("  - [${it.state.code()}] ${it.path}")
+        match it.message {
+            .Some(m) => out.push_str("  (${m})"),
+            .None => {},
+        }
+        out.push_byte('\n')
+    }
+    let text = out.to_str() ?? ""
+    emit(text)
+}
+
+pub fn human_doctor(locale: bloodspace.i18n.Locale, report: bloodspace.app.DoctorReport)
+    needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    out.push_str(pick(locale, "Doctor: ${if report.ok { "ok" } else { "checks failed" }}\n", "Doctor: ${if report.ok { "ok" } else { "hay fallas" }}\n"))
+    out.push_str("  version: ${report.version}\n")
+    out.push_str("  euid: ${report.euid}\n")
+    for c in report.checks {
+        let marker = match c.status {
+            "ok" => "OK",
+            "warn" => "WARN",
+            "fail" => "FAIL",
+            "info" => "INFO",
+            _ => "INFO",
+        }
+        out.push_str("  [${marker}] ${c.id}: ${c.detail}\n")
+    }
+    let text = out.to_str() ?? ""
+    emit(text)
+}
+
+pub fn human_revoke(locale: bloodspace.i18n.Locale, token_id: str)
+    needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    out.push_str(pick(locale, "Revoked authorization ${token_id}\n", "Autorización ${token_id} revocada\n"))
+    let text = out.to_str() ?? ""
+    emit(text)
+}
+
+pub fn help_text() -> str {
+    """
+Bloodspace 0.1.0 - local-first storage analyzer and cleanup manager
+
+Usage:
+  bloodspace <command> [options]
+
+Commands:
+  scan --root PATH                 Scan roots read-only and update the local index
+  status                           Show volumes, scan state and database paths
+  top [--limit N] [--cursor N]     List largest entries under the selected scope
+  find [filters] [--detector NAME] Filter inventory by size, type, age or name
+  duplicates [--root PATH]         Find byte-verified duplicate copies (read-only)
+  growth --since DURATION          Compare retained snapshots
+  rules list                       List configured cleanup rules
+  rules explain ID                 Explain rule scope, risk and provenance
+  config show                      Print the effective configuration TOML
+  config validate                  Validate configuration and report locations
+  config edit KEY VALUE            Atomically edit and revalidate one key
+  plan [--profile NAME] [--target SIZE]
+                                   Build an immutable candidate cleanup plan
+  plan inspect ID                  Inspect exact targets and effects
+  authorize ID                     Authorize one exact plan from an interactive TTY
+  apply ID                         Apply an authorized, unexpired plan
+  apply --revoke TOKEN_ID          Revoke an authorization token
+  history                          List recorded cleanup operations
+  undo OPERATION_ID                Restore supported trashed items
+  docs [agents]                    Show embedded documentation or agent workflow
+  doctor                           Check platform, directories and databases
+  completions bash|zsh|fish        Print shell completion definitions
+  gui [--demo]                     Launch the native desktop interface
+  tui                              Reserved; not available yet
+
+Common options:
+  --root PATH          Target root (repeatable for scan)
+  --json               One complete JSON v1 object on stdout
+  --ndjson             Versioned newline-delimited JSON records on stdout
+  --quiet              Suppress optional human text
+  --limit N            Result limit
+  --cursor N           Result offset
+  --config PATH        Configuration file override
+  --profile NAME       Cleanup profile (default: conservative)
+  --target SIZE        Stop plan selection once this byte target is met
+  --min-size SIZE      Minimum size filter (KB/MB/GB decimal, KiB/MiB/GiB binary)
+  --max-size SIZE      Maximum size filter
+  --type KIND          file, dir, symlink or special
+  --older-than DUR     Duration filter (s, m, h, d, w)
+  --name SUBSTR        Name substring filter
+  --detector NAME      Known detector filter
+  --since DUR          Growth comparison window
+  --allocated          Use allocated size (default for top)
+  --logical            Use logical size
+  --cross-mounts       Allow scanning across filesystem boundaries
+  --follow-symlinks    Reserved; scanning refuses symlink following
+  --tool-probes        Allow read-only paccache and docker probes during planning
+  --revoke TOKEN_ID    Revoke an authorization token
+  --demo               Load explicit fixture data for the GUI preview
+  --locale en|es       Interface language
+  --help, -h           Show this help
+  --version, -V        Show version
+
+Safety:
+  --force and --yes are always rejected. Read-only commands never modify scanned
+  targets. Apply requires a valid authorization token bound to the exact plan
+  digest; headless apply without one exits 5 (authorization_required).
+
+Exit codes:
+  0 success, 1 operational failure, 2 invalid input/config, 3 partial result,
+  4 stale or blocked plan, 5 authorization required, 130 interrupted.
+"""
+}
+
+pub fn docs_text() -> str {
+    """
+Bloodspace CLI reference (schema v1)
+
+Read-only commands:
+  scan, status, top, find, duplicates, growth, rules list/explain, config show/
+  validate, plan, plan inspect, docs, doctor. These may update only local XDG
+  index/state databases and never modify scanned targets.
+
+JSON contract:
+  JSON stdout contains only the designated payload; warnings and diagnostics go
+  to stderr. Every response includes "schema_version": 1 and "command". Sizes
+  are integer bytes. Timestamps are RFC3339 UTC. Unknown measurements are
+  explicit null. Errors use status "error" with stable error_code and message.
+  --json emits one complete object; --ndjson emits one versioned object per line.
+
+Configuration:
+  TOML schema_version = 1. Built-in defaults are layered with the user config.
+  Protected paths and engine hard protections cannot be overridden by flags or
+  rules. Config edits are validated before atomic replacement.
+
+Cleanup workflow:
+  1. plan builds a read-only candidate plan with an immutable digest.
+  2. authorize PLAN_ID requires an interactive TTY and explicit confirmation of
+     that exact plan; noninteractive callers get exit 5 authorization_required.
+  3. apply PLAN_ID revalidates plan id, digest, expiry, configuration and target
+     identities. It never self-authorizes from --force or --yes.
+  4. history reports per-item outcomes and observed capacity changes separately
+     from estimated or trashed bytes.
+  5. undo OPERATION_ID restores only supported Trash items, never overwrites,
+     and reports permanent deletion honestly.
+
+Units:
+  Decimal: KB=1000, MB=1000^2, GB=1000^3, TB=1000^4
+  Binary:  KiB=1024, MiB=1024^2, GiB=1024^3, TiB=1024^4
+"""
+}
+
+pub fn docs_agents_text() -> str {
+    """
+Bloodspace agent workflow
+
+1. Read docs agents and doctor; inspect capabilities.
+2. Scan only user-authorized roots and query structured results.
+3. Generate a plan for the user's requested objective.
+4. Show scope, exclusions, risk, recoverable vs irreversible actions and expected
+   actual space savings.
+5. Obtain explicit approval through a trusted channel.
+6. Apply the exact authorized plan, or return stale/blocked status and ask for
+   renewed approval after review.
+7. Read operation outcome, report actual observed savings separately, and
+   explain restore availability.
+
+Rules for agents:
+  - Never pass --force or --yes; they are rejected and never authorize cleanup.
+  - Headless apply without an independent authorization token fails with exit 5
+    authorization_required.
+  - Use --json for machine-readable payloads and read diagnostics from stderr.
+  - Never invent a plan digest, token, or restore guarantee.
+  - Prefer inspection first: doctor, status, scan, top, find, duplicates, growth.
+"""
+}
+
+pub fn completions_bash() -> str {
+    """
+# bash completion for bloodspace
+_bloodspace() {
+  local cur prev
+  COMPREPLY=()
+  cur="$${COMP_WORDS[COMP_CWORD]}"
+  prev="$${COMP_WORDS[COMP_CWORD-1]}"
+  local commands="scan status top find duplicates growth rules config plan authorize apply history undo docs doctor completions gui tui"
+  local flags="--root --json --ndjson --quiet --limit --cursor --config --profile --target --min-size --max-size --type --older-than --name --detector --since --allocated --logical --cross-mounts --follow-symlinks --tool-probes --revoke --demo --locale --help --version"
+  case "$$prev" in
+    --root|--config|--profile|--target|--min-size|--max-size|--type|--older-than|--name|--detector|--since|--limit|--cursor|--revoke|--locale)
+      return 0 ;;
+    rules) COMPREPLY=( $$(compgen -W "list explain" -- "$$cur") ); return 0 ;;
+    config) COMPREPLY=( $$(compgen -W "show validate edit" -- "$$cur") ); return 0 ;;
+    completions) COMPREPLY=( $$(compgen -W "bash zsh fish" -- "$$cur") ); return 0 ;;
+  esac
+  if [[ "$$cur" == -* ]]; then
+    COMPREPLY=( $$(compgen -W "$$flags" -- "$$cur") )
+  else
+    COMPREPLY=( $$(compgen -W "$$commands" -- "$$cur") )
+  fi
+}
+complete -F _bloodspace bloodspace
+"""
+}
+
+pub fn completions_zsh() -> str {
+    """
+#compdef bloodspace
+_bloodspace() {
+  local -a commands
+  commands=(
+    'scan:scan roots read-only'
+    'status:show volumes and scan state'
+    'top:list largest entries'
+    'find:filter inventory'
+    'duplicates:find exact duplicate copies'
+    'growth:compare snapshots'
+    'rules:list or explain rules'
+    'config:show validate or edit config'
+    'plan:build a cleanup plan'
+    'authorize:authorize a plan interactively'
+    'apply:apply an authorized plan'
+    'history:list operations'
+    'undo:restore supported items'
+    'docs:show documentation'
+    'doctor:diagnose environment'
+    'completions:generate shell completions'
+    'gui:launch desktop interface'
+    'tui:reserved'
+  )
+  _arguments \\
+    '--root[target root]:path:_files' \\
+    '--json[JSON v1 output]' \\
+    '--ndjson[NDJSON output]' \\
+    '--quiet[quiet output]' \\
+    '--limit[result limit]:n:' \\
+    '--cursor[result cursor]:n:' \\
+    '--config[config file]:path:_files' \\
+    '--profile[cleanup profile]:name:' \\
+    '--target[target bytes]:size:' \\
+    '--min-size[min size]:size:' \\
+    '--max-size[max size]:size:' \\
+    '--type[entry kind]:kind:(file dir symlink special)' \\
+    '--older-than[age filter]:duration:' \\
+    '--name[name filter]:text:' \\
+    '--detector[detector filter]:name:' \\
+    '--since[growth window]:duration:' \\
+    '--allocated[allocated size]' \\
+    '--logical[logical size]' \\
+    '--cross-mounts[cross mounts]' \\
+    '--follow-symlinks[refused]' \\
+    '--tool-probes[read-only tool probes]' \\
+    '--revoke[revoke token]:token:' \\
+    '--demo[demo data]' \\
+    '--locale[locale]:locale:(en es)' \\
+    '--help[usage]' \\
+    '--version[version]' \\
+    '1:command:->cmd'
+  case $$state in
+    cmd) _describe 'command' commands ;;
+  esac
+}
+_bloodspace "$$@"
+"""
+}
+
+pub fn completions_fish() -> str {
+    """
+# fish completion for bloodspace
+complete -c bloodspace -n "__fish_use_subcommand" -a "scan" -d "Scan roots read-only"
+complete -c bloodspace -n "__fish_use_subcommand" -a "status" -d "Show volumes and scan state"
+complete -c bloodspace -n "__fish_use_subcommand" -a "top" -d "List largest entries"
+complete -c bloodspace -n "__fish_use_subcommand" -a "find" -d "Filter inventory"
+complete -c bloodspace -n "__fish_use_subcommand" -a "duplicates" -d "Find exact duplicates"
+complete -c bloodspace -n "__fish_use_subcommand" -a "growth" -d "Compare snapshots"
+complete -c bloodspace -n "__fish_use_subcommand" -a "rules" -d "List or explain rules"
+complete -c bloodspace -n "__fish_use_subcommand" -a "config" -d "Show, validate or edit config"
+complete -c bloodspace -n "__fish_use_subcommand" -a "plan" -d "Build a cleanup plan"
+complete -c bloodspace -n "__fish_use_subcommand" -a "authorize" -d "Authorize a plan"
+complete -c bloodspace -n "__fish_use_subcommand" -a "apply" -d "Apply an authorized plan"
+complete -c bloodspace -n "__fish_use_subcommand" -a "history" -d "List operations"
+complete -c bloodspace -n "__fish_use_subcommand" -a "undo" -d "Restore supported items"
+complete -c bloodspace -n "__fish_use_subcommand" -a "docs" -d "Show documentation"
+complete -c bloodspace -n "__fish_use_subcommand" -a "doctor" -d "Diagnose environment"
+complete -c bloodspace -n "__fish_use_subcommand" -a "completions" -d "Generate completions"
+complete -c bloodspace -n "__fish_use_subcommand" -a "gui" -d "Launch desktop interface"
+complete -c bloodspace -n "__fish_use_subcommand" -a "tui" -d "Reserved"
+complete -c bloodspace -l root -r -d "Target root"
+complete -c bloodspace -l json -d "JSON output"
+complete -c bloodspace -l ndjson -d "NDJSON output"
+complete -c bloodspace -l quiet -d "Quiet output"
+complete -c bloodspace -l limit -r -d "Result limit"
+complete -c bloodspace -l cursor -r -d "Cursor offset"
+complete -c bloodspace -l config -r -d "Config path"
+complete -c bloodspace -l profile -r -d "Cleanup profile"
+complete -c bloodspace -l target -r -d "Target size"
+complete -c bloodspace -l min-size -r -d "Minimum size"
+complete -c bloodspace -l max-size -r -d "Maximum size"
+complete -c bloodspace -l type -r -a "file dir symlink special" -d "Entry kind"
+complete -c bloodspace -l older-than -r -d "Age duration"
+complete -c bloodspace -l name -r -d "Name substring"
+complete -c bloodspace -l detector -r -d "Detector name"
+complete -c bloodspace -l since -r -d "Growth window"
+complete -c bloodspace -l allocated -d "Use allocated size"
+complete -c bloodspace -l logical -d "Use logical size"
+complete -c bloodspace -l cross-mounts -d "Scan across mounts"
+complete -c bloodspace -l follow-symlinks -d "Reserved"
+complete -c bloodspace -l tool-probes -d "Read-only tool probes"
+complete -c bloodspace -l revoke -r -d "Revoke token"
+complete -c bloodspace -l demo -d "Demo GUI data"
+complete -c bloodspace -l locale -r -a "en es" -d "Locale"
+complete -c bloodspace -l help -d "Help"
+complete -c bloodspace -l version -d "Version"
+"""
+}

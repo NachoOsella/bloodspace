@@ -1,17 +1,8 @@
+/// Thin root entrypoint wiring the host services and CLI dispatcher.
 namespace bloodspace
 
-priv fn write_out_quiet(s: str) -> bool needs { std.sys.Stdio } {
-    (try std.sys.Stdio.write_out(s)).is_ok()
-}
-
-/// Entry point placeholder wired during workspace bootstrap.
-/// Replaced by the full CLI/GUI dispatcher in Wave 2.
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
-    let args = std.os.args()
-    if args.len() > 0u64 && (args[0u64] == "--version" || args[0u64] == "-V") {
-        let _ = write_out_quiet("bloodspace ${bloodspace.core.VERSION}\n")
-        return bloodspace.core.EXIT_OK
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, bloodspace.platform.linux.LinuxSys, ui.WindowHost } {
+        bloodspace.cli.run_cli(std.os.args())
     }
-    let _ = write_out_quiet("Bloodspace ${bloodspace.core.VERSION} (bootstrap)\n")
-    bloodspace.core.EXIT_OK
 }

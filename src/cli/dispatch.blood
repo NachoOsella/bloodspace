@@ -1,0 +1,464 @@
+/// CLI dispatch wiring parser, unified application service and presentation layers.
+namespace bloodspace.cli
+
+priv fn out_text(text: str) needs { std.sys.Stdio } {
+    let _ = (try std.sys.Stdio.write_out(text)).is_ok()
+}
+
+priv fn err_line(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+}
+
+priv fn saw_json(args: Vec<str>) -> bool {
+    for a in args {
+        if a == "--json" || a == "--ndjson" { return true }
+    }
+    false
+}
+
+priv fn report_error(p: ParsedArgs, err: bloodspace.core.AppError) -> u8 needs { std.sys.Stdio } {
+    if p.json || p.ndjson {
+        let text = serialize_error(Command.code(p.command), err)
+        out_text("${text}\n")
+    } else {
+        err_line("error [${err.code()}]: ${err.message()}")
+    }
+    bloodspace.core.AppError.exit_code(err)
+}
+
+priv fn report_parse_error(args: Vec<str>, err: bloodspace.core.AppError) -> u8 needs { std.sys.Stdio } {
+    if saw_json(args) {
+        let text = serialize_error("unknown", err)
+        out_text("${text}\n")
+    } else {
+        err_line("error [${err.code()}]: ${err.message()}")
+        err_line("run bloodspace --help for usage")
+    }
+    bloodspace.core.AppError.exit_code(err)
+}
+
+priv fn do_revoke(paths: bloodspace.app.AppPaths, p: ParsedArgs, token_id: str, command: str) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random }
+    fails { bloodspace.core.AppError } {
+    bloodspace.app.revoke_plan_authorization(paths, token_id)?
+    if p.json || p.ndjson {
+        out_text("${serialize_revoke(command, token_id)}\n")
+    } else if !p.quiet {
+        human_revoke(p.locale, token_id)
+    }
+    bloodspace.core.EXIT_OK
+}
+
+priv fn read_confirmation() -> str needs { std.sys.Stdio } fails { bloodspace.core.AppError } {
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+    loop {
+        let n = std.sys.Stdio.read_in(mut buf) catch {
+            _ => fail .Io { message: "cannot read interactive confirmation" },
+        }
+        if n == 0u64 || buf.len() >= 4096u64 { break }
+        let view = buf.view_of()
+        if view[view.len() - 1u64] == 10u8 { break }
+    }
+    let text = buf.to_str() catch {
+        std.Malformed { .. } => fail .InvalidInput { message: "confirmation was not valid UTF-8" },
+    }
+    let cleaned = bloodspace.core.trim_ascii(text)
+    let i: u64 = 0u64
+    while i < cleaned.len() && cleaned.byte(i) != 10u8 && cleaned.byte(i) != 13u8 { i += 1u64 }
+    bloodspace.core.trim_ascii(cleaned[0u64..i])
+}
+
+priv fn authorize_interactive(
+    paths: bloodspace.app.AppPaths,
+    p: ParsedArgs,
+) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { bloodspace.core.AppError } {
+    let plan = bloodspace.app.inspect_cleanup_plan(paths, p.target_id)?
+    if !std.sys.Stdio.is_tty(0) {
+        fail .AuthRequired {
+            message: "authorize requires an interactive terminal with explicit confirmation; noninteractive callers cannot self-authorize",
+        }
+    }
+    err_line("Plan ${plan.plan_id} (${plan.profile}) digest ${plan.plan_digest}")
+    err_line("  estimated immediate reclaim: ${plan.estimated_immediate_reclaim_bytes} bytes")
+    err_line("  estimated moved to Trash: ${plan.estimated_trashed_bytes} bytes")
+    err_line("  items: ${plan.items.len()} included, ${plan.excluded_items.len()} excluded")
+    for it in plan.items {
+        err_line("  - [${it.risk.code()}/${it.action.code()}] ${it.path}")
+    }
+    err_line("Type 'approve ${plan.plan_id}' or 'yes' to authorize this exact plan:")
+    let answer = read_confirmation()?
+    let digest_prefix = if plan.plan_digest.len() >= 12u64 {
+        plan.plan_digest[0u64..12u64].clone()
+    } else {
+        plan.plan_digest.clone()
+    }
+    let exact = "approve ${plan.plan_id}"
+    let with_prefix = "approve ${plan.plan_id} ${digest_prefix}"
+    let with_digest = "approve ${plan.plan_id} ${plan.plan_digest}"
+    if answer != "yes" && answer != exact && answer != with_prefix && answer != with_digest {
+        fail .AuthRequired { message: "authorization was not confirmed; no token was issued" }
+    }
+    let token = bloodspace.app.authorize_cleanup_plan(paths, p.target_id, "interactive-tty")?
+    if p.json || p.ndjson {
+        out_text("${serialize_authorize(plan.plan_id, token)}\n")
+    } else if !p.quiet {
+        human_authorize(p.locale, plan.plan_id, token)
+    }
+    bloodspace.core.EXIT_OK
+}
+
+priv fn load_config_for(paths: bloodspace.app.AppPaths) -> bloodspace.config.Config
+    needs { std.sys.Fs } fails { bloodspace.core.AppError } {
+    bloodspace.app.load_config(paths)?
+}
+
+pub fn dispatch_core(p: ParsedArgs) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc, bloodspace.platform.linux.LinuxSys }
+    fails { bloodspace.core.AppError } {
+    let machine = p.json || p.ndjson
+    match p.command {
+        .Help => {
+            out_text(help_text())
+            bloodspace.core.EXIT_OK
+        },
+        .Version => {
+            out_text("bloodspace ${bloodspace.core.VERSION}\n")
+            bloodspace.core.EXIT_OK
+        },
+        .Docs => {
+            out_text(docs_text())
+            bloodspace.core.EXIT_OK
+        },
+        .DocsAgents => {
+            out_text(docs_agents_text())
+            bloodspace.core.EXIT_OK
+        },
+        .Completions => {
+            let text = if p.shell == "bash" {
+                completions_bash()
+            } else if p.shell == "zsh" {
+                completions_zsh()
+            } else {
+                completions_fish()
+            }
+            out_text(text)
+            bloodspace.core.EXIT_OK
+        },
+        .Tui => fail .Unsupported { message: "TUI is not available yet; use the CLI or native GUI" },
+        .Gui => fail .Unsupported { message: "GUI requires the native window host" },
+        _ => {
+            let paths = bloodspace.app.resolve_app_paths(p.config)?
+            match p.command {
+                .Scan => {
+                    let cfg = load_config_for(paths)?
+                    let roots: Vec<str> = if !p.roots.is_empty() { p.roots.clone() } else { cfg.scan.roots.clone() }
+                    if roots.is_empty() {
+                        fail .InvalidInput { message: "scan requires --root PATH or configured scan.roots" }
+                    }
+                    let snap = bloodspace.app.run_scan(
+                        paths, roots, p.cross_mounts || cfg.scan.cross_mounts,
+                        p.follow_symlinks || cfg.scan.follow_symlinks, cfg,
+                    )?
+                    if machine {
+                        if p.ndjson {
+                            out_text("${serialize_scan(snap)}\n")
+                        } else {
+                            out_text("${serialize_scan(snap)}\n")
+                        }
+                    } else if !p.quiet {
+                        human_scan(p.locale, snap)
+                    }
+                    if snap.status is .Partial | .Cancelled {
+                        bloodspace.core.EXIT_PARTIAL
+                    } else {
+                        bloodspace.core.EXIT_OK
+                    }
+                },
+                .Status => {
+                    let report = bloodspace.app.get_status(paths)?
+                    if machine {
+                        out_text("${serialize_status(report)}\n")
+                    } else if !p.quiet {
+                        human_status(p.locale, report)
+                    }
+                    if report.running_as_root {
+                        bloodspace.core.EXIT_STALE_OR_BLOCKED
+                    } else {
+                        bloodspace.core.EXIT_OK
+                    }
+                },
+                .Top => {
+                    let limit = p.limit ?? 20u64
+                    let use_allocated = !p.logical
+                    let (snap, items) = bloodspace.app.query_top_entries(paths, p.root, use_allocated, limit, p.cursor)?
+                    if p.ndjson {
+                        out_text(serialize_ndjson_top(snap, p.root, use_allocated, p.cursor, items.view_of()))
+                    } else if p.json {
+                        out_text("${serialize_top(snap, p.root, use_allocated, limit, p.cursor, items.view_of())}\n")
+                    } else if !p.quiet {
+                        human_top(p.locale, snap, p.root, use_allocated, p.cursor, items.view_of())
+                    }
+                    bloodspace.core.EXIT_OK
+                },
+                .Find => {
+                    let cfg = load_config_for(paths)?
+                    let now = std.sys.Clock.wall().ns
+                    let older_cutoff: Option<i64> = match p.older_than_ns {
+                        .Some(age) => .Some(now.saturating_sub(age)),
+                        .None => .None,
+                    }
+                    let filter = bloodspace.index.FindFilter {
+                        scope: p.root.clone(),
+                        min_size_bytes: p.min_size,
+                        max_size_bytes: p.max_size,
+                        kind: p.entry_kind,
+                        older_than_ns: older_cutoff,
+                        name_contains: p.name.clone(),
+                        limit: p.limit ?? 50u64,
+                        offset: p.cursor,
+                    }
+                    let (snap, entries, candidates) = bloodspace.app.query_find_entries(paths, filter, p.detector, cfg)?
+                    if p.ndjson {
+                        out_text(serialize_ndjson_find(snap, entries.view_of()))
+                    } else if p.json {
+                        out_text("${serialize_find(snap, entries.view_of(), candidates.view_of(), filter, p.detector)}\n")
+                    } else if !p.quiet {
+                        human_find(p.locale, snap, entries.view_of(), candidates.view_of(), p.detector)
+                    }
+                    bloodspace.core.EXIT_OK
+                },
+                .Duplicates => {
+                    let min_size = p.min_size ?? 1u64
+                    let limit = p.limit ?? 100u64
+                    let (snap, groups) = bloodspace.app.run_duplicates(paths, p.root, min_size, limit)?
+                    if p.ndjson {
+                        out_text(serialize_ndjson_duplicates(snap, groups.view_of()))
+                    } else if p.json {
+                        out_text("${serialize_duplicates(snap, min_size, limit, groups.view_of())}\n")
+                    } else if !p.quiet {
+                        human_duplicates(p.locale, snap, groups.view_of())
+                    }
+                    bloodspace.core.EXIT_OK
+                },
+                .Growth => {
+                    let since = p.since_ns ?? 604800000000000i64
+                    let report = bloodspace.app.run_growth(paths, since, p.root.clone(), p.limit ?? 50u64)?
+                    if p.ndjson {
+                        out_text(serialize_ndjson_growth(report))
+                    } else if p.json {
+                        out_text("${serialize_growth(report)}\n")
+                    } else if !p.quiet {
+                        human_growth(p.locale, report)
+                    }
+                    bloodspace.core.EXIT_OK
+                },
+                .RulesList => {
+                    let cfg = load_config_for(paths)?
+                    if machine {
+                        out_text("${serialize_rules_list(cfg)}\n")
+                    } else if !p.quiet {
+                        human_rules_list(p.locale, cfg)
+                    }
+                    bloodspace.core.EXIT_OK
+                },
+                .RulesExplain => {
+                    let cfg = load_config_for(paths)?
+                    let found: Option<bloodspace.config.RuleConfig> = .None
+                    for r in cfg.rules {
+                        if r.id == p.target_id {
+                            found = .Some(r.clone())
+                            break
+                        }
+                    }
+                    let .Some(rule) = found else {
+                        fail .NotFound { message: "no such rule: ${p.target_id}" }
+                    }
+                    let explanation = bloodspace.detect.explain_rule(rule)
+                    if machine {
+                        out_text("${serialize_rules_explain(rule, explanation)}\n")
+                    } else if !p.quiet {
+                        human_rule_explain(p.locale, rule, explanation)
+                    }
+                    bloodspace.core.EXIT_OK
+                },
+                .ConfigShow => {
+                    let cfg = load_config_for(paths)?
+                    if machine {
+                        out_text("${serialize_config_show(cfg)}\n")
+                    } else if !p.quiet {
+                        human_config_show(p.locale, cfg)
+                    }
+                    bloodspace.core.EXIT_OK
+                },
+                .ConfigValidate => {
+                    let text_result = std.sys.Fs.read_regular_bounded_nofollow(paths.config_path, 1048576u64) catch {
+                        std.sys.IoError { kind: .NotFound, .. } => {
+                            let empty = std.bytes.Bytes.new()
+                            empty.push_str("schema_version = 1\n")
+                            empty
+                        },
+                        _ => fail .Io { message: "cannot read configuration file" },
+                    }
+                    let diags: Vec<bloodspace.config.ConfigDiagnostic> = []
+                    let config_text = text_result.to_str() catch {
+                        std.Malformed { .. } => {
+                            diags.push(bloodspace.config.ConfigDiagnostic {
+                                location: "config", reason: "expected UTF-8", line: 1u64, col: 1u64,
+                            })
+                            ""
+                        },
+                    }
+                    if diags.is_empty() {
+                        let found = bloodspace.config.validate_toml_diagnostics(config_text, paths.home_dir)
+                        for d in found { diags.push(d.clone()) }
+                    }
+                    if machine {
+                        out_text("${serialize_config_validate(diags)}\n")
+                    } else if !p.quiet {
+                        human_config_validate(p.locale, diags)
+                    }
+                    if diags.is_empty() { bloodspace.core.EXIT_OK } else { bloodspace.core.EXIT_INVALID_INPUT }
+                },
+                .ConfigEdit => {
+                    let cfg = bloodspace.config.edit_config_value(
+                        paths.config_path, p.config_key, p.config_value, paths.home_dir,
+                    )?
+                    if machine {
+                        out_text("${serialize_config_edit(cfg)}\n")
+                    } else if !p.quiet {
+                        human_config_show(p.locale, cfg)
+                    }
+                    bloodspace.core.EXIT_OK
+                },
+                .Plan => {
+                    let cfg = load_config_for(paths)?
+                    let plan = bloodspace.app.create_cleanup_plan(
+                        paths, p.profile, p.target, p.root, p.tool_probes, cfg,
+                    )?
+                    if machine {
+                        out_text("${serialize_plan(plan)}\n")
+                    } else if !p.quiet {
+                        human_plan(p.locale, plan, false)
+                    }
+                    bloodspace.core.EXIT_OK
+                },
+                .PlanInspect => {
+                    let plan = bloodspace.app.inspect_cleanup_plan(paths, p.target_id)?
+                    if machine {
+                        out_text("${serialize_plan_inspect(plan)}\n")
+                    } else if !p.quiet {
+                        human_plan(p.locale, plan, true)
+                    }
+                    bloodspace.core.EXIT_OK
+                },
+                .Authorize => {
+                    match p.revoke {
+                        .Some(token_id) => do_revoke(paths, p, token_id, "authorize")?,
+                        .None => authorize_interactive(paths, p)?,
+                    }
+                },
+                .Apply => {
+                    match p.revoke {
+                        .Some(token_id) => do_revoke(paths, p, token_id, "apply")?,
+                        .None => {
+                            let cfg = load_config_for(paths)?
+                            let op = bloodspace.app.apply_cleanup_plan(paths, p.target_id, cfg)?
+                            if machine {
+                                out_text("${serialize_apply(op)}\n")
+                            } else if !p.quiet {
+                                human_apply(p.locale, op)
+                            }
+                            if op.status == "failed" {
+                                bloodspace.core.EXIT_OP_FAILURE
+                            } else if op.status == "partial" {
+                                bloodspace.core.EXIT_PARTIAL
+                            } else {
+                                bloodspace.core.EXIT_OK
+                            }
+                        },
+                    }
+                },
+                .History => {
+                    let ops = bloodspace.app.list_operation_history(paths, p.limit ?? 50u64)?
+                    if p.ndjson {
+                        out_text(serialize_ndjson_history(ops.view_of()))
+                    } else if p.json {
+                        out_text("${serialize_history(ops.view_of())}\n")
+                    } else if !p.quiet {
+                        human_history(p.locale, ops.view_of())
+                    }
+                    bloodspace.core.EXIT_OK
+                },
+                .Undo => {
+                    let result = bloodspace.app.undo_cleanup_operation(paths, p.target_id)?
+                    if machine {
+                        out_text("${serialize_undo(result)}\n")
+                    } else if !p.quiet {
+                        human_undo(p.locale, result)
+                    }
+                    if result.status == "failed" {
+                        bloodspace.core.EXIT_OP_FAILURE
+                    } else if result.status == "partial" {
+                        bloodspace.core.EXIT_PARTIAL
+                    } else {
+                        bloodspace.core.EXIT_OK
+                    }
+                },
+                .Doctor => {
+                    let report = bloodspace.app.run_doctor(paths)
+                    if machine {
+                        out_text("${serialize_doctor(report)}\n")
+                    } else if !p.quiet {
+                        human_doctor(p.locale, report)
+                    }
+                    if report.ok { bloodspace.core.EXIT_OK } else { bloodspace.core.EXIT_OP_FAILURE }
+                },
+                _ => fail .InvalidInput { message: "unsupported command" },
+            }
+        },
+    }
+}
+
+pub fn run_cli_headless(args: Vec<str>) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc, bloodspace.platform.linux.LinuxSys } {
+    let parsed = parse_args(args) catch {
+        e => return report_parse_error(args, e),
+    }
+    dispatch_core(parsed) catch {
+        e => report_error(parsed, e),
+    }
+}
+
+pub fn run_cli(args: Vec<str>) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc, bloodspace.platform.linux.LinuxSys, ui.WindowHost } {
+    let parsed = parse_args(args) catch {
+        e => return report_parse_error(args, e),
+    }
+    if !(parsed.command is .Gui) {
+        return run_cli_headless(args)
+    }
+    let paths = bloodspace.app.resolve_app_paths(parsed.config) catch {
+        e => return report_error(parsed, e),
+    }
+    let cfg = load_config_for(paths) catch {
+        e => return report_error(parsed, e),
+    }
+    let data = if parsed.demo {
+        bloodspace.gui.sample_demo_data()
+    } else {
+        bloodspace.app.build_gui_data(paths, cfg) catch {
+            e => return report_error(parsed, e),
+        }
+    }
+    let has_snapshot = data.snapshot is .Some(_)
+    let load_state: bloodspace.gui.AppLoadState = if parsed.demo || has_snapshot { .Ready } else { .Empty }
+    let state = bloodspace.gui.GuiState.from_data(move data, move load_state)
+    bloodspace.app.drain_gui_actions(paths, mut state, mut cfg)
+    let code = bloodspace.gui.run_native_gui(move state)
+    if code == 2u8 {
+        err_line("bloodspace: native window unavailable; the desktop GUI requires wgpu-native v29.")
+        err_line("Install wgpu-native and rebuild with scripts/blood-cc-wgpu.sh or --demo for fixture preview.")
+    }
+    code
+}

@@ -1,0 +1,896 @@
+/// JSON v1 and NDJSON serializers for every CLI command.
+namespace bloodspace.cli
+
+priv fn push_key(mut out: std.bytes.Bytes, name: str) {
+    out.push_byte('"')
+    out.push_str(name)
+    out.push_str("\":")
+}
+
+priv fn field_u64(mut out: std.bytes.Bytes, name: str, value: u64) {
+    out.push_byte(',')
+    push_key(mut out, name)
+    out.push_u64(value)
+}
+
+priv fn field_i64(mut out: std.bytes.Bytes, name: str, value: i64) {
+    out.push_byte(',')
+    push_key(mut out, name)
+    out.push_i64(value)
+}
+
+priv fn field_bool(mut out: std.bytes.Bytes, name: str, value: bool) {
+    out.push_byte(',')
+    push_key(mut out, name)
+    out.push_str(if value { "true" } else { "false" })
+}
+
+priv fn field_str(mut out: std.bytes.Bytes, name: str, value: str) {
+    out.push_byte(',')
+    push_key(mut out, name)
+    std.json.push_str(mut out, value)
+}
+
+priv fn field_opt_str(mut out: std.bytes.Bytes, name: str, value: Option<str>) {
+    match value {
+        .Some(v) => field_str(mut out, name, v),
+        .None => {
+            out.push_byte(',')
+            push_key(mut out, name)
+            out.push_str("null")
+        },
+    }
+}
+
+priv fn field_opt_u64(mut out: std.bytes.Bytes, name: str, value: Option<u64>) {
+    match value {
+        .Some(v) => field_u64(mut out, name, v),
+        .None => {
+            out.push_byte(',')
+            push_key(mut out, name)
+            out.push_str("null")
+        },
+    }
+}
+
+priv fn field_opt_i64(mut out: std.bytes.Bytes, name: str, value: Option<i64>) {
+    match value {
+        .Some(v) => field_i64(mut out, name, v),
+        .None => {
+            out.push_byte(',')
+            push_key(mut out, name)
+            out.push_str("null")
+        },
+    }
+}
+
+priv fn rfc3339(ns: i64) -> str {
+    std.time.format_rfc3339(std.time.Timestamp { ns })
+}
+
+priv fn field_ts(mut out: std.bytes.Bytes, name: str, ns: i64) {
+    field_str(mut out, name, rfc3339(ns))
+}
+
+priv fn field_opt_ts(mut out: std.bytes.Bytes, name: str, ns: Option<i64>) {
+    match ns {
+        .Some(v) => field_ts(mut out, name, v),
+        .None => {
+            out.push_byte(',')
+            push_key(mut out, name)
+            out.push_str("null")
+        },
+    }
+}
+
+priv fn push_stats(mut out: std.bytes.Bytes, stats: bloodspace.core.ScanStats) {
+    out.push_str("{\"entries_scanned\":")
+    out.push_u64(stats.entries_scanned)
+    field_u64(mut out, "dirs_scanned", stats.dirs_scanned)
+    field_u64(mut out, "files_scanned", stats.files_scanned)
+    field_u64(mut out, "symlinks_seen", stats.symlinks_seen)
+    field_u64(mut out, "special_skipped", stats.special_skipped)
+    field_u64(mut out, "hardlink_aliases", stats.hardlink_aliases)
+    field_u64(mut out, "sparse_files", stats.sparse_files)
+    field_u64(mut out, "denied_entries", stats.denied_entries)
+    field_u64(mut out, "error_entries", stats.error_entries)
+    field_u64(mut out, "skipped_mounts", stats.skipped_mounts)
+    field_u64(mut out, "skipped_pseudo_fs", stats.skipped_pseudo_fs)
+    field_u64(mut out, "total_logical_bytes", stats.total_logical_bytes)
+    field_u64(mut out, "total_allocated_bytes", stats.total_allocated_bytes)
+    field_u64(mut out, "elapsed_ms", stats.elapsed_ms)
+    field_bool(mut out, "cancelled", stats.cancelled)
+    field_bool(mut out, "partial", stats.partial)
+    out.push_byte('}')
+}
+
+priv fn push_snapshot(mut out: std.bytes.Bytes, snap: bloodspace.core.SnapshotMeta) {
+    out.push_str("{\"snapshot_id\":")
+    std.json.push_str(mut out, snap.id)
+    field_u64(mut out, "generation", snap.generation)
+    field_str(mut out, "root_path", snap.root_path)
+    field_ts(mut out, "started_at", snap.started_at_ns)
+    field_opt_ts(mut out, "completed_at", snap.completed_at_ns)
+    field_str(mut out, "status", snap.status.code())
+    field_bool(mut out, "stale", snap.stale)
+    field_opt_str(mut out, "stale_reason", snap.stale_reason)
+    out.push_str(",\"stats\":")
+    push_stats(mut out, snap.stats)
+    out.push_byte('}')
+}
+
+priv fn push_volume(mut out: std.bytes.Bytes, v: bloodspace.core.VolumeInfo) {
+    out.push_str("{\"mount_point\":")
+    std.json.push_str(mut out, v.mount_point)
+    field_str(mut out, "fs_type", v.fs_type)
+    field_str(mut out, "source", v.source)
+    field_u64(mut out, "dev", v.dev)
+    field_u64(mut out, "total_bytes", v.total_bytes)
+    field_u64(mut out, "free_bytes", v.free_bytes)
+    field_u64(mut out, "available_bytes", v.available_bytes)
+    field_u64(mut out, "used_bytes", v.used_bytes)
+    field_u64(mut out, "total_inodes", v.total_inodes)
+    field_u64(mut out, "free_inodes", v.free_inodes)
+    field_bool(mut out, "read_only", v.read_only)
+    field_bool(mut out, "is_pseudo", v.is_pseudo)
+    field_bool(mut out, "is_bind", v.is_bind)
+    out.push_byte('}')
+}
+
+priv fn push_tree_node(mut out: std.bytes.Bytes, n: bloodspace.core.TreeNode) {
+    out.push_str("{\"id\":")
+    out.push_u64(n.id)
+    field_opt_u64(mut out, "parent_id", n.parent_id)
+    field_str(mut out, "path", n.path)
+    field_str(mut out, "name", n.name)
+    field_str(mut out, "kind", n.kind.code())
+    field_u64(mut out, "logical_bytes", n.logical_bytes)
+    field_u64(mut out, "allocated_bytes", n.allocated_bytes)
+    field_u64(mut out, "item_count", n.item_count)
+    field_ts(mut out, "mtime", n.mtime_ns)
+    field_str(mut out, "coverage", n.coverage.code())
+    field_bool(mut out, "allocation_uncertain", n.allocation_uncertain)
+    field_bool(mut out, "is_other_bucket", n.is_other_bucket)
+    out.push_byte('}')
+}
+
+priv fn push_inventory_entry(mut out: std.bytes.Bytes, e: bloodspace.core.InventoryEntry) {
+    out.push_str("{\"id\":")
+    out.push_u64(e.id)
+    field_opt_u64(mut out, "parent_id", e.parent_id)
+    field_str(mut out, "path", e.display_path)
+    field_str(mut out, "name", e.name)
+    field_str(mut out, "raw_path_hex", bloodspace.core.bytes_to_hex(e.raw_path.view_of()))
+    field_str(mut out, "kind", e.kind.code())
+    field_u64(mut out, "logical_bytes", e.logical_bytes)
+    field_opt_u64(mut out, "allocated_bytes", e.allocated_bytes)
+    field_u64(mut out, "attributed_allocated_bytes", e.attributed_allocated_bytes)
+    field_u64(mut out, "nlink", e.nlink)
+    field_u64(mut out, "dev", e.dev)
+    field_u64(mut out, "ino", e.ino)
+    field_ts(mut out, "mtime", e.mtime_ns)
+    field_ts(mut out, "ctime", e.ctime_ns)
+    field_str(mut out, "coverage", e.coverage.code())
+    field_bool(mut out, "is_sparse", e.is_sparse)
+    field_bool(mut out, "is_hardlink_alias", e.is_hardlink_alias)
+    field_bool(mut out, "allocation_uncertain", e.allocation_uncertain)
+    field_opt_str(mut out, "error", e.error_message)
+    out.push_byte('}')
+}
+
+priv fn push_evidence(mut out: std.bytes.Bytes, e: bloodspace.core.EvidenceItem) {
+    out.push_str("{\"key\":")
+    std.json.push_str(mut out, e.key)
+    field_str(mut out, "value", e.value)
+    out.push_byte('}')
+}
+
+priv fn push_candidate(mut out: std.bytes.Bytes, c: bloodspace.core.Candidate) {
+    out.push_str("{\"id\":")
+    std.json.push_str(mut out, c.id)
+    field_str(mut out, "detector", c.detector)
+    field_opt_str(mut out, "rule_id", c.rule_id)
+    field_str(mut out, "path", c.path)
+    field_str(mut out, "root_path", c.root_path)
+    field_str(mut out, "kind", c.kind.code())
+    field_u64(mut out, "logical_bytes", c.logical_bytes)
+    field_u64(mut out, "allocated_bytes", c.allocated_bytes)
+    field_str(mut out, "risk", c.risk.code())
+    field_str(mut out, "action", c.proposed_action.code())
+    field_str(mut out, "reversibility", c.reversibility.code())
+    field_opt_str(mut out, "tool_owner", c.tool_owner)
+    field_str(mut out, "reason_code", c.reason_code)
+    field_str(mut out, "reason", c.reason)
+    field_str(mut out, "side_effects", c.side_effects)
+    field_str(mut out, "limitations", c.limitations)
+    field_opt_str(mut out, "blocked_reason", c.blocked_reason)
+    out.push_str(",\"evidence\":[")
+    for i in 0u64..c.evidence.len() {
+        if i > 0u64 { out.push_byte(',') }
+        push_evidence(mut out, c.evidence[i])
+    }
+    out.push_byte(']')
+    out.push_byte('}')
+}
+
+priv fn push_duplicate_member(mut out: std.bytes.Bytes, m: bloodspace.core.DuplicateMember) {
+    out.push_str("{\"path\":")
+    std.json.push_str(mut out, m.path)
+    field_u64(mut out, "dev", m.dev)
+    field_u64(mut out, "ino", m.ino)
+    field_u64(mut out, "logical_bytes", m.logical_bytes)
+    field_u64(mut out, "allocated_bytes", m.allocated_bytes)
+    field_u64(mut out, "nlink", m.nlink)
+    field_ts(mut out, "mtime", m.mtime_ns)
+    field_bool(mut out, "is_keeper", m.is_keeper)
+    field_bool(mut out, "is_hardlink_group", m.is_hardlink_group)
+    out.push_byte('}')
+}
+
+priv fn push_duplicate_group(mut out: std.bytes.Bytes, g: bloodspace.core.DuplicateGroup) {
+    out.push_str("{\"id\":")
+    std.json.push_str(mut out, g.id)
+    field_str(mut out, "digest_hex", g.digest_hex)
+    field_u64(mut out, "logical_bytes", g.logical_bytes)
+    field_bool(mut out, "byte_verified", g.byte_verified)
+    field_u64(mut out, "reclaimable_bytes", g.reclaimable_bytes)
+    out.push_str(",\"members\":[")
+    for i in 0u64..g.members.len() {
+        if i > 0u64 { out.push_byte(',') }
+        push_duplicate_member(mut out, g.members[i])
+    }
+    out.push_str("]}")
+}
+
+priv fn push_growth_entry(mut out: std.bytes.Bytes, e: bloodspace.core.GrowthEntry) {
+    out.push_str("{\"path\":")
+    std.json.push_str(mut out, e.path)
+    field_str(mut out, "kind", e.kind.code())
+    field_u64(mut out, "before_logical_bytes", e.before_logical_bytes)
+    field_u64(mut out, "after_logical_bytes", e.after_logical_bytes)
+    field_i64(mut out, "delta_logical_bytes", e.delta_logical_bytes)
+    field_u64(mut out, "before_allocated_bytes", e.before_allocated_bytes)
+    field_u64(mut out, "after_allocated_bytes", e.after_allocated_bytes)
+    field_i64(mut out, "delta_allocated_bytes", e.delta_allocated_bytes)
+    out.push_byte('}')
+}
+
+priv fn push_plan_item(mut out: std.bytes.Bytes, it: bloodspace.core.PlanItem) {
+    out.push_str("{\"id\":")
+    std.json.push_str(mut out, it.id)
+    field_str(mut out, "detector", it.detector)
+    field_opt_str(mut out, "rule_id", it.rule_id)
+    field_str(mut out, "path", it.path)
+    field_str(mut out, "root_path", it.root_path)
+    field_str(mut out, "kind", it.kind.code())
+    field_u64(mut out, "dev", it.dev)
+    field_u64(mut out, "ino", it.ino)
+    field_u64(mut out, "nlink", it.nlink)
+    field_u64(mut out, "logical_bytes", it.logical_bytes)
+    field_u64(mut out, "allocated_bytes", it.allocated_bytes)
+    field_ts(mut out, "mtime", it.mtime_ns)
+    field_ts(mut out, "ctime", it.ctime_ns)
+    field_str(mut out, "risk", it.risk.code())
+    field_str(mut out, "action", it.action.code())
+    field_str(mut out, "reversibility", it.reversibility.code())
+    field_str(mut out, "reason_code", it.reason_code)
+    field_str(mut out, "reason", it.reason)
+    field_str(mut out, "side_effects", it.side_effects)
+    field_bool(mut out, "excluded", it.excluded)
+    field_opt_str(mut out, "blocked_reason", it.blocked_reason)
+    out.push_byte('}')
+}
+
+priv fn push_plan(mut out: std.bytes.Bytes, command: str, plan: bloodspace.core.CleanupPlan) {
+    out.push_str("{\"schema_version\":")
+    out.push_u64(bloodspace.core.SCHEMA_VERSION)
+    field_str(mut out, "command", command)
+    field_str(mut out, "status", plan.status.code())
+    field_str(mut out, "plan_id", plan.plan_id)
+    field_str(mut out, "snapshot_id", plan.snapshot_id)
+    field_str(mut out, "profile", plan.profile)
+    field_ts(mut out, "created_at", plan.created_at_ns)
+    field_ts(mut out, "expires_at", plan.expires_at_ns)
+    field_str(mut out, "config_digest", plan.config_digest)
+    field_str(mut out, "plan_digest", plan.plan_digest)
+    field_u64(mut out, "estimated_immediate_reclaim_bytes", plan.estimated_immediate_reclaim_bytes)
+    field_u64(mut out, "estimated_trashed_bytes", plan.estimated_trashed_bytes)
+    field_bool(mut out, "requires_authorization", plan.requires_authorization)
+    out.push_str(",\"items\":[")
+    for i in 0u64..plan.items.len() {
+        if i > 0u64 { out.push_byte(',') }
+        push_plan_item(mut out, plan.items[i])
+    }
+    out.push_str("],\"excluded_items\":[")
+    for i in 0u64..plan.excluded_items.len() {
+        if i > 0u64 { out.push_byte(',') }
+        push_plan_item(mut out, plan.excluded_items[i])
+    }
+    out.push_str("]}")
+}
+
+priv fn push_auth_token(mut out: std.bytes.Bytes, t: bloodspace.core.AuthToken) {
+    out.push_str("{\"token_id\":")
+    std.json.push_str(mut out, t.token_id)
+    field_str(mut out, "plan_id", t.plan_id)
+    field_str(mut out, "plan_digest", t.plan_digest)
+    field_str(mut out, "config_digest", t.config_digest)
+    field_ts(mut out, "issued_at", t.issued_at_ns)
+    field_ts(mut out, "expires_at", t.expires_at_ns)
+    field_str(mut out, "channel", t.channel)
+    field_str(mut out, "signature", t.signature)
+    field_bool(mut out, "revoked", t.revoked)
+    out.push_byte('}')
+}
+
+priv fn push_journal_item(mut out: std.bytes.Bytes, it: bloodspace.core.JournalItem) {
+    out.push_str("{\"item_id\":")
+    std.json.push_str(mut out, it.item_id)
+    field_str(mut out, "path", it.path)
+    field_str(mut out, "action", it.action.code())
+    field_str(mut out, "state", it.state.code())
+    field_u64(mut out, "dev", it.dev)
+    field_u64(mut out, "ino", it.ino)
+    field_u64(mut out, "logical_bytes", it.logical_bytes)
+    field_u64(mut out, "allocated_bytes", it.allocated_bytes)
+    field_opt_str(mut out, "trash_file_path", it.trash_file_path)
+    field_opt_str(mut out, "trash_info_path", it.trash_info_path)
+    field_bool(mut out, "restorable", it.restorable)
+    field_opt_str(mut out, "message", it.message)
+    field_ts(mut out, "updated_at", it.updated_at_ns)
+    out.push_byte('}')
+}
+
+priv fn push_operation(mut out: std.bytes.Bytes, op: bloodspace.core.OperationRecord) {
+    out.push_str("{\"operation_id\":")
+    std.json.push_str(mut out, op.operation_id)
+    field_str(mut out, "plan_id", op.plan_id)
+    field_str(mut out, "plan_digest", op.plan_digest)
+    field_ts(mut out, "started_at", op.started_at_ns)
+    field_opt_ts(mut out, "completed_at", op.completed_at_ns)
+    field_str(mut out, "status", op.status)
+    field_opt_u64(mut out, "observed_avail_before_bytes", op.observed_avail_before_bytes)
+    field_opt_u64(mut out, "observed_avail_after_bytes", op.observed_avail_after_bytes)
+    field_opt_i64(mut out, "observed_freed_delta_bytes", op.observed_freed_delta_bytes)
+    field_u64(mut out, "trashed_bytes", op.trashed_bytes)
+    field_u64(mut out, "deleted_bytes", op.deleted_bytes)
+    field_u64(mut out, "items_succeeded", op.items_succeeded)
+    field_u64(mut out, "items_skipped", op.items_skipped)
+    field_u64(mut out, "items_failed", op.items_failed)
+    out.push_str(",\"items\":[")
+    for i in 0u64..op.items.len() {
+        if i > 0u64 { out.push_byte(',') }
+        push_journal_item(mut out, op.items[i])
+    }
+    out.push_str("]}")
+}
+
+pub fn serialize_scan(snap: bloodspace.core.SnapshotMeta) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"schema_version\":")
+    out.push_u64(bloodspace.core.SCHEMA_VERSION)
+    field_str(mut out, "command", "scan")
+    field_str(mut out, "status", snap.status.code())
+    field_str(mut out, "snapshot_id", snap.id)
+    field_u64(mut out, "generation", snap.generation)
+    field_str(mut out, "root_path", snap.root_path)
+    field_ts(mut out, "started_at", snap.started_at_ns)
+    field_opt_ts(mut out, "completed_at", snap.completed_at_ns)
+    field_bool(mut out, "stale", snap.stale)
+    field_opt_str(mut out, "stale_reason", snap.stale_reason)
+    out.push_str(",\"stats\":")
+    push_stats(mut out, snap.stats)
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+pub fn serialize_status(r: bloodspace.app.StatusReport) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"schema_version\":")
+    out.push_u64(bloodspace.core.SCHEMA_VERSION)
+    field_str(mut out, "command", "status")
+    field_str(mut out, "status", "ok")
+    field_ts(mut out, "now", r.now_ns)
+    field_u64(mut out, "euid", r.euid.to_u64())
+    field_bool(mut out, "running_as_root", r.running_as_root)
+    field_u64(mut out, "snapshot_count", r.snapshot_count)
+    field_str(mut out, "config_path", r.config_path)
+    field_str(mut out, "index_db_path", r.index_db_path)
+    field_str(mut out, "state_db_path", r.state_db_path)
+    field_str(mut out, "state_dir", r.state_dir)
+    field_str(mut out, "trash_dir", r.trash_dir)
+    field_str(mut out, "home_dir", r.home_dir)
+    out.push_str(",\"latest_snapshot\":")
+    match r.latest_snapshot {
+        .Some(snap) => push_snapshot(mut out, snap),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"volumes\":[")
+    for i in 0u64..r.volumes.len() {
+        if i > 0u64 { out.push_byte(',') }
+        push_volume(mut out, r.volumes[i])
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}
+
+pub fn serialize_top(
+    snapshot: bloodspace.core.SnapshotMeta,
+    root: Option<str>,
+    use_allocated: bool,
+    limit: u64,
+    cursor: u64,
+    items: [bloodspace.core.TreeNode],
+) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"schema_version\":")
+    out.push_u64(bloodspace.core.SCHEMA_VERSION)
+    field_str(mut out, "command", "top")
+    field_str(mut out, "status", "ok")
+    field_str(mut out, "snapshot_id", snapshot.id)
+    field_opt_str(mut out, "root", root)
+    field_bool(mut out, "use_allocated", use_allocated)
+    field_u64(mut out, "limit", limit)
+    field_u64(mut out, "cursor", cursor)
+    out.push_str(",\"items\":[")
+    for i in 0u64..items.len() {
+        if i > 0u64 { out.push_byte(',') }
+        push_tree_node(mut out, items[i])
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}
+
+pub fn serialize_find(
+    snapshot: bloodspace.core.SnapshotMeta,
+    entries: [bloodspace.core.InventoryEntry],
+    candidates: [bloodspace.core.Candidate],
+    filter: bloodspace.index.FindFilter,
+    detector: Option<str>,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"schema_version\":")
+    out.push_u64(bloodspace.core.SCHEMA_VERSION)
+    field_str(mut out, "command", "find")
+    field_str(mut out, "status", "ok")
+    field_str(mut out, "snapshot_id", snapshot.id)
+    field_opt_str(mut out, "scope", filter.scope)
+    field_opt_u64(mut out, "min_size_bytes", filter.min_size_bytes)
+    field_opt_u64(mut out, "max_size_bytes", filter.max_size_bytes)
+    match filter.kind {
+        .Some(k) => field_str(mut out, "kind", k.code()),
+        .None => field_opt_str(mut out, "kind", .None),
+    }
+    field_opt_ts(mut out, "older_than", filter.older_than_ns)
+    field_opt_str(mut out, "name_contains", filter.name_contains)
+    field_opt_str(mut out, "detector", detector)
+    field_u64(mut out, "limit", filter.limit)
+    field_u64(mut out, "cursor", filter.offset)
+    out.push_str(",\"entries\":[")
+    for i in 0u64..entries.len() {
+        if i > 0u64 { out.push_byte(',') }
+        push_inventory_entry(mut out, entries[i])
+    }
+    out.push_str("],\"candidates\":[")
+    for i in 0u64..candidates.len() {
+        if i > 0u64 { out.push_byte(',') }
+        push_candidate(mut out, candidates[i])
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}
+
+pub fn serialize_duplicates(
+    snapshot: bloodspace.core.SnapshotMeta,
+    min_size: u64,
+    limit: u64,
+    groups: [bloodspace.core.DuplicateGroup],
+) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"schema_version\":")
+    out.push_u64(bloodspace.core.SCHEMA_VERSION)
+    field_str(mut out, "command", "duplicates")
+    field_str(mut out, "status", "ok")
+    field_str(mut out, "snapshot_id", snapshot.id)
+    field_u64(mut out, "min_size_bytes", min_size)
+    field_u64(mut out, "limit", limit)
+    out.push_str(",\"groups\":[")
+    for i in 0u64..groups.len() {
+        if i > 0u64 { out.push_byte(',') }
+        push_duplicate_group(mut out, groups[i])
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}
+
+pub fn serialize_growth(r: bloodspace.app.GrowthReport) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"schema_version\":")
+    out.push_u64(bloodspace.core.SCHEMA_VERSION)
+    field_str(mut out, "command", "growth")
+    field_str(mut out, "status", "ok")
+    field_opt_str(mut out, "root", r.root)
+    field_i64(mut out, "since_ns", r.since_ns)
+    field_opt_str(mut out, "latest_snapshot_id", match r.latest {
+        .Some(s) => .Some(s.id.clone()),
+        .None => .None,
+    })
+    field_opt_str(mut out, "baseline_snapshot_id", match r.baseline {
+        .Some(s) => .Some(s.id.clone()),
+        .None => .None,
+    })
+    out.push_str(",\"latest\":")
+    match r.latest {
+        .Some(s) => push_snapshot(mut out, s),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"baseline\":")
+    match r.baseline {
+        .Some(s) => push_snapshot(mut out, s),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"entries\":[")
+    for i in 0u64..r.entries.len() {
+        if i > 0u64 { out.push_byte(',') }
+        push_growth_entry(mut out, r.entries[i])
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}
+
+pub fn serialize_rules_list(cfg: bloodspace.config.Config) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"schema_version\":")
+    out.push_u64(bloodspace.core.SCHEMA_VERSION)
+    field_str(mut out, "command", "rules list")
+    field_str(mut out, "status", "ok")
+    out.push_str(",\"rules\":[")
+    for i in 0u64..cfg.rules.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let rule = cfg.rules[i]
+        out.push_str("{\"id\":")
+        std.json.push_str(mut out, rule.id)
+        field_str(mut out, "detector", rule.detector)
+        field_str(mut out, "description", rule.description)
+        field_bool(mut out, "enabled", rule.enabled)
+        field_str(mut out, "action", rule.action.code())
+        field_str(mut out, "source", rule.source.code())
+        field_u64(mut out, "min_size_bytes", rule.min_size_bytes)
+        field_u64(mut out, "project_inactive_days", rule.project_inactive_days)
+        out.push_str(",\"roots\":[")
+        for j in 0u64..rule.roots.len() {
+            if j > 0u64 { out.push_byte(',') }
+            std.json.push_str(mut out, rule.roots[j])
+        }
+        out.push_str("],\"exclude\":[")
+        for j in 0u64..rule.exclude.len() {
+            if j > 0u64 { out.push_byte(',') }
+            std.json.push_str(mut out, rule.exclude[j])
+        }
+        out.push_str("]}")
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}
+
+pub fn serialize_rules_explain(rule: bloodspace.config.RuleConfig, explanation: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"schema_version\":")
+    out.push_u64(bloodspace.core.SCHEMA_VERSION)
+    field_str(mut out, "command", "rules explain")
+    field_str(mut out, "status", "ok")
+    field_str(mut out, "rule_id", rule.id)
+    field_str(mut out, "detector", rule.detector)
+    field_str(mut out, "description", rule.description)
+    field_bool(mut out, "enabled", rule.enabled)
+    field_str(mut out, "action", rule.action.code())
+    field_str(mut out, "source", rule.source.code())
+    field_str(mut out, "explanation", explanation)
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+pub fn serialize_config_show(cfg: bloodspace.config.Config) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"schema_version\":")
+    out.push_u64(bloodspace.core.SCHEMA_VERSION)
+    field_str(mut out, "command", "config show")
+    field_str(mut out, "status", "ok")
+    field_u64(mut out, "config_schema_version", cfg.schema_version)
+    field_str(mut out, "fingerprint", cfg.fingerprint)
+    field_str(mut out, "toml", bloodspace.config.render_config_toml(cfg))
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+pub fn serialize_config_validate(diagnostics: [bloodspace.config.ConfigDiagnostic]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"schema_version\":")
+    out.push_u64(bloodspace.core.SCHEMA_VERSION)
+    field_str(mut out, "command", "config validate")
+    field_str(mut out, "status", if diagnostics.is_empty() { "valid" } else { "invalid" })
+    out.push_str(",\"diagnostics\":[")
+    for i in 0u64..diagnostics.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let d = diagnostics[i]
+        out.push_str("{\"location\":")
+        std.json.push_str(mut out, d.location)
+        field_str(mut out, "reason", d.reason)
+        field_u64(mut out, "line", d.line)
+        field_u64(mut out, "col", d.col)
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}
+
+pub fn serialize_config_edit(cfg: bloodspace.config.Config) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"schema_version\":")
+    out.push_u64(bloodspace.core.SCHEMA_VERSION)
+    field_str(mut out, "command", "config edit")
+    field_str(mut out, "status", "ok")
+    field_str(mut out, "fingerprint", cfg.fingerprint)
+    field_str(mut out, "toml", bloodspace.config.render_config_toml(cfg))
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+pub fn serialize_plan(plan: bloodspace.core.CleanupPlan) -> str {
+    let out = std.bytes.Bytes.new()
+    push_plan(mut out, "plan", plan)
+    out.to_str() ?? "{}"
+}
+
+pub fn serialize_plan_inspect(plan: bloodspace.core.CleanupPlan) -> str {
+    let out = std.bytes.Bytes.new()
+    push_plan(mut out, "plan inspect", plan)
+    out.to_str() ?? "{}"
+}
+
+pub fn serialize_authorize(plan_id: str, token: bloodspace.core.AuthToken) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"schema_version\":")
+    out.push_u64(bloodspace.core.SCHEMA_VERSION)
+    field_str(mut out, "command", "authorize")
+    field_str(mut out, "status", "authorized")
+    field_str(mut out, "plan_id", plan_id)
+    out.push_str(",\"token\":")
+    push_auth_token(mut out, token)
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+pub fn serialize_revoke(command: str, token_id: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"schema_version\":")
+    out.push_u64(bloodspace.core.SCHEMA_VERSION)
+    field_str(mut out, "command", command)
+    field_str(mut out, "status", "revoked")
+    field_str(mut out, "token_id", token_id)
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+pub fn serialize_apply(op: bloodspace.core.OperationRecord) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"schema_version\":")
+    out.push_u64(bloodspace.core.SCHEMA_VERSION)
+    field_str(mut out, "command", "apply")
+    field_str(mut out, "status", op.status)
+    out.push_str(",\"operation\":")
+    push_operation(mut out, op)
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+pub fn serialize_history(ops: [bloodspace.core.OperationRecord]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"schema_version\":")
+    out.push_u64(bloodspace.core.SCHEMA_VERSION)
+    field_str(mut out, "command", "history")
+    field_str(mut out, "status", "ok")
+    out.push_str(",\"operations\":[")
+    for i in 0u64..ops.len() {
+        if i > 0u64 { out.push_byte(',') }
+        push_operation(mut out, ops[i])
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}
+
+pub fn serialize_undo(result: bloodspace.core.UndoResult) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"schema_version\":")
+    out.push_u64(bloodspace.core.SCHEMA_VERSION)
+    field_str(mut out, "command", "undo")
+    field_str(mut out, "status", result.status)
+    field_str(mut out, "operation_id", result.operation_id)
+    field_u64(mut out, "restored_count", result.restored_count)
+    field_u64(mut out, "skipped_count", result.skipped_count)
+    field_u64(mut out, "failed_count", result.failed_count)
+    out.push_str(",\"items\":[")
+    for i in 0u64..result.items.len() {
+        if i > 0u64 { out.push_byte(',') }
+        push_journal_item(mut out, result.items[i])
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}
+
+pub fn serialize_doctor(report: bloodspace.app.DoctorReport) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"schema_version\":")
+    out.push_u64(bloodspace.core.SCHEMA_VERSION)
+    field_str(mut out, "command", "doctor")
+    field_str(mut out, "status", if report.ok { "ok" } else { "error" })
+    field_bool(mut out, "ok", report.ok)
+    field_str(mut out, "version", report.version)
+    field_u64(mut out, "euid", report.euid.to_u64())
+    field_ts(mut out, "now", report.now_ns)
+    out.push_str(",\"checks\":[")
+    for i in 0u64..report.checks.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let c = report.checks[i]
+        out.push_str("{\"id\":")
+        std.json.push_str(mut out, c.id)
+        field_str(mut out, "status", c.status)
+        field_bool(mut out, "ok", c.ok)
+        field_str(mut out, "detail", c.detail)
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}
+
+pub fn serialize_error(command: str, err: bloodspace.core.AppError) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"schema_version\":")
+    out.push_u64(bloodspace.core.SCHEMA_VERSION)
+    field_str(mut out, "command", command)
+    field_str(mut out, "status", "error")
+    field_str(mut out, "error_code", err.code())
+    field_str(mut out, "message", err.message())
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+pub fn serialize_ndjson_top(
+    snapshot: bloodspace.core.SnapshotMeta,
+    root: Option<str>,
+    use_allocated: bool,
+    cursor: u64,
+    items: [bloodspace.core.TreeNode],
+) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..items.len() {
+        out.push_str("{\"schema_version\":")
+        out.push_u64(bloodspace.core.SCHEMA_VERSION)
+        field_str(mut out, "command", "top")
+        field_str(mut out, "status", "ok")
+        field_str(mut out, "snapshot_id", snapshot.id)
+        field_opt_str(mut out, "root", root)
+        field_bool(mut out, "use_allocated", use_allocated)
+        field_u64(mut out, "cursor", cursor + i)
+        out.push_str(",\"item\":")
+        push_tree_node(mut out, items[i])
+        out.push_byte('}')
+        out.push_byte('\n')
+    }
+    if items.is_empty() {
+        out.push_str("{\"schema_version\":")
+        out.push_u64(bloodspace.core.SCHEMA_VERSION)
+        field_str(mut out, "command", "top")
+        field_str(mut out, "status", "ok")
+        field_str(mut out, "snapshot_id", snapshot.id)
+        field_opt_str(mut out, "root", root)
+        out.push_str(",\"item\":null}\n")
+    }
+    out.to_str() ?? ""
+}
+
+pub fn serialize_ndjson_find(
+    snapshot: bloodspace.core.SnapshotMeta,
+    entries: [bloodspace.core.InventoryEntry],
+) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..entries.len() {
+        out.push_str("{\"schema_version\":")
+        out.push_u64(bloodspace.core.SCHEMA_VERSION)
+        field_str(mut out, "command", "find")
+        field_str(mut out, "status", "ok")
+        field_str(mut out, "snapshot_id", snapshot.id)
+        out.push_str(",\"item\":")
+        push_inventory_entry(mut out, entries[i])
+        out.push_byte('}')
+        out.push_byte('\n')
+    }
+    if entries.is_empty() {
+        out.push_str("{\"schema_version\":")
+        out.push_u64(bloodspace.core.SCHEMA_VERSION)
+        field_str(mut out, "command", "find")
+        field_str(mut out, "status", "ok")
+        field_str(mut out, "snapshot_id", snapshot.id)
+        out.push_str(",\"item\":null}\n")
+    }
+    out.to_str() ?? ""
+}
+
+pub fn serialize_ndjson_duplicates(
+    snapshot: bloodspace.core.SnapshotMeta,
+    groups: [bloodspace.core.DuplicateGroup],
+) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..groups.len() {
+        out.push_str("{\"schema_version\":")
+        out.push_u64(bloodspace.core.SCHEMA_VERSION)
+        field_str(mut out, "command", "duplicates")
+        field_str(mut out, "status", "ok")
+        field_str(mut out, "snapshot_id", snapshot.id)
+        out.push_str(",\"item\":")
+        push_duplicate_group(mut out, groups[i])
+        out.push_byte('}')
+        out.push_byte('\n')
+    }
+    if groups.is_empty() {
+        out.push_str("{\"schema_version\":")
+        out.push_u64(bloodspace.core.SCHEMA_VERSION)
+        field_str(mut out, "command", "duplicates")
+        field_str(mut out, "status", "ok")
+        field_str(mut out, "snapshot_id", snapshot.id)
+        out.push_str(",\"item\":null}\n")
+    }
+    out.to_str() ?? ""
+}
+
+pub fn serialize_ndjson_growth(report: bloodspace.app.GrowthReport) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..report.entries.len() {
+        out.push_str("{\"schema_version\":")
+        out.push_u64(bloodspace.core.SCHEMA_VERSION)
+        field_str(mut out, "command", "growth")
+        field_str(mut out, "status", "ok")
+        field_opt_str(mut out, "latest_snapshot_id", match report.latest {
+            .Some(s) => .Some(s.id.clone()),
+            .None => .None,
+        })
+        field_opt_str(mut out, "baseline_snapshot_id", match report.baseline {
+            .Some(s) => .Some(s.id.clone()),
+            .None => .None,
+        })
+        out.push_str(",\"item\":")
+        push_growth_entry(mut out, report.entries[i])
+        out.push_byte('}')
+        out.push_byte('\n')
+    }
+    if report.entries.is_empty() {
+        out.push_str("{\"schema_version\":")
+        out.push_u64(bloodspace.core.SCHEMA_VERSION)
+        field_str(mut out, "command", "growth")
+        field_str(mut out, "status", "ok")
+        out.push_str(",\"item\":null}\n")
+    }
+    out.to_str() ?? ""
+}
+
+pub fn serialize_ndjson_history(ops: [bloodspace.core.OperationRecord]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..ops.len() {
+        out.push_str("{\"schema_version\":")
+        out.push_u64(bloodspace.core.SCHEMA_VERSION)
+        field_str(mut out, "command", "history")
+        field_str(mut out, "status", "ok")
+        out.push_str(",\"item\":")
+        push_operation(mut out, ops[i])
+        out.push_byte('}')
+        out.push_byte('\n')
+    }
+    if ops.is_empty() {
+        out.push_str("{\"schema_version\":")
+        out.push_u64(bloodspace.core.SCHEMA_VERSION)
+        field_str(mut out, "command", "history")
+        field_str(mut out, "status", "ok")
+        out.push_str(",\"item\":null}\n")
+    }
+    out.to_str() ?? ""
+}
