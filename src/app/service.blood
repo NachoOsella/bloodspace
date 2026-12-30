@@ -137,7 +137,7 @@ priv fn load_all_entries(mut db: bsqlite.Database, snap_id: str) -> Vec<bloodspa
 }
 
 priv fn new_snapshot_id(root: str, now: i64) -> str
-    needs { std.sys.Random } fails { bloodspace.core.AppError } {
+    needs { std.sys.Random } {
     let random = std.sys.Random.bytes(8u64) catch {
         std.os.Errno { .. } => return "s_${bloodspace.core.sha256_hex("${root}|${now}")[0u64..24u64].clone()}",
     }
@@ -184,7 +184,7 @@ pub fn run_scan(
     let _ = bloodspace.index.reconcile_interrupted_scans(mut db, now) catch {
         _ => fail .Db { message: "cannot reconcile interrupted scans" },
     }
-    let snap_id = new_snapshot_id(root_path, now)?
+    let snap_id = new_snapshot_id(root_path, now)
     let generation = bloodspace.index.begin_snapshot(mut db, snap_id, root_path, now) catch {
         _ => fail .Db { message: "cannot start snapshot in index" },
     }
@@ -213,9 +213,7 @@ pub fn run_scan(
     bloodspace.index.finish_snapshot(mut db, snap_id, status, result.stats, completed) catch {
         _ => fail .Db { message: "cannot finish snapshot in index" },
     }
-    let _ = bloodspace.index.prune_snapshots(mut db, effective.history.retention_days, effective.history.max_snapshots, completed) catch {
-        _ => 0u64
-    }
+    let _ = (try bloodspace.index.prune_snapshots(mut db, effective.history.retention_days, effective.history.max_snapshots, completed)).is_ok()
     match bloodspace.index.latest_snapshot(mut db, .Some(root_path.clone())) catch {
         _ => fail .Db { message: "cannot reload snapshot metadata" },
     } {
@@ -311,7 +309,7 @@ pub fn query_find_entries(
             }
             let all_entries = load_all_entries(mut db, snapshot.id)?
             let groups: Vec<bloodspace.core.DuplicateGroup> = if name == "duplicates" {
-                find_duplicates_for(name, all_entries.clone(), 1u64, 1000u64, [])?
+                find_duplicates_for(name, all_entries, 1u64, 1000u64, [])?
             } else {
                 []
             }
@@ -497,7 +495,7 @@ pub fn create_cleanup_plan_with(
         .None => fail .NotFound { message: "no scan snapshot exists; run scan first" },
     }
     let entries = load_all_entries(mut db, snapshot.id)?
-    let groups = find_duplicates_for("duplicates", entries.clone(), 1u64, 1000u64, keepers.view_of())?
+    let groups = find_duplicates_for("duplicates", entries, 1u64, 1000u64, keepers.view_of())?
     let now = wall_ns()
     let candidates = bloodspace.detect.evaluate_detectors(
         entries.view_of(),
@@ -517,7 +515,7 @@ pub fn create_cleanup_plan_with(
     let plan = bloodspace.plan.build_plan(req, candidates.view_of(), effective, paths.home_dir, now)?
     let state = open_state_db(paths.state_db_path)?
     defer bsqlite.Database.close(move state)
-    bloodspace.index.save_plan(mut state, plan.clone()) catch {
+    bloodspace.index.save_plan(mut state, plan) catch {
         _ => fail .Db { message: "cannot persist cleanup plan" },
     }
     plan
@@ -602,8 +600,8 @@ pub fn apply_cleanup_plan(paths: AppPaths, plan_id: str, cfg: bloodspace.config.
         auth_secret: secret,
     }
     let op = bloodspace.cleanup.apply_plan(plan, token, ctx, wall_ns())?
-    bloodspace.cleanup.save_operation(paths.state_dir, op.clone())?
-    bloodspace.index.save_operation(mut db, op.clone()) catch {
+    bloodspace.cleanup.save_operation(paths.state_dir, op)?
+    bloodspace.index.save_operation(mut db, op) catch {
         _ => fail .Db { message: "cannot persist operation record" },
     }
     let plan_status: bloodspace.core.PlanStatus = if op.status == "completed" {
@@ -630,7 +628,7 @@ pub fn list_operation_history(paths: AppPaths, limit: u64) -> Vec<bloodspace.cor
     for op in incomplete {
         if op.completed_at_ns.is_some() && op.status != "in_progress" { continue }
         let reconciled = bloodspace.cleanup.reconcile_crashed_operation(op, now)
-        bloodspace.cleanup.save_operation(paths.state_dir, reconciled.clone())?
+        bloodspace.cleanup.save_operation(paths.state_dir, reconciled)?
         bloodspace.index.finish_operation(mut db, reconciled) catch {
             _ => fail .Db { message: "cannot persist reconciled operation" },
         }
@@ -673,18 +671,17 @@ priv fn is_private_dir(path: str) -> bool needs { std.sys.Fs } {
 }
 
 pub fn run_doctor(paths: AppPaths) -> DoctorReport
-    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, bloodspace.platform.linux.LinuxSys }
-    fails { bloodspace.core.AppError } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, bloodspace.platform.linux.LinuxSys } {
     let checks: Vec<DoctorCheck> = []
     checks.push(DoctorCheck {
-        id: "version".clone(), status: "ok".clone(),
-        detail: "Bloodspace ${bloodspace.core.VERSION} (schema v${bloodspace.core.SCHEMA_VERSION})".clone(), ok: true,
+        id: "version", status: "ok",
+        detail: "Bloodspace ${bloodspace.core.VERSION} (schema v${bloodspace.core.SCHEMA_VERSION})", ok: true,
     })
     let euid = bloodspace.platform.linux.LinuxSys.geteuid()
     let root_ok = euid != 0u32
     checks.push(DoctorCheck {
-        id: "euid".clone(), status: if root_ok { "ok".clone() } else { "fail".clone() },
-        detail: if root_ok { "running as uid ${euid}".clone() } else { "refusing elevated root operation".clone() },
+        id: "euid", status: if root_ok { "ok" } else { "fail" },
+        detail: if root_ok { "running as uid ${euid}" } else { "refusing elevated root operation" },
         ok: root_ok,
     })
     let abi_ok = bloodspace.platform.linux.LinuxSys.abi_version() == 1u32
@@ -707,7 +704,7 @@ pub fn run_doctor(paths: AppPaths) -> DoctorReport
     let flag: u64 = 0u64
     let statvfs_ok = try {
         let _ = bloodspace.platform.linux.LinuxSys.statvfs(
-            paths.home_dir, mut bsize, mut frsize, mut blocks, mut bfree, mut bavail, mut files, mut ffree, mut flag,
+            paths.state_dir, mut bsize, mut frsize, mut blocks, mut bfree, mut bavail, mut files, mut ffree, mut flag,
         )?
         true
     } catch {
@@ -715,56 +712,54 @@ pub fn run_doctor(paths: AppPaths) -> DoctorReport
     }
     let linux_ok = abi_ok && open_ok && statvfs_ok
     checks.push(DoctorCheck {
-        id: "linux_abi".clone(), status: if linux_ok { "ok".clone() } else { "fail".clone() },
-        detail: "abi=${abi_ok}, openat2=${open_ok}, statvfs=${statvfs_ok}".clone(), ok: linux_ok,
+        id: "linux_abi", status: if linux_ok { "ok" } else { "fail" },
+        detail: "abi=${abi_ok}, openat2=${open_ok}, statvfs=${statvfs_ok}", ok: linux_ok,
     })
     let config_dir = paths.config_dir.clone()
     let cache_dir = paths.cache_dir.clone()
     let xdg_ok = is_private_dir(config_dir) && is_private_dir(cache_dir) && is_private_dir(paths.state_dir)
     checks.push(DoctorCheck {
-        id: "xdg_dirs".clone(), status: if xdg_ok { "ok".clone() } else { "fail".clone() },
-        detail: "config=${config_dir}, cache=${cache_dir}, state=${paths.state_dir}".clone(), ok: xdg_ok,
+        id: "xdg_dirs", status: if xdg_ok { "ok" } else { "fail" },
+        detail: "config=${config_dir}, cache=${cache_dir}, state=${paths.state_dir}", ok: xdg_ok,
     })
-    let index_ok = try {
+    let index_result = try {
         let db = open_index_db(paths.index_db_path)?
         bsqlite.Database.close(move db)
         true
-    } catch {
-        _ => false,
     }
+    let index_ok = match index_result { .Ok(v) => v, .Err(_) => false }
     checks.push(DoctorCheck {
-        id: "index_db".clone(), status: if index_ok { "ok".clone() } else { "fail".clone() },
+        id: "index_db", status: if index_ok { "ok" } else { "fail" },
         detail: paths.index_db_path.clone(), ok: index_ok,
     })
-    let state_ok = try {
+    let state_result = try {
         let db = open_state_db(paths.state_db_path)?
         bsqlite.Database.close(move db)
         true
-    } catch {
-        _ => false,
     }
+    let state_ok = match state_result { .Ok(v) => v, .Err(_) => false }
     checks.push(DoctorCheck {
-        id: "state_db".clone(), status: if state_ok { "ok".clone() } else { "fail".clone() },
+        id: "state_db", status: if state_ok { "ok" } else { "fail" },
         detail: paths.state_db_path.clone(), ok: state_ok,
     })
     match std.sys.which("paccache", .BinaryOnly) {
         .Some(p) => checks.push(DoctorCheck {
-            id: "paccache".clone(), status: "ok".clone(),
+            id: "paccache", status: "ok",
             detail: p.clone(), ok: true,
         }),
         .None => checks.push(DoctorCheck {
-            id: "paccache".clone(), status: "warn".clone(),
-            detail: "not found on PATH; pacman cache probes remain disabled".clone(), ok: false,
+            id: "paccache", status: "warn",
+            detail: "not found on PATH; pacman cache probes remain disabled", ok: false,
         }),
     }
     match std.sys.which("docker", .BinaryOnly) {
         .Some(p) => checks.push(DoctorCheck {
-            id: "docker".clone(), status: "ok".clone(),
+            id: "docker", status: "ok",
             detail: p.clone(), ok: true,
         }),
         .None => checks.push(DoctorCheck {
-            id: "docker".clone(), status: "warn".clone(),
-            detail: "not found on PATH; Docker storage probes remain disabled".clone(), ok: false,
+            id: "docker", status: "warn",
+            detail: "not found on PATH; Docker storage probes remain disabled", ok: false,
         }),
     }
     let wgpu_system = std.sys.Fs.exists("/usr/include/webgpu/webgpu.h") catch {
@@ -775,11 +770,11 @@ pub fn run_doctor(paths: AppPaths) -> DoctorReport
     }
     let wgpu_header = wgpu_system || wgpu_local
     checks.push(DoctorCheck {
-        id: "wgpu_native".clone(), status: "info".clone(),
+        id: "wgpu_native", status: "info",
         detail: if wgpu_header {
-            "webgpu headers found; build native GUI with scripts/blood-cc-wgpu.sh".clone()
+            "webgpu headers found; build native GUI with scripts/blood-cc-wgpu.sh"
         } else {
-            "wgpu-native v29 headers not found; headless CLI and tests work, live GUI requires it".clone()
+            "wgpu-native v29 headers not found; headless CLI and tests work, live GUI requires it"
         },
         ok: true,
     })
@@ -829,8 +824,10 @@ pub fn build_gui_data(paths: AppPaths, cfg: bloodspace.config.Config) -> bloodsp
     fails { bloodspace.core.AppError } {
     let effective = normalize_config(cfg)
     let now = wall_ns()
-    let volumes = bloodspace.platform.linux.list_volumes() catch {
-        _ => [],
+    let volume_result = try { bloodspace.platform.linux.list_volumes()? }
+    let volumes: Vec<bloodspace.core.VolumeInfo> = match volume_result {
+        .Ok(found) => found,
+        .Err(_) => [],
     }
     let db = open_index_db(paths.index_db_path)?
     defer bsqlite.Database.close(move db)
@@ -847,7 +844,11 @@ pub fn build_gui_data(paths: AppPaths, cfg: bloodspace.config.Config) -> bloodsp
     match latest {
         .Some(snap) => {
             let entries = load_all_entries(mut db, snap.id)?
-            duplicate_groups = find_duplicates_for("duplicates", entries.clone(), 1u64, 100u64, [])?
+            let dup_result = try { find_duplicates_for("duplicates", entries, 1u64, 100u64, [])? }
+            match dup_result {
+                .Ok(found) => duplicate_groups = found,
+                .Err(_) => {},
+            }
             candidates = bloodspace.detect.evaluate_detectors(
                 entries.view_of(),
                 duplicate_groups.view_of(),
@@ -865,8 +866,10 @@ pub fn build_gui_data(paths: AppPaths, cfg: bloodspace.config.Config) -> bloodsp
                 .None => {},
             }
             if snapshots.len() >= 2u64 {
-                growth = bloodspace.index.query_growth(mut db, snapshots[1u64].id, snap.id, 20u64) catch {
-                    _ => [],
+                let growth_result = try { bloodspace.index.query_growth(mut db, snapshots[1u64].id, snap.id, 20u64)? }
+                match growth_result {
+                    .Ok(found) => growth = found,
+                    .Err(_) => {},
                 }
             }
             let reclaim: u64 = 0u64
@@ -886,8 +889,10 @@ pub fn build_gui_data(paths: AppPaths, cfg: bloodspace.config.Config) -> bloodsp
         _ => fail .Db { message: "cannot read saved plans" },
     }
     let plan = plans.get_cloned(0u64)
-    let operations = list_operation_history(paths, 50u64) catch {
-        _ => [],
+    let operation_result = try { list_operation_history(paths, 50u64)? }
+    let operations: Vec<bloodspace.core.OperationRecord> = match operation_result {
+        .Ok(found) => found,
+        .Err(_) => [],
     }
     let last_operation = operations.get_cloned(0u64)
     let rule_matches: Vec<bloodspace.gui.RuleMatchPreview> = []
@@ -948,17 +953,18 @@ priv fn set_banner(mut state: bloodspace.gui.GuiState, tone: bloodspace.gui.Tone
 
 priv fn refresh_gui(paths: AppPaths, mut state: bloodspace.gui.GuiState, cfg: bloodspace.config.Config)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc, bloodspace.platform.linux.LinuxSys } {
-    let data = try {
-        build_gui_data(paths, cfg)?
-    } catch {
-        _ => return,
-    }
-    let has_snapshot = data.snapshot is .Some(_)
-    bloodspace.gui.set_data(mut state, move data)
-    state.load_state = if has_snapshot {
-        .Ready
-    } else {
-        .Empty
+    let result = try { build_gui_data(paths, cfg)? }
+    match result {
+        .Ok(data) => {
+            let has_snapshot = data.snapshot is .Some(_)
+            bloodspace.gui.set_data(mut state, move data)
+            state.load_state = if has_snapshot {
+                .Ready
+            } else {
+                .Empty
+            }
+        },
+        .Err(_) => {},
     }
 }
 
@@ -971,83 +977,78 @@ pub fn drain_gui_actions(
     for action in actions {
         match action {
             .ScanRoot { path } => {
-                let ok = try {
+                let scan_result = try {
                     let _snap = run_scan(
-                        paths.clone(), [path.clone()], cfg.scan.cross_mounts, cfg.scan.follow_symlinks, cfg,
+                        paths, [path.clone()], cfg.scan.cross_mounts, cfg.scan.follow_symlinks, cfg,
                     )?
                     true
-                } catch {
-                    _ => false,
                 }
+                let ok = match scan_result { .Ok(v) => v, .Err(_) => false }
                 if ok {
-                    refresh_gui(paths.clone(), mut state, cfg)
+                    refresh_gui(paths, mut state, cfg)
                 } else {
-                    state.load_state = .Error { message: "scan failed; see diagnostics".clone() }
+                    state.load_state = .Error { message: "scan failed; see diagnostics" }
                 }
             },
             .CancelScan => {},
             .LoadDirectory { node_id: _, path: _ } => {},
             .BuildPlan { profile, excluded_ids, keepers } => {
-                let built = try {
+                let plan_result = try {
                     let _plan = create_cleanup_plan_with(
-                        paths.clone(), profile, .None, .None, false, excluded_ids, keepers, cfg,
+                        paths, profile, .None, .None, false, excluded_ids, keepers, cfg,
                     )?
                     true
-                } catch {
-                    _ => false,
                 }
+                let built = match plan_result { .Ok(v) => v, .Err(_) => false }
                 if built {
-                    refresh_gui(paths.clone(), mut state, cfg)
+                    refresh_gui(paths, mut state, cfg)
                 } else {
                     set_banner(mut state, .Warning, "plan could not be built")
                 }
             },
             .AuthorizeAndApply { plan_id, plan_digest, config_digest } => {
-                let ok = try {
-                    let plan = inspect_cleanup_plan(paths.clone(), plan_id)?
+                let apply_result = try {
+                    let plan = inspect_cleanup_plan(paths, plan_id)?
                     if plan.plan_digest != plan_digest || plan.config_digest != config_digest {
                         fail bloodspace.core.AppError.StalePlan { message: "plan changed before authorization" }
                     }
                     if plan.config_digest != cfg.fingerprint {
                         fail bloodspace.core.AppError.StalePlan { message: "configuration changed before authorization" }
                     }
-                    let _ = authorize_cleanup_plan(paths.clone(), plan_id, "gui")?
-                    let _ = apply_cleanup_plan(paths.clone(), plan_id, cfg)?
+                    let _ = authorize_cleanup_plan(paths, plan_id, "gui")?
+                    let _ = apply_cleanup_plan(paths, plan_id, cfg)?
                     true
-                } catch {
-                    _ => false,
                 }
+                let ok = match apply_result { .Ok(v) => v, .Err(_) => false }
                 if ok {
                     state.plan_authorized = false
                     state.authorized_digest = ""
-                    refresh_gui(paths.clone(), mut state, cfg)
+                    refresh_gui(paths, mut state, cfg)
                 } else {
                     set_banner(mut state, .Warning, "authorization or cleanup was refused")
                 }
             },
             .RestoreOperation { operation_id } => {
-                let ok = try {
-                    let _ = undo_cleanup_operation(paths.clone(), operation_id)?
+                let restore_result = try {
+                    let _ = undo_cleanup_operation(paths, operation_id)?
                     true
-                } catch {
-                    _ => false,
                 }
+                let ok = match restore_result { .Ok(v) => v, .Err(_) => false }
                 if ok {
-                    refresh_gui(paths.clone(), mut state, cfg)
+                    refresh_gui(paths, mut state, cfg)
                 } else {
                     set_banner(mut state, .Warning, "restore was refused or incomplete")
                 }
             },
             .SaveConfig { config } => {
-                let saved = try {
-                    let _cfg = save_config(paths.clone(), config)?
+                let save_result = try {
+                    let _cfg = save_config(paths, config)?
                     true
-                } catch {
-                    _ => false,
                 }
+                let saved = match save_result { .Ok(v) => v, .Err(_) => false }
                 if saved {
                     cfg = normalize_config(cfg)
-                    refresh_gui(paths.clone(), mut state, cfg)
+                    refresh_gui(paths, mut state, cfg)
                 } else {
                     set_banner(mut state, .Danger, "configuration is invalid and was not saved")
                 }

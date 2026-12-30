@@ -2,7 +2,7 @@
 namespace bloodspace.cli
 
 priv fn out_text(text: str) needs { std.sys.Stdio } {
-    std.sys.Stdio.write_out(text) catch { _ => () }
+    let _ = (try std.sys.Stdio.write_out(text)).is_ok()
 }
 
 priv fn err_line(text: str) needs { std.sys.Stdio } {
@@ -148,7 +148,7 @@ pub fn dispatch_core(p: ParsedArgs) -> u8
         .Tui => fail .Unsupported { message: "TUI is not available yet; use the CLI or native GUI" },
         .Gui => fail .Unsupported { message: "GUI requires the native window host" },
         _ => {
-            let paths = bloodspace.app.resolve_app_paths(p.config.clone())?
+            let paths = bloodspace.app.resolve_app_paths(p.config)?
             match p.command {
                 .Scan => {
                     let cfg = load_config_for(paths)?
@@ -191,13 +191,13 @@ pub fn dispatch_core(p: ParsedArgs) -> u8
                 .Top => {
                     let limit = p.limit ?? 20u64
                     let use_allocated = !p.logical
-                    let (snap, items) = bloodspace.app.query_top_entries(paths, p.root.clone(), use_allocated, limit, p.cursor)?
+                    let (snap, items) = bloodspace.app.query_top_entries(paths, p.root, use_allocated, limit, p.cursor)?
                     if p.ndjson {
-                        out_text(serialize_ndjson_top(snap, p.root.clone(), use_allocated, p.cursor, items.view_of()))
+                        out_text(serialize_ndjson_top(snap, p.root, use_allocated, p.cursor, items.view_of()))
                     } else if p.json {
-                        out_text("${serialize_top(snap, p.root.clone(), use_allocated, limit, p.cursor, items.view_of())}\n")
+                        out_text("${serialize_top(snap, p.root, use_allocated, limit, p.cursor, items.view_of())}\n")
                     } else if !p.quiet {
-                        human_top(p.locale, snap, p.root.clone(), use_allocated, p.cursor, items.view_of())
+                        human_top(p.locale, snap, p.root, use_allocated, p.cursor, items.view_of())
                     }
                     bloodspace.core.EXIT_OK
                 },
@@ -218,20 +218,20 @@ pub fn dispatch_core(p: ParsedArgs) -> u8
                         limit: p.limit ?? 50u64,
                         offset: p.cursor,
                     }
-                    let (snap, entries, candidates) = bloodspace.app.query_find_entries(paths, filter.clone(), p.detector.clone(), cfg)?
+                    let (snap, entries, candidates) = bloodspace.app.query_find_entries(paths, filter, p.detector, cfg)?
                     if p.ndjson {
                         out_text(serialize_ndjson_find(snap, entries.view_of()))
                     } else if p.json {
-                        out_text("${serialize_find(snap, entries.view_of(), candidates.view_of(), filter, p.detector.clone())}\n")
+                        out_text("${serialize_find(snap, entries.view_of(), candidates.view_of(), filter, p.detector)}\n")
                     } else if !p.quiet {
-                        human_find(p.locale, snap, entries.view_of(), candidates.view_of(), p.detector.clone())
+                        human_find(p.locale, snap, entries.view_of(), candidates.view_of(), p.detector)
                     }
                     bloodspace.core.EXIT_OK
                 },
                 .Duplicates => {
                     let min_size = p.min_size ?? 1u64
                     let limit = p.limit ?? 100u64
-                    let (snap, groups) = bloodspace.app.run_duplicates(paths, p.root.clone(), min_size, limit)?
+                    let (snap, groups) = bloodspace.app.run_duplicates(paths, p.root, min_size, limit)?
                     if p.ndjson {
                         out_text(serialize_ndjson_duplicates(snap, groups.view_of()))
                     } else if p.json {
@@ -304,7 +304,7 @@ pub fn dispatch_core(p: ParsedArgs) -> u8
                     let config_text = text_result.to_str() catch {
                         std.Malformed { .. } => {
                             diags.push(bloodspace.config.ConfigDiagnostic {
-                                location: "config".clone(), reason: "expected UTF-8".clone(), line: 1u64, col: 1u64,
+                                location: "config", reason: "expected UTF-8", line: 1u64, col: 1u64,
                             })
                             ""
                         },
@@ -334,7 +334,7 @@ pub fn dispatch_core(p: ParsedArgs) -> u8
                 .Plan => {
                     let cfg = load_config_for(paths)?
                     let plan = bloodspace.app.create_cleanup_plan(
-                        paths, p.profile, p.target, p.root.clone(), p.tool_probes, cfg,
+                        paths, p.profile, p.target, p.root, p.tool_probes, cfg,
                     )?
                     if machine {
                         out_text("${serialize_plan(plan)}\n")
@@ -406,7 +406,7 @@ pub fn dispatch_core(p: ParsedArgs) -> u8
                     }
                 },
                 .Doctor => {
-                    let report = bloodspace.app.run_doctor(paths)?
+                    let report = bloodspace.app.run_doctor(paths)
                     if machine {
                         out_text("${serialize_doctor(report)}\n")
                     } else if !p.quiet {
@@ -422,7 +422,7 @@ pub fn dispatch_core(p: ParsedArgs) -> u8
 
 pub fn run_cli_headless(args: Vec<str>) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc, bloodspace.platform.linux.LinuxSys } {
-    let parsed = parse_args(args.clone()) catch {
+    let parsed = parse_args(args) catch {
         e => return report_parse_error(args, e),
     }
     dispatch_core(parsed) catch {
@@ -432,34 +432,33 @@ pub fn run_cli_headless(args: Vec<str>) -> u8
 
 pub fn run_cli(args: Vec<str>) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc, bloodspace.platform.linux.LinuxSys, ui.WindowHost } {
-    let parsed = parse_args(args.clone()) catch {
+    let parsed = parse_args(args) catch {
         e => return report_parse_error(args, e),
     }
-    if parsed.command is .Gui {
-        let paths = bloodspace.app.resolve_app_paths(parsed.config.clone()) catch {
+    if !(parsed.command is .Gui) {
+        return run_cli_headless(args)
+    }
+    let paths = bloodspace.app.resolve_app_paths(parsed.config) catch {
+        e => return report_error(parsed, e),
+    }
+    let cfg = load_config_for(paths) catch {
+        e => return report_error(parsed, e),
+    }
+    let data = if parsed.demo {
+        bloodspace.gui.sample_demo_data()
+    } else {
+        bloodspace.app.build_gui_data(paths, cfg) catch {
             e => return report_error(parsed, e),
         }
-        let cfg = load_config_for(paths) catch {
-            e => return report_error(parsed, e),
-        }
-        let data = if parsed.demo {
-            bloodspace.gui.sample_demo_data()
-        } else {
-            bloodspace.app.build_gui_data(paths, cfg) catch {
-                e => return report_error(parsed, e),
-            }
-        }
-        let has_snapshot = data.snapshot is .Some(_)
-        let load_state: bloodspace.gui.AppLoadState = if parsed.demo || has_snapshot { .Ready } else { .Empty }
-        let state = bloodspace.gui.GuiState.from_data(move data, move load_state)
-        let code = bloodspace.gui.run_native_gui(move state)
-        if code == 2u8 {
-            err_line("bloodspace: native window unavailable; the desktop GUI requires wgpu-native v29.")
-            err_line("Install wgpu-native and rebuild with scripts/blood-cc-wgpu.sh or --demo for fixture preview.")
-        }
-        return code
     }
-    dispatch_core(parsed) catch {
-        e => report_error(parsed, e),
+    let has_snapshot = data.snapshot is .Some(_)
+    let load_state: bloodspace.gui.AppLoadState = if parsed.demo || has_snapshot { .Ready } else { .Empty }
+    let state = bloodspace.gui.GuiState.from_data(move data, move load_state)
+    bloodspace.app.drain_gui_actions(paths, mut state, mut cfg)
+    let code = bloodspace.gui.run_native_gui(move state)
+    if code == 2u8 {
+        err_line("bloodspace: native window unavailable; the desktop GUI requires wgpu-native v29.")
+        err_line("Install wgpu-native and rebuild with scripts/blood-cc-wgpu.sh or --demo for fixture preview.")
     }
+    code
 }

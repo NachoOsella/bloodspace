@@ -5,6 +5,10 @@ priv fn bytes_text(bytes: u64, base: bloodspace.core.SizeUnitBase) -> str {
     bloodspace.core.format_bytes(bytes, base)
 }
 
+priv fn emit(text: str) needs { std.sys.Stdio } {
+    let _ = (try std.sys.Stdio.write_out(text)).is_ok()
+}
+
 priv fn pick(locale: bloodspace.i18n.Locale, en: str, es: str) -> str {
     match locale {
         .En => en.clone(),
@@ -31,7 +35,7 @@ pub fn human_scan(locale: bloodspace.i18n.Locale, snap: bloodspace.core.Snapshot
     }
     out.push_str("  elapsed: ${snap.stats.elapsed_ms} ms\n")
     let text = out.to_str() ?? ""
-    std.sys.Stdio.write_out(text) catch { _ => () }
+    emit(text)
 }
 
 pub fn human_status(locale: bloodspace.i18n.Locale, r: bloodspace.app.StatusReport)
@@ -63,7 +67,7 @@ pub fn human_status(locale: bloodspace.i18n.Locale, r: bloodspace.app.StatusRepo
         out.push_byte('\n')
     }
     let text = out.to_str() ?? ""
-    std.sys.Stdio.write_out(text) catch { _ => () }
+    emit(text)
 }
 
 pub fn human_top(
@@ -76,7 +80,7 @@ pub fn human_top(
 )
     needs { std.sys.Stdio } {
     let out = std.bytes.Bytes.new()
-    let scope = match root { .Some(r) => r.clone(), .None => "(all)".clone() }
+    let scope = match root { .Some(r) => r.clone(), .None => "(all)" }
     out.push_str(pick(locale, "Top entries for ${scope} from scan ${snapshot.id} (${if use_allocated { "allocated" } else { "logical" }} size)\n", "Elementos más grandes en ${scope} del escaneo ${snapshot.id} (tamaño ${if use_allocated { "asignado" } else { "lógico" }})\n"))
     if items.is_empty() {
         out.push_str(pick(locale, "  no entries matched\n", "  no hay elementos\n"))
@@ -95,7 +99,7 @@ pub fn human_top(
         }
     }
     let text = out.to_str() ?? ""
-    std.sys.Stdio.write_out(text) catch { _ => () }
+    emit(text)
 }
 
 pub fn human_find(
@@ -132,7 +136,7 @@ pub fn human_find(
         .None => {},
     }
     let text = out.to_str() ?? ""
-    std.sys.Stdio.write_out(text) catch { _ => () }
+    emit(text)
 }
 
 pub fn human_duplicates(
@@ -154,7 +158,7 @@ pub fn human_duplicates(
         }
     }
     let text = out.to_str() ?? ""
-    std.sys.Stdio.write_out(text) catch { _ => () }
+    emit(text)
 }
 
 pub fn human_growth(locale: bloodspace.i18n.Locale, report: bloodspace.app.GrowthReport)
@@ -179,7 +183,7 @@ pub fn human_growth(locale: bloodspace.i18n.Locale, report: bloodspace.app.Growt
         out.push_str("  ${bloodspace.core.format_signed_bytes(e.delta_logical_bytes, .Binary)} logical, ${bloodspace.core.format_signed_bytes(e.delta_allocated_bytes, .Binary)} allocated  ${e.path}\n")
     }
     let text = out.to_str() ?? ""
-    std.sys.Stdio.write_out(text) catch { _ => () }
+    emit(text)
 }
 
 pub fn human_rules_list(locale: bloodspace.i18n.Locale, cfg: bloodspace.config.Config)
@@ -192,27 +196,27 @@ pub fn human_rules_list(locale: bloodspace.i18n.Locale, cfg: bloodspace.config.C
         if !rule.description.is_empty() { out.push_str("    ${rule.description}\n") }
     }
     let text = out.to_str() ?? ""
-    std.sys.Stdio.write_out(text) catch { _ => () }
+    emit(text)
 }
 
 pub fn human_rule_explain(locale: bloodspace.i18n.Locale, rule: bloodspace.config.RuleConfig, explanation: str)
     needs { std.sys.Stdio } {
     let _ = locale
-    std.sys.Stdio.write_out(explanation) catch { _ => () }
-    if explanation.len() == 0u64 { std.sys.Stdio.write_out("rule: ${rule.id}\n") catch { _ => () } }
+    emit(explanation)
+    if explanation.len() == 0u64 { emit("rule: ${rule.id}\n") }
 }
 
 pub fn human_config_show(locale: bloodspace.i18n.Locale, cfg: bloodspace.config.Config)
     needs { std.sys.Stdio } {
     let _ = locale
     let text = bloodspace.config.render_config_toml(cfg)
-    std.sys.Stdio.write_out(text) catch { _ => () }
+    emit(text)
 }
 
 pub fn human_config_validate(locale: bloodspace.i18n.Locale, diagnostics: [bloodspace.config.ConfigDiagnostic])
     needs { std.sys.Stdio } {
     if diagnostics.is_empty() {
-        std.sys.Stdio.write_out(pick(locale, "Configuration is valid.\n", "La configuración es válida.\n")) catch { _ => () }
+        emit(pick(locale, "Configuration is valid.\n", "La configuración es válida.\n"))
         return
     }
     let out = std.bytes.Bytes.new()
@@ -221,7 +225,7 @@ pub fn human_config_validate(locale: bloodspace.i18n.Locale, diagnostics: [blood
         out.push_str("  ${d.location} (${d.line}:${d.col}): ${d.reason}\n")
     }
     let text = out.to_str() ?? ""
-    std.sys.Stdio.write_out(text) catch { _ => () }
+    emit(text)
 }
 
 pub fn human_plan(locale: bloodspace.i18n.Locale, plan: bloodspace.core.CleanupPlan, inspect: bool)
@@ -266,7 +270,7 @@ pub fn human_plan(locale: bloodspace.i18n.Locale, plan: bloodspace.core.CleanupP
         out.push_str("  apply requires a fresh interactive authorization bound to this digest.\n")
     }
     let text = out.to_str() ?? ""
-    std.sys.Stdio.write_out(text) catch { _ => () }
+    emit(text)
 }
 
 pub fn human_authorize(locale: bloodspace.i18n.Locale, plan_id: str, token: bloodspace.core.AuthToken)
@@ -280,7 +284,7 @@ pub fn human_authorize(locale: bloodspace.i18n.Locale, plan_id: str, token: bloo
     out.push_str("  expires: ${std.time.format_rfc3339(std.time.Timestamp { ns: token.expires_at_ns })}\n")
     out.push_str("  one authorization applies only to this exact digest.\n")
     let text = out.to_str() ?? ""
-    std.sys.Stdio.write_out(text) catch { _ => () }
+    emit(text)
 }
 
 pub fn human_apply(locale: bloodspace.i18n.Locale, op: bloodspace.core.OperationRecord)
@@ -309,7 +313,7 @@ pub fn human_apply(locale: bloodspace.i18n.Locale, op: bloodspace.core.Operation
         out.push_byte('\n')
     }
     let text = out.to_str() ?? ""
-    std.sys.Stdio.write_out(text) catch { _ => () }
+    emit(text)
 }
 
 pub fn human_history(locale: bloodspace.i18n.Locale, ops: [bloodspace.core.OperationRecord])
@@ -328,7 +332,7 @@ pub fn human_history(locale: bloodspace.i18n.Locale, ops: [bloodspace.core.Opera
         out.push_str("    items: ${op.items_succeeded} succeeded, ${op.items_skipped} skipped, ${op.items_failed} failed\n")
     }
     let text = out.to_str() ?? ""
-    std.sys.Stdio.write_out(text) catch { _ => () }
+    emit(text)
 }
 
 pub fn human_undo(locale: bloodspace.i18n.Locale, result: bloodspace.core.UndoResult)
@@ -345,7 +349,7 @@ pub fn human_undo(locale: bloodspace.i18n.Locale, result: bloodspace.core.UndoRe
         out.push_byte('\n')
     }
     let text = out.to_str() ?? ""
-    std.sys.Stdio.write_out(text) catch { _ => () }
+    emit(text)
 }
 
 pub fn human_doctor(locale: bloodspace.i18n.Locale, report: bloodspace.app.DoctorReport)
@@ -365,7 +369,7 @@ pub fn human_doctor(locale: bloodspace.i18n.Locale, report: bloodspace.app.Docto
         out.push_str("  [${marker}] ${c.id}: ${c.detail}\n")
     }
     let text = out.to_str() ?? ""
-    std.sys.Stdio.write_out(text) catch { _ => () }
+    emit(text)
 }
 
 pub fn human_revoke(locale: bloodspace.i18n.Locale, token_id: str)
@@ -373,7 +377,7 @@ pub fn human_revoke(locale: bloodspace.i18n.Locale, token_id: str)
     let out = std.bytes.Bytes.new()
     out.push_str(pick(locale, "Revoked authorization ${token_id}\n", "Autorización ${token_id} revocada\n"))
     let text = out.to_str() ?? ""
-    std.sys.Stdio.write_out(text) catch { _ => () }
+    emit(text)
 }
 
 pub fn help_text() -> str {
@@ -445,7 +449,7 @@ Safety:
 Exit codes:
   0 success, 1 operational failure, 2 invalid input/config, 3 partial result,
   4 stale or blocked plan, 5 authorization required, 130 interrupted.
-""".clone()
+"""
 }
 
 pub fn docs_text() -> str {
@@ -483,7 +487,7 @@ Cleanup workflow:
 Units:
   Decimal: KB=1000, MB=1000^2, GB=1000^3, TB=1000^4
   Binary:  KiB=1024, MiB=1024^2, GiB=1024^3, TiB=1024^4
-""".clone()
+"""
 }
 
 pub fn docs_agents_text() -> str {
@@ -508,7 +512,7 @@ Rules for agents:
   - Use --json for machine-readable payloads and read diagnostics from stderr.
   - Never invent a plan digest, token, or restore guarantee.
   - Prefer inspection first: doctor, status, scan, top, find, duplicates, growth.
-""".clone()
+"""
 }
 
 pub fn completions_bash() -> str {
@@ -535,7 +539,7 @@ _bloodspace() {
   fi
 }
 complete -F _bloodspace bloodspace
-""".clone()
+"""
 }
 
 pub fn completions_zsh() -> str {
@@ -596,7 +600,7 @@ _bloodspace() {
   esac
 }
 _bloodspace "$$@"
-""".clone()
+"""
 }
 
 pub fn completions_fish() -> str {
@@ -646,5 +650,5 @@ complete -c bloodspace -l demo -d "Demo GUI data"
 complete -c bloodspace -l locale -r -a "en es" -d "Locale"
 complete -c bloodspace -l help -d "Help"
 complete -c bloodspace -l version -d "Version"
-""".clone()
+"""
 }
