@@ -1,0 +1,299 @@
+/// The original icon set.
+///
+/// Every icon is drawn on a 16-unit square with a 2-unit safe margin, one 1.5-unit round-capped
+/// stroke and one ink, so all of them carry the same weight and sit on the same center line as the
+/// label beside them. Nothing here is copied from a third-party set.
+namespace bloodspace.gui
+
+@derive(Copy, Eq, Show)
+pub enum Icon {
+    // Screens
+    Overview, Explorer, Cleanup, Duplicates, History, Settings,
+    // Objects
+    Folder, File, Lock, Trash, Shield, Shared,
+    // States
+    Info, Alert, Check, Cross, More,
+    // Actions
+    Search, Refresh, Copy, Open, Panel, Plus, Minus, Contrast, Globe, Measure, Units, Motion, Keyboard,
+    // Direction
+    ChevronRight, ChevronLeft, ChevronDown, ChevronUp, ArrowUp, ArrowDown,
+    ArrowLeft, ArrowRight, Return,
+}
+
+/// Every icon, for the tests that check each one stays inside its canvas budget.
+pub const ICONS: [Icon; 39] = [
+    .Overview, .Explorer, .Cleanup, .Duplicates, .History, .Settings,
+    .Folder, .File, .Lock, .Trash, .Shield, .Shared,
+    .Info, .Alert, .Check, .Cross, .More,
+    .Search, .Refresh, .Copy, .Open, .Panel, .Plus, .Minus, .Contrast, .Globe, .Measure, .Units, .Motion, .Keyboard,
+    .ChevronRight, .ChevronLeft, .ChevronDown, .ChevronUp, .ArrowUp, .ArrowDown,
+    .ArrowLeft, .ArrowRight, .Return,
+]
+
+priv const PI: f32 = 3.1415927
+priv const TAU: f32 = 6.2831855
+
+/// Stroke in icon units.
+priv const STROKE: f32 = 1.5
+
+priv struct Pen {
+    k: f32
+    st: ui.canvas.StrokeStyle
+}
+
+priv fn seg(mut c: ui.canvas.Ctx, pen: Pen, x0: f32, y0: f32, x1: f32, y1: f32) {
+    c.line(ui.canvas.Pt.new(x0 * pen.k, y0 * pen.k), ui.canvas.Pt.new(x1 * pen.k, y1 * pen.k), pen.st)
+}
+
+priv fn bend(mut c: ui.canvas.Ctx, pen: Pen, x0: f32, y0: f32, cx: f32, cy: f32, x1: f32, y1: f32) {
+    c.quad_bezier(ui.canvas.Pt.new(x0 * pen.k, y0 * pen.k), ui.canvas.Pt.new(cx * pen.k, cy * pen.k), ui.canvas.Pt.new(x1 * pen.k, y1 * pen.k), pen.st)
+}
+
+priv fn ring(mut c: ui.canvas.Ctx, pen: Pen, x: f32, y: f32, r: f32, a0: f32, a1: f32) {
+    c.arc(ui.canvas.Pt.new(x * pen.k, y * pen.k), r * pen.k, a0, a1, pen.st)
+}
+
+/// A point the width of the stroke.
+priv fn dot(mut c: ui.canvas.Ctx, pen: Pen, x: f32, y: f32) {
+    seg(mut c, pen, x, y, x + 0.01, y)
+}
+
+/// A rectangle with quarter-circle corners.
+priv fn frame(mut c: ui.canvas.Ctx, pen: Pen, x: f32, y: f32, w: f32, h: f32, r: f32) {
+    seg(mut c, pen, x + r, y, x + w - r, y)
+    seg(mut c, pen, x + w, y + r, x + w, y + h - r)
+    seg(mut c, pen, x + w - r, y + h, x + r, y + h)
+    seg(mut c, pen, x, y + h - r, x, y + r)
+    ring(mut c, pen, x + r, y + r, r, PI, PI * 1.5)
+    ring(mut c, pen, x + w - r, y + r, r, PI * 1.5, TAU)
+    ring(mut c, pen, x + w - r, y + h - r, r, 0.0, PI * 0.5)
+    ring(mut c, pen, x + r, y + h - r, r, PI * 0.5, PI)
+}
+
+priv fn paint_icon(mut c: ui.canvas.Ctx, icon: Icon, size: f32, color: ui.Color) {
+    let k = size / 16.0
+    let pen = Pen {
+        k,
+        // Below 14 pt a strictly scaled stroke would thin out next to 13 pt text.
+        st: ui.canvas.StrokeStyle { width: std.num.max<f32>(STROKE * k, 1.25), ink: color, caps: ui.CAP_ROUND, ..ui.canvas.StrokeStyle {} },
+    }
+    match icon {
+        .Overview => {
+            ring(mut c, pen, 8.0, 8.0, 5.75, 0.0, TAU)
+            ring(mut c, pen, 8.0, 8.0, 1.5, 0.0, TAU)
+        }
+        .Explorer => {
+            frame(mut c, pen, 2.25, 2.75, 11.5, 10.5, 2.0)
+            seg(mut c, pen, 6.0, 2.75, 6.0, 13.25)
+            seg(mut c, pen, 10.0, 2.75, 10.0, 13.25)
+        }
+        // A brush mid-sweep: handle, collar, head.
+        .Cleanup => {
+            seg(mut c, pen, 13.25, 2.75, 9.0, 7.0)
+            seg(mut c, pen, 6.75, 5.5, 10.5, 9.25)
+            seg(mut c, pen, 6.75, 5.5, 2.5, 8.75)
+            seg(mut c, pen, 10.5, 9.25, 7.25, 13.5)
+            seg(mut c, pen, 2.5, 8.75, 7.25, 13.5)
+        }
+        .Duplicates => {
+            seg(mut c, pen, 8.0, 2.5, 13.75, 5.75)
+            seg(mut c, pen, 13.75, 5.75, 8.0, 9.0)
+            seg(mut c, pen, 8.0, 9.0, 2.25, 5.75)
+            seg(mut c, pen, 2.25, 5.75, 8.0, 2.5)
+            seg(mut c, pen, 2.25, 9.75, 8.0, 13.0)
+            seg(mut c, pen, 8.0, 13.0, 13.75, 9.75)
+        }
+        .History => {
+            ring(mut c, pen, 8.0, 8.0, 5.75, 0.0, TAU)
+            seg(mut c, pen, 8.0, 4.75, 8.0, 8.0)
+            seg(mut c, pen, 8.0, 8.0, 10.25, 9.5)
+        }
+        .Settings => {
+            seg(mut c, pen, 2.25, 5.0, 8.25, 5.0)
+            ring(mut c, pen, 10.25, 5.0, 1.75, 0.0, TAU)
+            seg(mut c, pen, 12.25, 5.0, 13.75, 5.0)
+            seg(mut c, pen, 2.25, 11.0, 3.75, 11.0)
+            ring(mut c, pen, 5.75, 11.0, 1.75, 0.0, TAU)
+            seg(mut c, pen, 7.75, 11.0, 13.75, 11.0)
+        }
+        .Folder => {
+            seg(mut c, pen, 2.25, 3.75, 6.25, 3.75)
+            seg(mut c, pen, 6.25, 3.75, 7.75, 5.5)
+            seg(mut c, pen, 7.75, 5.5, 13.75, 5.5)
+            seg(mut c, pen, 13.75, 5.5, 13.75, 12.75)
+            seg(mut c, pen, 13.75, 12.75, 2.25, 12.75)
+            seg(mut c, pen, 2.25, 12.75, 2.25, 3.75)
+        }
+        .File => {
+            seg(mut c, pen, 3.75, 2.25, 9.25, 2.25)
+            seg(mut c, pen, 9.25, 2.25, 12.25, 5.25)
+            seg(mut c, pen, 12.25, 5.25, 12.25, 13.75)
+            seg(mut c, pen, 12.25, 13.75, 3.75, 13.75)
+            seg(mut c, pen, 3.75, 13.75, 3.75, 2.25)
+        }
+        .Lock => {
+            seg(mut c, pen, 3.25, 7.25, 12.75, 7.25)
+            seg(mut c, pen, 12.75, 7.25, 12.75, 13.5)
+            seg(mut c, pen, 12.75, 13.5, 3.25, 13.5)
+            seg(mut c, pen, 3.25, 13.5, 3.25, 7.25)
+            ring(mut c, pen, 8.0, 5.25, 2.75, PI, TAU)
+            seg(mut c, pen, 5.25, 5.25, 5.25, 7.25)
+            seg(mut c, pen, 10.75, 5.25, 10.75, 7.25)
+        }
+        .Trash => {
+            seg(mut c, pen, 2.5, 4.25, 13.5, 4.25)
+            seg(mut c, pen, 6.25, 2.25, 9.75, 2.25)
+            seg(mut c, pen, 4.0, 4.25, 4.75, 13.5)
+            seg(mut c, pen, 12.0, 4.25, 11.25, 13.5)
+            seg(mut c, pen, 4.75, 13.5, 11.25, 13.5)
+        }
+        .Shield => {
+            seg(mut c, pen, 8.0, 2.25, 13.0, 4.0)
+            seg(mut c, pen, 8.0, 2.25, 3.0, 4.0)
+            bend(mut c, pen, 13.0, 4.0, 13.5, 11.0, 8.0, 13.75)
+            bend(mut c, pen, 3.0, 4.0, 2.5, 11.0, 8.0, 13.75)
+        }
+        // Two sets that overlap: some of these bytes belong to more than one place.
+        .Shared => {
+            ring(mut c, pen, 5.75, 8.0, 3.5, 0.0, TAU)
+            ring(mut c, pen, 10.25, 8.0, 3.5, 0.0, TAU)
+        }
+        .Info => {
+            ring(mut c, pen, 8.0, 8.0, 5.75, 0.0, TAU)
+            seg(mut c, pen, 8.0, 7.5, 8.0, 11.0)
+            dot(mut c, pen, 8.0, 5.0)
+        }
+        .Alert => {
+            seg(mut c, pen, 8.0, 2.5, 14.0, 13.0)
+            seg(mut c, pen, 14.0, 13.0, 2.0, 13.0)
+            seg(mut c, pen, 2.0, 13.0, 8.0, 2.5)
+            seg(mut c, pen, 8.0, 6.75, 8.0, 9.0)
+            dot(mut c, pen, 8.0, 11.0)
+        }
+        .Check => {
+            seg(mut c, pen, 3.0, 8.5, 6.5, 12.0)
+            seg(mut c, pen, 6.5, 12.0, 13.0, 4.5)
+        }
+        .Cross => {
+            seg(mut c, pen, 4.0, 4.0, 12.0, 12.0)
+            seg(mut c, pen, 12.0, 4.0, 4.0, 12.0)
+        }
+        .More => {
+            dot(mut c, pen, 3.5, 8.0)
+            dot(mut c, pen, 8.0, 8.0)
+            dot(mut c, pen, 12.5, 8.0)
+        }
+        .Search => {
+            ring(mut c, pen, 7.0, 7.0, 4.5, 0.0, TAU)
+            seg(mut c, pen, 10.25, 10.25, 13.5, 13.5)
+        }
+        .Refresh => {
+            ring(mut c, pen, 8.0, 8.0, 5.5, PI * 0.15, PI * 1.75)
+            seg(mut c, pen, 12.25, 4.25, 12.25, 1.75)
+            seg(mut c, pen, 12.25, 4.25, 9.75, 4.25)
+        }
+        .Copy => {
+            frame(mut c, pen, 5.75, 5.75, 8.0, 8.0, 1.75)
+            seg(mut c, pen, 10.25, 2.25, 4.0, 2.25)
+            ring(mut c, pen, 4.0, 4.0, 1.75, PI, PI * 1.5)
+            seg(mut c, pen, 2.25, 4.0, 2.25, 10.25)
+        }
+        .Open => {
+            seg(mut c, pen, 3.5, 12.5, 12.25, 3.75)
+            seg(mut c, pen, 6.0, 3.5, 12.5, 3.5)
+            seg(mut c, pen, 12.5, 3.5, 12.5, 10.0)
+        }
+        .Panel => {
+            frame(mut c, pen, 2.25, 2.75, 11.5, 10.5, 2.0)
+            seg(mut c, pen, 9.75, 2.75, 9.75, 13.25)
+        }
+        .Plus => {
+            seg(mut c, pen, 3.25, 8.0, 12.75, 8.0)
+            seg(mut c, pen, 8.0, 3.25, 8.0, 12.75)
+        }
+        .Minus => seg(mut c, pen, 3.25, 8.0, 12.75, 8.0),
+        .Contrast => {
+            ring(mut c, pen, 8.0, 8.0, 5.75, 0.0, TAU)
+            ring(mut c, pen, 8.0, 8.0, 3.0, PI * -0.5, PI * 0.5)
+            seg(mut c, pen, 8.0, 2.25, 8.0, 13.75)
+        }
+        .Globe => {
+            ring(mut c, pen, 8.0, 8.0, 5.75, 0.0, TAU)
+            seg(mut c, pen, 2.25, 8.0, 13.75, 8.0)
+            bend(mut c, pen, 8.0, 2.25, 3.5, 8.0, 8.0, 13.75)
+            bend(mut c, pen, 8.0, 2.25, 12.5, 8.0, 8.0, 13.75)
+        }
+        .Measure => {
+            seg(mut c, pen, 2.5, 4.0, 13.5, 4.0)
+            seg(mut c, pen, 2.5, 8.0, 10.0, 8.0)
+            seg(mut c, pen, 2.5, 12.0, 6.5, 12.0)
+        }
+        .Units => {
+            seg(mut c, pen, 6.5, 2.5, 5.0, 13.5)
+            seg(mut c, pen, 11.0, 2.5, 9.5, 13.5)
+            seg(mut c, pen, 2.75, 6.0, 13.5, 6.0)
+            seg(mut c, pen, 2.5, 10.0, 13.25, 10.0)
+        }
+        .Motion => {
+            seg(mut c, pen, 2.25, 5.0, 5.25, 5.0)
+            seg(mut c, pen, 2.25, 11.0, 5.25, 11.0)
+            seg(mut c, pen, 1.75, 8.0, 4.25, 8.0)
+            ring(mut c, pen, 10.25, 8.0, 3.5, 0.0, TAU)
+        }
+        .Keyboard => {
+            frame(mut c, pen, 1.75, 3.75, 12.5, 8.5, 2.0)
+            dot(mut c, pen, 5.0, 6.75)
+            dot(mut c, pen, 8.0, 6.75)
+            dot(mut c, pen, 11.0, 6.75)
+            seg(mut c, pen, 6.0, 9.5, 10.0, 9.5)
+        }
+        .ChevronRight => {
+            seg(mut c, pen, 6.25, 4.25, 10.0, 8.0)
+            seg(mut c, pen, 10.0, 8.0, 6.25, 11.75)
+        }
+        .ChevronLeft => {
+            seg(mut c, pen, 9.75, 4.25, 6.0, 8.0)
+            seg(mut c, pen, 6.0, 8.0, 9.75, 11.75)
+        }
+        .ChevronDown => {
+            seg(mut c, pen, 4.25, 6.25, 8.0, 10.0)
+            seg(mut c, pen, 8.0, 10.0, 11.75, 6.25)
+        }
+        .ChevronUp => {
+            seg(mut c, pen, 4.25, 9.75, 8.0, 6.0)
+            seg(mut c, pen, 8.0, 6.0, 11.75, 9.75)
+        }
+        .ArrowUp => {
+            seg(mut c, pen, 8.0, 3.25, 8.0, 12.75)
+            seg(mut c, pen, 4.25, 7.0, 8.0, 3.25)
+            seg(mut c, pen, 8.0, 3.25, 11.75, 7.0)
+        }
+        .ArrowDown => {
+            seg(mut c, pen, 8.0, 3.25, 8.0, 12.75)
+            seg(mut c, pen, 4.25, 9.0, 8.0, 12.75)
+            seg(mut c, pen, 8.0, 12.75, 11.75, 9.0)
+        }
+        .ArrowLeft => {
+            seg(mut c, pen, 3.25, 8.0, 12.75, 8.0)
+            seg(mut c, pen, 7.0, 4.25, 3.25, 8.0)
+            seg(mut c, pen, 3.25, 8.0, 7.0, 11.75)
+        }
+        .ArrowRight => {
+            seg(mut c, pen, 3.25, 8.0, 12.75, 8.0)
+            seg(mut c, pen, 9.0, 4.25, 12.75, 8.0)
+            seg(mut c, pen, 12.75, 8.0, 9.0, 11.75)
+        }
+        .Return => {
+            seg(mut c, pen, 12.75, 3.75, 12.75, 9.0)
+            seg(mut c, pen, 12.75, 9.0, 3.25, 9.0)
+            seg(mut c, pen, 6.25, 6.0, 3.25, 9.0)
+            seg(mut c, pen, 3.25, 9.0, 6.25, 12.0)
+        }
+    }
+}
+
+/// An ornamental icon in a fixed square: the control or label next to it carries the accessible name.
+pub fn draw_icon<Msg>(mut v: ui.View<Msg>, key: str, icon: Icon, size: f32, color: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }) { mut c => paint_icon(mut c, icon, size, color) }
+    v.decorative()
+}

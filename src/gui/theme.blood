@@ -1,9 +1,9 @@
-/// Semantic design tokens for the desktop GUI: one spacing scale, one type scale, and one
-/// palette shape shared by the light and dark themes.
+/// Semantic design tokens for the desktop GUI: one spacing grid, one type scale, one radius ladder
+/// and one palette shape shared by the dark and light themes. See docs/UI_DESIGN_SYSTEM.md.
 ///
-/// Colors are named for their job, never for their hue, and warning, danger and protected stay
-/// independent of the accent so a selected row can never be mistaken for a risky one. Risk and
-/// category are always paired with a drawn symbol and a word (see `risk_symbol`).
+/// Colors are named for their job, never for their hue. Surfaces are a luminance ladder: the lighter
+/// a dark surface, the closer it is to the reader. Chroma is reserved for one accent, for the 6 pt
+/// identity dots and treemap tints, and for risk, which is always paired with a symbol and a word.
 namespace bloodspace.gui
 
 /// Appearance preference stored in `UiConfig.theme`.
@@ -32,136 +32,222 @@ pub fn ThemeMode.from_code(code: str) -> ThemeMode {
     }
 }
 
-/// Spacing scale in logical points. Every gap, inset and gutter in the GUI uses one of these.
+// Spacing. Every gap, inset and gutter in the GUI is one of these.
+
+pub const SP_2: f32 = 2.0
 pub const SP_4: f32 = 4.0
 pub const SP_8: f32 = 8.0
 pub const SP_12: f32 = 12.0
 pub const SP_16: f32 = 16.0
+pub const SP_20: f32 = 20.0
 pub const SP_24: f32 = 24.0
 pub const SP_32: f32 = 32.0
 pub const SP_48: f32 = 48.0
 
-/// Corner radii: small controls and tiles, then panels.
-pub const RADIUS_TILE: f32 = 4.0
-pub const RADIUS_CONTROL: f32 = 6.0
-pub const RADIUS_PANEL: f32 = 10.0
+// Radii. A nested corner is the outer radius less the padding between them.
 
-/// Control and list-row heights.
-pub const CONTROL_H: f32 = 32.0
-pub const ROW_H: f32 = 32.0
+/// Keycaps, checkboxes, bars and treemap tiles.
+pub const RADIUS_CAP: f32 = 4.0
+/// Rows, buttons and fields.
+pub const RADIUS_ROW: f32 = 6.0
+/// The workspace pane and the floating selection bar: a row (6) inset by 4.
+pub const RADIUS_PANE: f32 = 10.0
+/// Floating sheets: a row (6) inset by 6.
+pub const RADIUS_SHEET: f32 = 12.0
 
-/// Number of treemap category colors.
+// Fixed geometry of the window.
+
+/// At or below this width the rail becomes a top bar and the inspector a sheet.
+pub const COMPACT_MAX_W: f32 = 1120.0
+pub const RAIL_W: f32 = 216.0
+pub const TOPBAR_H: f32 = 48.0
+/// Space between the workspace pane and the window edge.
+pub const PANE_GAP: f32 = 8.0
+pub const HEADER_H: f32 = 44.0
+pub const BANNER_H: f32 = 36.0
+pub const INSPECTOR_W: f32 = 300.0
+
+// Control and row heights.
+
+pub const CONTROL_H: f32 = 28.0
+/// Navigation, file and column rows.
+pub const ROW_H: f32 = 28.0
+/// Rows that carry a decision, such as a cleanup candidate.
+pub const DECISION_ROW_H: f32 = 40.0
+/// Column headings and group bars.
+pub const HEAD_H: f32 = 32.0
+/// Identity and status dots.
+pub const DOT: f32 = 6.0
+/// Icons beside a label.
+pub const ICON: f32 = 16.0
+
+/// Number of identity colors.
 pub const CATEGORY_COUNT: u64 = 8u64
 
-/// Semantic colors for one appearance.
+/// Semantic colors for one appearance. Every color is opaque except `scrim`: the renderer blends in
+/// linear light, where a 6% white hairline would come out several times too bright.
 @derive(Eq)
 pub struct Palette {
     pub is_dark: bool
-    pub bg_canvas: ui.Color
+    /// The window behind everything, and the navigation rail.
+    pub bg_base: ui.Color
     pub bg_rail: ui.Color
-    pub bg_surface: ui.Color
-    pub bg_elevated: ui.Color
+    /// The elevated workspace pane.
+    pub bg_pane: ui.Color
+    /// Group bars and quiet wells inside the pane.
+    pub bg_well: ui.Color
+    /// Palettes, sheets and floating bars.
+    pub bg_float: ui.Color
     pub bg_hover: ui.Color
     pub bg_selected: ui.Color
     pub text_primary: ui.Color
     pub text_secondary: ui.Color
+    /// The quietest ink that still passes 4.5:1 on every surface above, selection included.
     pub text_muted: ui.Color
-    pub border_subtle: ui.Color
-    pub border_focus: ui.Color
+    /// Icons, chevrons and marks only. Never text.
+    pub faint: ui.Color
+    pub line_subtle: ui.Color
+    pub line: ui.Color
+    pub line_strong: ui.Color
+    /// Focus ring, selection marks and the scan marker.
     pub accent: ui.Color
+    /// Fill of the one primary action, dark enough for `on_accent`.
+    pub accent_fill: ui.Color
     pub on_accent: ui.Color
     pub warning: ui.Color
+    /// Hairlines and marks beside something permanent.
     pub danger: ui.Color
+    /// Danger as text.
+    pub danger_ink: ui.Color
+    /// Fill of the button that deletes for good, dark enough for `on_danger`.
+    pub danger_fill: ui.Color
     pub on_danger: ui.Color
     pub protected: ui.Color
     pub success: ui.Color
-    /// Unfilled part of a capacity or progress track.
+    /// Unfilled part of a bar, and the body of a switch that is off.
     pub track: ui.Color
+    /// Fill of measured quantities that have no identity of their own.
+    pub measure: ui.Color
     /// Modal backdrop, already translucent.
     pub scrim: ui.Color
-    /// Fill of the aggregated "Other" treemap tile.
+    /// The aggregated "Other" tile and anything outside the scan.
     pub tile_other: ui.Color
-    /// Eight treemap fills on one short arc from clay through sage to slate, so a full map reads as
-    /// one material. `text_primary` stays readable on every one of them.
-    pub categories: [ui.Color; 8]
+    /// Treemap fills. Low chroma, near-equal lightness, so size is what the eye compares.
+    pub tints: [ui.Color; 8]
+    /// The same eight identities at dot strength, at least 3:1 on every row state.
+    pub dots: [ui.Color; 8]
 }
 
 priv fn rgb(hex: u32) -> ui.Color {
     ui.Color.from_rgb(hex, 1.0)
 }
 
-/// Alabaster surfaces with graphite ink.
-pub fn Palette.light() -> Palette {
+/// Monochrome graphite. The default.
+pub fn Palette.dark() -> Palette {
     Palette {
-        is_dark: false,
-        bg_canvas: rgb(0xF9F8F6u32),
-        bg_rail: rgb(0xF0EFECu32),
-        bg_surface: rgb(0xF1F0EDu32),
-        bg_elevated: rgb(0xFFFFFFu32),
-        bg_hover: rgb(0xE9E7E3u32),
-        bg_selected: rgb(0xDAE7E9u32),
-        text_primary: rgb(0x1E1D1Bu32),
-        text_secondary: rgb(0x4A4743u32),
-        text_muted: rgb(0x625F59u32),
-        border_subtle: rgb(0xD9D6D0u32),
-        border_focus: rgb(0x2B6774u32),
-        accent: rgb(0x2B6774u32),
+        is_dark: true,
+        bg_base: rgb(0x0B0C0Eu32),
+        bg_rail: rgb(0x0D0E11u32),
+        bg_pane: rgb(0x101114u32),
+        bg_well: rgb(0x14161Au32),
+        bg_float: rgb(0x16181Du32),
+        bg_hover: rgb(0x1A1D24u32),
+        bg_selected: rgb(0x1F232Cu32),
+        text_primary: rgb(0xECEEF2u32),
+        text_secondary: rgb(0x9BA1AEu32),
+        text_muted: rgb(0x868C9Au32),
+        faint: rgb(0x666C7Au32),
+        line_subtle: rgb(0x1E1F22u32),
+        line: rgb(0x2A2B2Eu32),
+        line_strong: rgb(0x3B3C3Fu32),
+        accent: rgb(0x6E7BF2u32),
+        accent_fill: rgb(0x5E6AD2u32),
         on_accent: rgb(0xFFFFFFu32),
-        warning: rgb(0x7D5200u32),
-        danger: rgb(0xA32A2Au32),
+        warning: rgb(0xD9A441u32),
+        danger: rgb(0xE5484Du32),
+        danger_ink: rgb(0xF2757Au32),
+        danger_fill: rgb(0xC8343Au32),
         on_danger: rgb(0xFFFFFFu32),
-        protected: rgb(0x3D4A55u32),
-        success: rgb(0x2C6542u32),
-        track: rgb(0xE4E2DDu32),
-        scrim: ui.Color.from_rgb(0x1F1E1Cu32, 0.36),
-        tile_other: rgb(0xE3E1DCu32),
-        categories: [
-            rgb(0xC0D8DBu32),
-            rgb(0xE4D8C0u32),
-            rgb(0xCBDAC3u32),
-            rgb(0xE8D3C4u32),
-            rgb(0xC8D5DFu32),
-            rgb(0xDBDDC1u32),
-            rgb(0xCFDDD9u32),
-            rgb(0xDAD6CEu32),
+        protected: rgb(0x93A4B8u32),
+        success: rgb(0x4CB782u32),
+        track: rgb(0x23262Du32),
+        measure: rgb(0x7F8698u32),
+        scrim: ui.Color.from_rgb(0x000000u32, 0.56),
+        tile_other: rgb(0x1A1C20u32),
+        tints: [
+            rgb(0x1C2333u32),
+            rgb(0x17282Cu32),
+            rgb(0x1B2A23u32),
+            rgb(0x27291Cu32),
+            rgb(0x2D251Eu32),
+            rgb(0x2C2126u32),
+            rgb(0x262036u32),
+            rgb(0x20262Eu32),
+        ],
+        dots: [
+            rgb(0x7385D6u32),
+            rgb(0x4B9DA9u32),
+            rgb(0x58A67Bu32),
+            rgb(0x9C9B52u32),
+            rgb(0xBE8B5Bu32),
+            rgb(0xC0708Eu32),
+            rgb(0x9680CCu32),
+            rgb(0x7F8B9Cu32),
         ],
     }
 }
 
-/// Graphite surfaces with alabaster ink.
-pub fn Palette.dark() -> Palette {
+/// Cool alabaster with near-black ink.
+pub fn Palette.light() -> Palette {
     Palette {
-        is_dark: true,
-        bg_canvas: rgb(0x1D1C1Bu32),
-        bg_rail: rgb(0x171615u32),
-        bg_surface: rgb(0x252422u32),
-        bg_elevated: rgb(0x2C2B29u32),
-        bg_hover: rgb(0x302F2Cu32),
-        bg_selected: rgb(0x263A3Fu32),
-        text_primary: rgb(0xECEAE6u32),
-        text_secondary: rgb(0xC2BEB7u32),
-        text_muted: rgb(0xA5A199u32),
-        border_subtle: rgb(0x3A3835u32),
-        border_focus: rgb(0x86BAC6u32),
-        accent: rgb(0x86BAC6u32),
-        on_accent: rgb(0x10252Au32),
-        warning: rgb(0xE2B15Bu32),
-        danger: rgb(0xF0928Cu32),
-        on_danger: rgb(0x2E0D0Bu32),
-        protected: rgb(0xB9C4CDu32),
-        success: rgb(0x8AC7A0u32),
-        track: rgb(0x2F2D2Bu32),
-        scrim: ui.Color.from_rgb(0x000000u32, 0.52),
-        tile_other: rgb(0x353330u32),
-        categories: [
-            rgb(0x2B474Eu32),
-            rgb(0x4B4230u32),
-            rgb(0x354639u32),
-            rgb(0x513E33u32),
-            rgb(0x33434Fu32),
-            rgb(0x444731u32),
-            rgb(0x38494Au32),
-            rgb(0x46433Eu32),
+        is_dark: false,
+        bg_base: rgb(0xF4F5F7u32),
+        bg_rail: rgb(0xF8F9FAu32),
+        bg_pane: rgb(0xFFFFFFu32),
+        bg_well: rgb(0xF8F9FAu32),
+        bg_float: rgb(0xFFFFFFu32),
+        bg_hover: rgb(0xF1F3F5u32),
+        bg_selected: rgb(0xE8ECF2u32),
+        text_primary: rgb(0x111318u32),
+        text_secondary: rgb(0x4F5665u32),
+        text_muted: rgb(0x5F6675u32),
+        faint: rgb(0x8A91A0u32),
+        line_subtle: rgb(0xECEDEEu32),
+        line: rgb(0xDDDFE1u32),
+        line_strong: rgb(0xC6C9CEu32),
+        accent: rgb(0x5E6AD2u32),
+        accent_fill: rgb(0x5E6AD2u32),
+        on_accent: rgb(0xFFFFFFu32),
+        warning: rgb(0x8A5A00u32),
+        danger: rgb(0xD13238u32),
+        danger_ink: rgb(0xBE262Bu32),
+        danger_fill: rgb(0xC8343Au32),
+        on_danger: rgb(0xFFFFFFu32),
+        protected: rgb(0x475569u32),
+        success: rgb(0x1C7347u32),
+        track: rgb(0xE6E8ECu32),
+        measure: rgb(0x6B7282u32),
+        scrim: ui.Color.from_rgb(0x111318u32, 0.32),
+        tile_other: rgb(0xEEF0F3u32),
+        tints: [
+            rgb(0xE3E8F7u32),
+            rgb(0xDCEEF1u32),
+            rgb(0xDFF0E5u32),
+            rgb(0xECEFD9u32),
+            rgb(0xF4E8DCu32),
+            rgb(0xF6E3E9u32),
+            rgb(0xEAE4F6u32),
+            rgb(0xE4E9EFu32),
+        ],
+        dots: [
+            rgb(0x4F62B8u32),
+            rgb(0x2B7682u32),
+            rgb(0x37794Fu32),
+            rgb(0x737326u32),
+            rgb(0x935F2Du32),
+            rgb(0xA04A69u32),
+            rgb(0x7058AEu32),
+            rgb(0x596678u32),
         ],
     }
 }
@@ -177,42 +263,38 @@ pub fn Palette.resolve(mode: ThemeMode, system_dark: bool) -> Palette {
     if dark { Palette.dark() } else { Palette.light() }
 }
 
-/// Fill of treemap color slot `slot`, wrapping past the last category.
-pub fn Palette.category(p: Palette, slot: u8) -> ui.Color {
-    p.categories[slot.to_u64() % CATEGORY_COUNT]
+/// Treemap fill of identity `slot`, wrapping past the last one.
+pub fn Palette.tint(p: Palette, slot: u8) -> ui.Color {
+    p.tints[slot.to_u64() % CATEGORY_COUNT]
 }
 
-// Typography. Body is 14 pt and secondary text 13 pt; monospace is for paths and commands.
+/// Dot color of identity `slot`: the same item in a list, a legend or a bar.
+pub fn Palette.dot(p: Palette, slot: u8) -> ui.Color {
+    p.dots[slot.to_u64() % CATEGORY_COUNT]
+}
+
+// Typography. Hierarchy comes from ink before size, and from size before weight.
 
 priv fn font_at(size: f32, face: u8) -> ui.Font {
     ui.Font { size_pt: size, face, explicit_face: true }
 }
 
-pub fn font_body() -> ui.Font { font_at(14.0, ui.FACE_REGULAR) }
-pub fn font_body_strong() -> ui.Font { font_at(14.0, ui.FACE_MEDIUM) }
-pub fn font_heading() -> ui.Font { font_at(16.0, ui.FACE_SEMIBOLD) }
-pub fn font_title() -> ui.Font { font_at(26.0, ui.FACE_SEMIBOLD) }
-pub fn font_caption() -> ui.Font { font_at(13.0, ui.FACE_REGULAR) }
+pub fn font_caption() -> ui.Font { font_at(12.0, ui.FACE_REGULAR) }
+pub fn font_body() -> ui.Font { font_at(13.0, ui.FACE_REGULAR) }
+pub fn font_strong() -> ui.Font { font_at(13.0, ui.FACE_MEDIUM) }
+/// Sentences meant to be read, not scanned.
+pub fn font_prose() -> ui.Font { ui.Font { line_height: 20.0, ..font_at(14.0, ui.FACE_REGULAR) } }
+pub fn font_heading() -> ui.Font { font_at(14.0, ui.FACE_SEMIBOLD) }
+pub fn font_title() -> ui.Font { font_at(24.0, ui.FACE_SEMIBOLD) }
 
-/// Byte and count figures: equal-width digits so columns line up and live counters do not jitter.
-pub fn font_tabular() -> ui.Font {
-    ui.Font { tabular_digits: true, ..font_body() }
+/// `f` with equal-width digits, for every size, count, percentage and date. The pinned release
+/// honors this on Android only; on Linux the columns also rely on right alignment.
+pub fn figures(f: ui.Font) -> ui.Font {
+    ui.Font { tabular_digits: true, ..f }
 }
 
-pub fn font_tabular_strong() -> ui.Font {
-    ui.Font { tabular_digits: true, ..font_body_strong() }
-}
-
-pub fn font_tabular_title() -> ui.Font {
-    ui.Font { tabular_digits: true, ..font_title() }
-}
-
-pub fn font_tabular_caption() -> ui.Font {
-    ui.Font { tabular_digits: true, ..font_caption() }
-}
-
-/// Paths, digests and commands only.
-pub fn font_mono() -> ui.Font { font_at(13.0, ui.FACE_MONO) }
+/// Paths, digests, plan IDs and commands only.
+pub fn font_mono() -> ui.Font { font_at(12.0, ui.FACE_MONO) }
 
 /// A text style: one font, one ink, nothing else.
 pub fn ink(font: ui.Font, color: ui.Color) -> ui.Style {
@@ -222,9 +304,9 @@ pub fn ink(font: ui.Font, color: ui.Color) -> ui.Style {
 // Motion. Springs have no bounce, so nothing overshoots.
 
 /// Hover, focus and selection fills.
-pub const MOTION_QUICK: motion.Spring = motion.Spring { duration: 0.14, bounce: 0.0 }
+pub const MOTION_QUICK: motion.Spring = motion.Spring { duration: 0.12, bounce: 0.0 }
 /// Opening the inspector or a sheet.
-pub const MOTION_PANEL: motion.Spring = motion.Spring { duration: 0.22, bounce: 0.0 }
+pub const MOTION_PANEL: motion.Spring = motion.Spring { duration: 0.20, bounce: 0.0 }
 /// Moving through the folder hierarchy.
 pub const MOTION_ZOOM: motion.Spring = motion.Spring { duration: 0.28, bounce: 0.0 }
 
@@ -244,64 +326,59 @@ pub enum ButtonKind {
     Secondary,
     /// Low-emphasis action that sits inside text or a toolbar.
     Quiet,
-    /// Carries out an authorized cleanup.
+    /// Carries out an authorized cleanup that deletes for good.
     Danger,
 }
 
 pub fn button_style(p: Palette, kind: ButtonKind) -> ui.Style {
     let base = ui.Style {
         pad: ui.Insets.xy(SP_12, SP_4),
-        radius: RADIUS_CONTROL,
-        font: ui.Font { align: .Center, ..font_body_strong() },
+        radius: RADIUS_ROW,
+        font: ui.Font { align: .Center, ..font_strong() },
+        text_trim: .Cap,
         ..ui.Style {}
     }
+    let step = if p.is_dark { ui.Color.from_rgb(0xFFFFFFu32, 1.0) } else { ui.Color.from_rgb(0x000000u32, 1.0) }
     match kind {
         .Primary => ui.Style {
-            bg: .Some(p.accent),
-            hover_bg: .Some(ui.Color.over_srgb(p.accent, p.text_primary, 0.12)),
-            pressed_bg: .Some(ui.Color.over_srgb(p.accent, p.text_primary, 0.18)),
+            bg: .Some(p.accent_fill),
+            hover_bg: .Some(ui.Color.over_srgb(p.accent_fill, ui.Color.from_rgb(0x000000u32, 1.0), 0.10)),
+            pressed_bg: .Some(ui.Color.over_srgb(p.accent_fill, ui.Color.from_rgb(0x000000u32, 1.0), 0.18)),
             color: .Some(p.on_accent),
             ..base
         },
         .Secondary => ui.Style {
-            bg: .Some(p.track),
-            hover_bg: .Some(ui.Color.over_srgb(p.track, p.text_primary, 0.07)),
-            pressed_bg: .Some(ui.Color.over_srgb(p.track, p.text_primary, 0.12)),
+            bg: .Some(p.bg_float),
+            hover_bg: .Some(ui.Color.over_srgb(p.bg_float, step, 0.05)),
+            pressed_bg: .Some(ui.Color.over_srgb(p.bg_float, step, 0.09)),
+            border_w: 1.0,
+            border: .Some(p.line),
+            hover_border: .Some(p.line_strong),
             color: .Some(p.text_primary),
             ..base
         },
         .Quiet => ui.Style {
             bg: .Some(ui.Color.clear()),
             hover_bg: .Some(p.bg_hover),
-            pressed_bg: .Some(p.bg_hover),
-            color: .Some(p.accent),
+            pressed_bg: .Some(p.bg_selected),
+            color: .Some(p.text_secondary),
+            hover_color: .Some(p.text_primary),
             ..base
         },
         .Danger => ui.Style {
-            bg: .Some(p.danger),
-            hover_bg: .Some(ui.Color.over_srgb(p.danger, p.text_primary, 0.10)),
-            pressed_bg: .Some(ui.Color.over_srgb(p.danger, p.text_primary, 0.16)),
+            bg: .Some(p.danger_fill),
+            hover_bg: .Some(ui.Color.over_srgb(p.danger_fill, ui.Color.from_rgb(0x000000u32, 1.0), 0.10)),
+            pressed_bg: .Some(ui.Color.over_srgb(p.danger_fill, ui.Color.from_rgb(0x000000u32, 1.0), 0.18)),
             color: .Some(p.on_danger),
             ..base
         },
     }
 }
 
-/// A button that cannot be used yet. Its reason is always written next to it.
-pub fn button_disabled_style(p: Palette) -> ui.Style {
-    ui.Style {
-        bg: .Some(p.track),
-        hover_bg: .Some(p.track),
-        pressed_bg: .Some(p.track),
-        color: .Some(p.text_muted),
-        ..button_style(p, .Primary)
-    }
-}
-
 /// A list row. Rows are separated by space; only the pointer and the selection add a fill.
 pub fn row_style(p: Palette, selected: bool, reduced: bool) -> ui.Style {
     ui.Style {
-        radius: RADIUS_CONTROL,
+        radius: RADIUS_ROW,
         bg: .Some(if selected { p.bg_selected } else { ui.Color.clear() }),
         hover_bg: .Some(if selected { p.bg_selected } else { p.bg_hover }),
         pressed_bg: .Some(p.bg_selected),
@@ -313,18 +390,32 @@ pub fn row_style(p: Palette, selected: bool, reduced: bool) -> ui.Style {
 /// A one-line field. The hint shares the text color slot, so an empty field is drawn quieter.
 pub fn field_style(p: Palette, empty: bool) -> ui.Style {
     ui.Style {
-        pad: ui.Insets.xy(SP_12, SP_4),
-        radius: RADIUS_CONTROL,
-        bg: .Some(p.bg_elevated),
-        hover_bg: .Some(p.bg_elevated),
-        pressed_bg: .Some(p.bg_elevated),
+        pad: ui.Insets.xy(10.0, SP_4),
+        radius: RADIUS_ROW,
+        bg: .Some(if p.is_dark { p.bg_well } else { p.bg_pane }),
+        hover_bg: .Some(if p.is_dark { p.bg_well } else { p.bg_pane }),
+        pressed_bg: .Some(if p.is_dark { p.bg_well } else { p.bg_pane }),
         border_w: 1.0,
-        border: .Some(p.border_subtle),
-        hover_border: .Some(p.text_muted),
-        pressed_border: .Some(p.border_focus),
+        border: .Some(p.line),
+        hover_border: .Some(p.line_strong),
+        pressed_border: .Some(p.accent),
         font: font_body(),
         color: .Some(if empty { p.text_muted } else { p.text_primary }),
         caret_ink: .Some(p.accent),
+        ..ui.Style {}
+    }
+}
+
+/// Palettes, sheets and the floating bar: one step up the ladder, one hairline, one soft shadow.
+pub fn float_style(p: Palette, radius: f32) -> ui.Style {
+    ui.Style {
+        radius,
+        bg: .Some(p.bg_float),
+        border_w: 1.0,
+        border: .Some(p.line),
+        shadow_blur: 28.0,
+        shadow_dy: 10.0,
+        shadow_alpha: if p.is_dark { 0.42 } else { 0.16 },
         ..ui.Style {}
     }
 }
@@ -346,7 +437,7 @@ pub fn Palette.tone(p: Palette, t: Tone) -> ui.Color {
         .Accent => p.accent,
         .Success => p.success,
         .Warning => p.warning,
-        .Danger => p.danger,
+        .Danger => p.danger_ink,
         .Protected => p.protected,
     }
 }
@@ -354,7 +445,7 @@ pub fn Palette.tone(p: Palette, t: Tone) -> ui.Color {
 pub fn risk_tone(r: bloodspace.core.RiskLevel) -> Tone {
     match r {
         .Informational => .Neutral,
-        .Review => .Warning,
+        .Review => .Neutral,
         .HighRisk => .Danger,
         .Protected => .Protected,
     }
@@ -364,7 +455,7 @@ pub fn risk_tone(r: bloodspace.core.RiskLevel) -> Tone {
 pub fn risk_symbol(r: bloodspace.core.RiskLevel) -> Icon {
     match r {
         .Informational => .Info,
-        .Review => .Eye,
+        .Review => .Shield,
         .HighRisk => .Alert,
         .Protected => .Lock,
     }

@@ -1,7 +1,7 @@
-/// Cleanup and Duplicates: what could go, why, and what exactly would happen.
+/// Cleanup: what could go, why, and what exactly would happen.
 ///
-/// These screens only collect intent. Nothing here can start a cleanup without the plan review,
-/// and the review can only authorize the one plan whose digest it shows.
+/// This screen only collects intent. Nothing here can start a cleanup without the plan review, and
+/// the review can only authorize the one plan whose digest it shows.
 namespace bloodspace.gui
 
 /// What the current selection adds up to, recounted from the ticked items on every frame.
@@ -31,103 +31,189 @@ pub fn selection_sum(s: GuiState) -> SelectionSum {
 }
 
 pub fn draw_cleanup(s: GuiState, p: Palette, compact: bool, mut v: ui.View<GuiMsg>) {
-    page(mut v, "cleanup", s, compact, 1180.0) { mut v, w =>
-        if s.data.last_operation is .Some(op) { outcome(s, p, w, op, mut v) }
-        if s.data.candidates.is_empty() {
-            para(mut v, "none", g(s.locale, .CandidatesEmpty), ink(font_body(), p.text_secondary))
-            return
-        }
-        let sum = selection_sum(s)
-        v.row("answer", ui.Box { gap: SP_32, align: .Center }) { mut v =>
-            v.col("sum", ui.Box { gap: SP_4 }) { mut v =>
-                para(mut v, "count", selected_text(s.locale, sum.count, sum.selectable, bytes_text(s, sum.bytes)), ink(font_tabular_title(), p.text_primary))
-                v.describe_live_polite()
-                para(mut v, "effect", split_text(s.locale, sum.trash_count, bytes_text(s, sum.trash_bytes), sum.gone_count, bytes_text(s, sum.gone_bytes)), ink(font_tabular(), p.text_secondary))
+    let sum = selection_sum(s)
+    v.col("cleanup", ui.Box { h: .Fill }) { mut v =>
+        page(mut v, "list", s, compact, 1080.0, SP_32, 0.0) { mut v, w =>
+            if s.data.last_operation is .Some(op) { outcome(s, p, w, op, mut v) }
+            if s.data.candidates.is_empty() {
+                para(mut v, "none", g(s.locale, .CandidatesEmpty), ink(font_prose(), p.text_secondary))
+                return
             }
-            btn(mut v, "review", bloodspace.i18n.t(s.locale, .ActionReviewPlan), .Primary, p, .OpenPlanReview)
-        }
-        // One group per detector, in the order the engine reported them.
-        let detectors: Vec<str> = []
-        for c in s.data.candidates { if !has_id(detectors, c.detector) { detectors.push(c.detector.clone()) } }
-        for d in detectors {
-            v.col_bytes(std.bytes.of_str(d), ui.Box { gap: SP_4 }) { mut v =>
-                heading(mut v, "title", detector_text(s.locale, d), p)
-                for c in s.data.candidates { if c.detector == d { candidate_row(s, p, w, c, mut v) } }
+            if sum.selectable > 0u64 {
+                v.row("intro", ui.Box { h: .Fixed { pt: CONTROL_H }, gap: SP_16, align: .Center }) { mut v =>
+                    line(mut v, "note", g(s.locale, .EstimateNote), ink(font_body(), p.text_secondary))
+                    btn(mut v, "all", g(s.locale, .SelectRestorable), .Secondary, p, .SelectRestorable)
+                }
             }
+            candidate_list(s, p, w, mut v)
+        }
+        // Below the list rather than over it, so it never covers the row the keyboard is on.
+        if sum.count > 0u64 { selection_bar(s, p, compact, sum, mut v) }
+    }
+}
+
+/// Row of a candidate inside the Cleanup screen, so keyboard moves can focus it.
+pub fn candidate_row_id(cleanup: ui.Id, d: UiData, id: str) -> Option<ui.Id> {
+    for i in 0u64..d.candidates.len() {
+        if d.candidates[i].id == id { return .Some(cleanup.child("list").child("column").child("rows").index(i).child("line")) }
+    }
+    .None
+}
+
+/// One group per detector, then everything that is left alone, with the reason in plain words.
+priv fn candidate_list(s: GuiState, p: Palette, w: f32, mut v: ui.View<GuiMsg>) {
+    let order = candidate_order(s.data)
+    v.col("rows", ui.Box { gap: SP_2 }) { mut v =>
+        for at in 0u64..order.len() {
+            let c = s.data.candidates[order[at]]
+            let selectable = candidate_selectable(c)
+            let starts = if at == 0u64 { true } else {
+                let before = s.data.candidates[order[at - 1u64]]
+                if selectable { before.detector != c.detector } else { candidate_selectable(before) }
+            }
+            if starts { group_bar(s, p, at, order, at > 0u64, mut v) }
+            v.col_ix(order[at], ui.Box {}) { mut v => candidate_row(s, p, w, c, selectable, mut v) }
         }
     }
 }
 
-/// A box that shows and switches whether an item is part of the next plan.
-priv fn check_box(mut v: ui.View<GuiMsg>, key: str, on: bool, label: str, p: Palette, move msg: GuiMsg) {
-    let st = v.style(ui.Style {
-        radius: SP_4,
-        bg: .Some(if on { p.accent } else { p.bg_elevated }),
-        hover_bg: .Some(if on { ui.Color.over_srgb(p.accent, p.text_primary, 0.12) } else { p.bg_hover }),
-        border_w: 1.5,
-        border: .Some(if on { p.accent } else { p.text_muted }),
-        ..ui.Style {}
-    })
-    v.row(key, ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
-        v.on_click(move msg)
-        v.describe_click_label(label)
-        v.describe(if on { ui.CHECKED } else { 0u8 }, "")
-        if on { draw_icon(mut v, "tick", .Check, 14.0, p.on_accent) } else { v.spacer("empty", .Fixed { pt: 14.0 }, .Fixed { pt: 14.0 }) }
+priv fn group_bar(s: GuiState, p: Palette, at: u64, order: [u64], spaced: bool, mut v: ui.View<GuiMsg>) {
+    let head = s.data.candidates[order[at]]
+    let open = candidate_selectable(head)
+    let picked: u64 = 0u64
+    let total: u64 = 0u64
+    let bytes: u64 = 0u64
+    for i in order[at..order.len()] {
+        let c = s.data.candidates[i]
+        if candidate_selectable(c) != open || (open && c.detector != head.detector) { break }
+        total += 1u64
+        bytes += c.allocated_bytes
+        if open && !has_id(s.excluded_candidate_ids, c.id) { picked += 1u64 }
+    }
+    v.col_at("group", at, ui.Box { pad: ui.Insets { left: 0.0, top: if spaced { SP_16 } else { 0.0 }, right: 0.0, bottom: SP_2 } }) { mut v =>
+        v.row("bar", ui.Box { h: .Fixed { pt: HEAD_H }, gap: SP_12, align: .Center, style: v.style(ui.Style { radius: RADIUS_ROW, bg: .Some(p.bg_well), pad: ui.Insets { left: SP_12, top: 0.0, right: SP_12 + ICON + SP_12, bottom: 0.0 }, ..ui.Style {} }) }) { mut v =>
+            txt(mut v, "title", if open { detector_text(s.locale, head.detector) } else { g(s.locale, .LeftAlone) }, ink(font_strong(), p.text_primary))
+            v.describe_heading()
+            line(mut v, "count", if open { selected_text(s.locale, picked, total) } else { count_text(s.locale, total) }, ink(figures(font_caption()), p.text_muted))
+            if open { txt(mut v, "sum", estimate_text(bytes_text(s, bytes)), ink(figures(font_caption()), p.text_secondary)) }
+        }
     }
 }
 
-priv fn candidate_row(s: GuiState, p: Palette, w: f32, c: bloodspace.core.Candidate, mut v: ui.View<GuiMsg>) {
+/// Wide enough for the longest effect in either language, symbol included.
+pub const EFFECT_W: f32 = 188.0
+priv const EST_W: f32 = 84.0
+/// Where a candidate's text starts: row padding, check and gap.
+priv const CANDIDATE_TEXT_X: f32 = 48.0
+
+priv fn candidate_row(s: GuiState, p: Palette, w: f32, c: bloodspace.core.Candidate, selectable: bool, mut v: ui.View<GuiMsg>) {
     let open = has_id(s.expanded_candidate_ids, c.id)
-    let selectable = candidate_selectable(c)
     let excluded = has_id(s.excluded_candidate_ids, c.id)
+    let here = match s.cleanup_cursor { .Some(id) => id == c.id, .None => false }
     let quiet = excluded || !selectable
-    v.col_bytes(std.bytes.of_str(c.id), ui.Box {}) { mut v =>
-        v.row("line", ui.Box { gap: SP_12, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(0.0, SP_8), ..row_style(p, false, s.reduced_motion) }) }) { mut v =>
-            v.on_click(.ToggleCandidate { id: c.id.clone() })
-            v.describe(if open { ui.EXPANDED } else { 0u8 }, "")
-            if selectable {
-                let label = if excluded { g(s.locale, .IncludeItem) } else { bloodspace.i18n.t(s.locale, .ActionExclude) }
-                check_box(mut v, "include", !excluded, label, p, .ToggleExcluded { id: c.id.clone() })
-            } else {
-                v.row("fixed", ui.Box { w: .Fixed { pt: 20.0 }, justify: .Center, align: .Center }) { mut v =>
-                    draw_icon(mut v, "why", if c.blocked_reason is .Some(_) { .Lock } else { risk_symbol(c.risk) }, 16.0, p.text_muted)
-                }
+    let name_w: f32 = if w >= 1000.0 { 260.0 } else { 220.0 }
+    let place = fit(mut v, short_path(c.path), font_strong(), name_w, true)
+    let why = match c.blocked_reason { .Some(r) => r.clone(), .None => c.reason.clone() }
+    let tail = if selectable { EFFECT_W + EST_W + SP_24 } else { EST_W + SP_12 }
+    let room = w - CANDIDATE_TEXT_X - name_w - SP_12 - tail - SP_12 - ICON - SP_24
+    let shown = fit(mut v, why, font_body(), room, false)
+    v.row("line", ui.Box { h: .Fixed { pt: DECISION_ROW_H }, gap: SP_12, align: .Center, style: v.style(ui.Style { pad: ui.Insets { left: 6.0, top: 0.0, right: SP_12, bottom: 0.0 }, ..row_style(p, here, s.reduced_motion) }) }) { mut v =>
+        v.on_click(.ToggleCandidate { id: c.id.clone() })
+        v.describe(if open { ui.EXPANDED } else { 0u8 }, "")
+        v.on_key(.Enter, ui.Mods {}, .ToggleCandidate { id: c.id.clone() })
+        if selectable {
+            // The box is 16 pt, the target around it 28 pt.
+            v.row("include", ui.Box { w: .Fixed { pt: CONTROL_H }, h: .Fixed { pt: CONTROL_H }, align: .Center, justify: .Center }) { mut v =>
+                v.on_click(.ToggleExcluded { id: c.id.clone() })
+                v.describe_click_label(if excluded { g(s.locale, .IncludeItem) } else { bloodspace.i18n.t(s.locale, .ActionExclude) })
+                v.describe(if excluded { 0u8 } else { ui.CHECKED }, "")
+                check_mark(mut v, "box", !excluded, p)
             }
-            v.col("what", ui.Box { gap: 2.0 }) { mut v =>
-                para(mut v, "reason", c.reason, ink(font_body(), if quiet { p.text_secondary } else { p.text_primary }))
-                if c.blocked_reason is .Some(why) {
-                    para(mut v, "blocked", why, ink(font_caption(), p.protected))
-                } else {
-                    let path = fit(mut v, c.path, font_caption(), w - 396.0, true)
-                    txt(mut v, "path", path, ink(font_caption(), p.text_muted))
-                }
+        } else {
+            v.row("fixed", ui.Box { w: .Fixed { pt: CONTROL_H }, h: .Fixed { pt: CONTROL_H }, align: .Center, justify: .Center }) { mut v =>
+                draw_icon(mut v, "why", if c.blocked_reason is .Some(_) { .Lock } else { risk_symbol(c.risk) }, ICON, p.text_muted)
             }
-            // Shown for unticked items too: the risk matters most before ticking.
-            effect_cell(mut v, s, p, c, 200.0)
-            num_cell(mut v, "bytes", "≈ ${bytes_text(s, c.allocated_bytes)}", 88.0, ink(font_tabular(), if quiet { p.text_muted } else { p.text_primary }))
-            draw_icon(mut v, "open", if open { .ChevronUp } else { .ChevronDown }, 16.0, p.text_muted)
         }
-        if open { candidate_detail(s, p, c, mut v) }
+        cell(mut v, "place", place, name_w, ink(font_strong(), if quiet { p.text_secondary } else { p.text_primary }))
+        line(mut v, "reason", shown, ink(font_body(), p.text_muted))
+        // Shown for unticked items too: what it does matters most before ticking.
+        if selectable { effect_mark(mut v, "effect", s, p, c, EFFECT_W) }
+        num(mut v, "bytes", estimate_text(bytes_text(s, c.allocated_bytes)), EST_W, ink(figures(font_strong()), if quiet { p.text_muted } else { p.text_primary }))
+        draw_icon(mut v, "open", if open { .ChevronUp } else { .ChevronDown }, ICON, p.faint)
+    }
+    if open { candidate_detail(s, p, w, c, shown != why, mut v) }
+}
+
+/// The evidence behind one suggestion: what it costs on the left, what was checked on the right.
+priv fn candidate_detail(s: GuiState, p: Palette, w: f32, c: bloodspace.core.Candidate, cut: bool, mut v: ui.View<GuiMsg>) {
+    let inner = w - CANDIDATE_TEXT_X - SP_24
+    let two = inner >= 720.0 && !c.evidence.is_empty()
+    let half = if two { ((inner - SP_32) * 0.5).floor() } else { inner }
+    v.col("detail", ui.Box { gap: SP_12, pad: ui.Insets { left: CANDIDATE_TEXT_X, top: SP_8, right: SP_24, bottom: SP_20 } }) { mut v =>
+        para(mut v, "path", c.path, ink(font_mono(), p.text_secondary))
+        // The row already says why. Repeat it only when the row had to shorten it.
+        if cut { para(mut v, "why", match c.blocked_reason { .Some(why) => why.clone(), .None => c.reason.clone() }, ink(font_body(), p.text_primary)) }
+        if two {
+            v.row("columns", ui.Box { gap: SP_32, align: .Start }) { mut v =>
+                v.col("costs", ui.Box { w: .Fixed { pt: half }, gap: SP_8 }) { mut v => costs(s, p, c, mut v) }
+                v.col("checks", ui.Box { w: .Fixed { pt: half }, gap: SP_8 }) { mut v => checks(s, p, c, mut v) }
+            }
+        } else {
+            v.col("costs", ui.Box { gap: SP_8 }) { mut v => costs(s, p, c, mut v) }
+            v.col("checks", ui.Box { gap: SP_8 }) { mut v => checks(s, p, c, mut v) }
+        }
+        v.row("copy", ui.Box {}) { mut v => btn(mut v, "path", g(s.locale, .CopyShort), .Secondary, p, .CopyPath { path: c.path.clone() }) }
     }
 }
 
-priv fn candidate_detail(s: GuiState, p: Palette, c: bloodspace.core.Candidate, mut v: ui.View<GuiMsg>) {
-    let lab: f32 = 128.0
-    v.col("detail", ui.Box { gap: SP_8, pad: ui.Insets { left: SP_32, top: SP_4, right: SP_32, bottom: SP_16 } }) { mut v =>
-        fact(mut v, "path", g(s.locale, .Location), c.path, font_mono(), lab, p)
-        if !c.side_effects.is_empty() { fact(mut v, "cost", g(s.locale, .SideEffects), c.side_effects, font_body(), lab, p) }
-        if !c.limitations.is_empty() { fact(mut v, "limits", g(s.locale, .Limitations), c.limitations, font_body(), lab, p) }
-        fact(mut v, "undo", g(s.locale, .Reversibility), reversibility_text(s.locale, c.reversibility), font_body(), lab, p)
-        fact(mut v, "risk", g(s.locale, .RiskLabel), risk_label(s.locale, c.risk), font_body(), lab, p)
-        if c.evidence.len() > 0u64 {
-            let lines = ""
-            for i in 0u64..c.evidence.len() {
-                if i > 0u64 { lines.push("\n") }
-                lines.push("${c.evidence[i].key}: ${c.evidence[i].value}")
-            }
-            fact(mut v, "evidence", g(s.locale, .Evidence), lines, font_body(), lab, p)
+priv fn costs(s: GuiState, p: Palette, c: bloodspace.core.Candidate, mut v: ui.View<GuiMsg>) {
+    let plain = ink(font_body(), p.text_primary)
+    if !c.side_effects.is_empty() { fact(mut v, "cost", g(s.locale, .SideEffects), c.side_effects, plain, 96.0, p) }
+    if !c.limitations.is_empty() { fact(mut v, "limits", g(s.locale, .Limitations), c.limitations, plain, 96.0, p) }
+    fact(mut v, "undo", g(s.locale, .Reversibility), reversibility_text(s.locale, c.reversibility), plain, 96.0, p)
+    fact(mut v, "risk", g(s.locale, .RiskLabel), risk_label(s.locale, c.risk), plain, 96.0, p)
+}
+
+priv fn checks(s: GuiState, p: Palette, c: bloodspace.core.Candidate, mut v: ui.View<GuiMsg>) {
+    if c.evidence.is_empty() { return }
+    eyebrow(mut v, "title", g(s.locale, .Evidence), p)
+    for i in 0u64..c.evidence.len() {
+        v.row_ix(i, ui.Box { gap: SP_8, align: .Start }) { mut v =>
+            v.col("mark", ui.Box { w: .Hug, pad: ui.Insets { left: 0.0, top: SP_2, right: 0.0, bottom: 0.0 } }) { mut v => draw_icon(mut v, "tick", .Check, 14.0, p.faint) }
+            para(mut v, "fact", "${c.evidence[i].key}: ${c.evidence[i].value}", ink(font_body(), p.text_primary))
         }
-        v.row("copy", ui.Box { pad: ui.Insets { left: lab + SP_4, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v => btn(mut v, "path", bloodspace.i18n.t(s.locale, .ActionCopyPath), .Quiet, p, .CopyPath { path: c.path.clone() }) }
+    }
+}
+
+/// The selection in one line. The two estimates stay apart because they are different promises:
+/// what goes to Trash keeps using the disk.
+priv fn selection_bar(s: GuiState, p: Palette, compact: bool, sum: SelectionSum, mut v: ui.View<GuiMsg>) {
+    let room = workspace_width(s, compact, v.vp().w)
+    let w = std.num.min<f32>(room - gutter(compact) * 2.0, 1080.0)
+    let tool = sum.count - sum.trash_count - sum.gone_count
+    v.row("dock", ui.Box { h: .Fixed { pt: 72.0 }, align: .Start, justify: .Center }) { mut v =>
+        v.row("bar", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 56.0 }, gap: SP_24, align: .Center, style: v.style(ui.Style { pad: ui.Insets { left: SP_16, top: 0.0, right: 14.0, bottom: 0.0 }, ..float_style(p, RADIUS_PANE) }) }) { mut v =>
+            txt(mut v, "count", selected_text(s.locale, sum.count, sum.selectable), ink(figures(font_strong()), p.text_primary))
+            v.describe_live_polite()
+            v.rect("split", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: SP_24 }, style: v.style(ui.Style { bg: .Some(p.line), ..ui.Style {} }) })
+            v.decorative()
+            figure(mut v, "trash", bloodspace.i18n.t(s.locale, .MetricEstimatedTrashed), estimate_text(bytes_text(s, sum.trash_bytes)), p.text_primary, p)
+            figure(mut v, "gone", bloodspace.i18n.t(s.locale, .MetricImmediateReclaim), estimate_text(bytes_text(s, sum.gone_bytes)), if sum.gone_count > 0u64 { p.danger_ink } else { p.text_primary }, p)
+            if tool > 0u64 && w >= 1000.0 { figure(mut v, "tool", g(s.locale, .ActTool), estimate_text(bytes_text(s, sum.bytes - sum.trash_bytes - sum.gone_bytes)), p.text_primary, p) }
+            v.space()
+            v.row("acts", ui.Box { w: .Hug, gap: SP_8 }) { mut v =>
+                btn(mut v, "clear", g(s.locale, .ClearSelection), .Quiet, p, .ClearSelection)
+                btn(mut v, "review", bloodspace.i18n.t(s.locale, .ActionReviewPlan), .Primary, p, .OpenPlanReview)
+            }
+        }
+    }
+}
+
+/// A figure under its name.
+priv fn figure(mut v: ui.View<GuiMsg>, key: str, label: str, value: str, color: ui.Color, p: Palette) {
+    v.col(key, ui.Box { w: .Hug, gap: SP_2 }) { mut v =>
+        txt(mut v, "label", label, ink(font_caption(), p.text_muted))
+        txt(mut v, "value", value, ink(figures(font_strong()), color))
     }
 }
 
@@ -149,6 +235,15 @@ pub fn outcome_kind(op: bloodspace.core.OperationRecord) -> OutcomeKind {
     .Success
 }
 
+pub fn outcome_title(op: bloodspace.core.OperationRecord) -> GuiText {
+    match outcome_kind(op) {
+        .Running => .OutcomeRunning,
+        .Success => .OutcomeSuccess,
+        .Partial => .OutcomePartial,
+        .NothingChanged => .OutcomeFailed,
+    }
+}
+
 /// Observed change in available space, or a plain statement that it was not measured.
 pub fn observed_text(s: GuiState, op: bloodspace.core.OperationRecord) -> str {
     match op.observed_freed_delta_bytes {
@@ -157,24 +252,19 @@ pub fn observed_text(s: GuiState, op: bloodspace.core.OperationRecord) -> str {
     }
 }
 
+/// What the last cleanup did. The measured change comes first and apart from what was moved,
+/// because a full Trash frees nothing.
 priv fn outcome(s: GuiState, p: Palette, w: f32, op: bloodspace.core.OperationRecord, mut v: ui.View<GuiMsg>) {
-    let title: GuiText = match outcome_kind(op) {
-        .Running => .OutcomeRunning,
-        .Success => .OutcomeSuccess,
-        .Partial => .OutcomePartial,
-        .NothingChanged => .OutcomeFailed,
-    }
     v.col("outcome", ui.Box { gap: SP_16 }) { mut v =>
         v.col("answer", ui.Box { gap: SP_4 }) { mut v =>
-            para(mut v, "title", g(s.locale, title), ink(font_title(), p.text_primary))
+            para(mut v, "title", g(s.locale, outcome_title(op)), ink(font_title(), p.text_primary))
             v.describe_live_polite()
-            para(mut v, "done", done_text(s.locale, op.items_succeeded, op.items.len()), ink(font_tabular(), p.text_secondary))
+            para(mut v, "done", done_text(s.locale, op.items_succeeded, op.items.len()), ink(figures(font_body()), p.text_secondary))
         }
-        v.col("figures", ui.Box { gap: SP_4 }) { mut v =>
-            let lab: f32 = 176.0
-            fact(mut v, "observed", g(s.locale, .ObservedLabel), observed_text(s, op), font_tabular_strong(), lab, p)
-            if op.trashed_bytes > 0u64 { fact(mut v, "trashed", g(s.locale, .Trashed), bytes_text(s, op.trashed_bytes), font_tabular(), lab, p) }
-            if op.deleted_bytes > 0u64 { fact(mut v, "deleted", g(s.locale, .Deleted), bytes_text(s, op.deleted_bytes), font_tabular(), lab, p) }
+        v.row("figures", ui.Box { gap: SP_48, align: .Start }) { mut v =>
+            figure(mut v, "observed", bloodspace.i18n.t(s.locale, .MetricObservedFreed), observed_text(s, op), p.text_primary, p)
+            if op.trashed_bytes > 0u64 { figure(mut v, "trashed", g(s.locale, .Trashed), bytes_text(s, op.trashed_bytes), p.text_secondary, p) }
+            if op.deleted_bytes > 0u64 { figure(mut v, "deleted", g(s.locale, .Deleted), bytes_text(s, op.deleted_bytes), p.text_secondary, p) }
         }
         para(mut v, "note", g(s.locale, .ObservedNote), ink(font_caption(), p.text_muted))
         journal_items(s, p, w, op, mut v)
@@ -184,29 +274,30 @@ priv fn outcome(s: GuiState, p: Palette, w: f32, op: bloodspace.core.OperationRe
 /// Per-item results. Each row says in words what happened and, for permanent deletions, that there
 /// is no way back.
 pub fn journal_items(s: GuiState, p: Palette, w: f32, op: bloodspace.core.OperationRecord, mut v: ui.View<GuiMsg>) {
-    v.col("items", ui.Box { gap: SP_4 }) { mut v =>
+    v.col("items", ui.Box {}) { mut v =>
         for i in 0u64..op.items.len() {
             let it = op.items[i]
             let color = match it.state {
-                .Failed => p.danger,
+                .Failed => p.danger_ink,
                 .Skipped => p.warning,
-                _ => p.text_primary,
+                _ => p.text_secondary,
             }
             v.row_ix(i, ui.Box { gap: SP_16, align: .Center, pad: ui.Insets.xy(0.0, SP_8) }) { mut v =>
-                v.col("what", ui.Box { gap: 2.0 }) { mut v =>
-                    let path = fit(mut v, it.path, font_body(), w - 232.0, true)
-                    txt(mut v, "path", path, ink(font_body(), p.text_primary))
+                v.col("what", ui.Box { gap: SP_2 }) { mut v =>
+                    let path = fit(mut v, it.path, font_mono(), w - 260.0, true)
+                    txt(mut v, "path", path, ink(font_mono(), p.text_primary))
                     let note = if it.state is .Deleted { g(s.locale, .UndoUnavailable) }
                         else if it.message is .Some(why) { why.clone() }
                         else if item_restorable(it) { g(s.locale, .Restorable) }
                         else { "" }
                     if !note.is_empty() { para(mut v, "note", note, ink(font_caption(), p.text_muted)) }
                 }
-                v.row("state", ui.Box { w: .Fixed { pt: 96.0 }, gap: SP_4, align: .Center }) { mut v =>
-                    if it.state is .Failed | .Skipped { draw_icon(mut v, "mark", .Alert, 14.0, color) }
+                v.row("state", ui.Box { w: .Fixed { pt: 120.0 }, gap: 6.0, align: .Center }) { mut v =>
+                    let mark: Icon = match it.state { .Failed | .Skipped => .Alert, .Trashed => .Trash, .Deleted => .Cross, .Restored => .Check, _ => .Info }
+                    draw_icon(mut v, "mark", mark, 14.0, color)
                     txt(mut v, "word", journal_text(s.locale, it.state), ink(font_body(), color))
                 }
-                num_cell(mut v, "bytes", bytes_text(s, it.allocated_bytes), 88.0, ink(font_tabular(), p.text_primary))
+                num(mut v, "bytes", bytes_text(s, it.allocated_bytes), 88.0, ink(figures(font_strong()), p.text_primary))
             }
         }
     }
@@ -214,24 +305,45 @@ pub fn journal_items(s: GuiState, p: Palette, w: f32, op: bloodspace.core.Operat
 
 // Plan review.
 
+/// Lines a path needs in the review, where paths wrap instead of being shortened.
+priv fn wrapped_lines(mut v: ui.View<GuiMsg>, text: str, w: f32) -> f32 {
+    (v.measure_text(text, font_mono()) / w).ceil()
+}
+
 /// The modal review. The shell draws it above everything else so that its backdrop covers the
 /// whole window and isolates keyboard input. It opens and closes without motion.
 pub fn draw_plan_review(s: GuiState, p: Palette, compact: bool, mut v: ui.View<GuiMsg>) {
     if !s.plan_review_open { return }
     let vp = v.vp()
-    let panel_w = std.num.min<f32>(vp.w - gutter(compact) * 2.0, 720.0)
+    let w = std.num.min<f32>(vp.w - gutter(compact) * 2.0, 760.0)
+    let inner = w - SP_48
     // Close to the height of the plan, so a short one leaves no gap. A longer one scrolls.
-    let rows: u64 = match s.data.plan { .Some(plan) => plan.items.len() * 30u64 + plan.excluded_items.len() * 48u64, .None => 0u64 }
-    let panel_h = std.num.min<f32>(vp.h - SP_48, std.num.min<f32>(400.0 + rows.to_f32(), 760.0))
+    let body: f32 = SP_48 + (if plan_is_ready(s) { 0.0 } else { 72.0 })
+    if s.data.plan is .Some(plan) {
+        let kinds: Vec<u64> = [0u64, 0u64, 0u64]
+        for it in plan.items {
+            body += SP_12 + wrapped_lines(mut v, it.path, inner - 136.0) * 17.0 + (if it.reason.is_empty() { 0.0 } else { 21.0 })
+            kinds[if it.action is .DeletePermanent { 0u64 } else if it.action is .Trash { 1u64 } else { 2u64 }] += 1u64
+        }
+        for n in kinds { if n > 0u64 { body += 80.0 } }
+        if !plan.excluded_items.is_empty() { body += 24.0 + plan.excluded_items.len().to_f32() * 54.0 }
+    }
+    let footer: f32 = if !plan_is_ready(s) { 60.0 } else if plan_needs_code(s) { 128.0 } else { 172.0 }
+    let h = std.num.min<f32>(vp.h - SP_48, 49.0 + body + footer)
     v.stack("plan-review", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, bg: .Some(p.scrim), ..ui.Style {} }) }) { mut v =>
         v.col("center", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
-            let st = v.style(ui.Style { overlay: true, radius: RADIUS_PANEL, bg: .Some(p.bg_canvas), shadow_blur: SP_32, shadow_dy: SP_8, shadow_alpha: 0.24, ..ui.Style {} })
-            v.col("panel", ui.Box { w: .Fixed { pt: panel_w }, h: .Fixed { pt: panel_h }, style: st }) { mut v =>
+            v.col("panel", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: v.style(ui.Style { overlay: true, ..float_style(p, RADIUS_SHEET) }) }) { mut v =>
                 v.describe_dialog()
                 v.key(.Escape, ui.Mods {}, .ClosePlanReview)
-                v.scroll("body", ui.Box { h: .Fill, gap: SP_24, pad: ui.Insets.all(SP_32) }) { mut v => plan_body(s, p, panel_w - SP_32 * 2.0, mut v) }
-                // The one line that is structural: the footer stays put while the plan scrolls.
-                hairline(mut v, "rule", p)
+                v.key(.Enter, ui.Mods { cmd: true }, .ApplyPlan)
+                v.row("top", ui.Box { h: .Fixed { pt: 48.0 }, gap: SP_12, align: .Center, pad: ui.Insets { left: SP_24, top: 0.0, right: 10.0, bottom: 0.0 } }) { mut v =>
+                    heading(mut v, "title", g(s.locale, .PlanTitle), p)
+                    if s.data.plan is .Some(plan) { txt(mut v, "id", plan.plan_id, ink(font_mono(), p.text_muted)) }
+                    icon_btn(mut v, "close", .Cross, g(s.locale, .Close), false, p, .ClosePlanReview)
+                }
+                hairline(mut v, "top-rule", p.line_subtle)
+                v.scroll("body", ui.Box { h: .Fill, gap: SP_24, pad: ui.Insets.all(SP_24) }) { mut v => plan_body(s, p, inner, mut v) }
+                hairline(mut v, "rule", p.line)
                 plan_footer(s, p, mut v)
             }
         }
@@ -239,8 +351,6 @@ pub fn draw_plan_review(s: GuiState, p: Palette, compact: bool, mut v: ui.View<G
 }
 
 priv fn plan_body(s: GuiState, p: Palette, w: f32, mut v: ui.View<GuiMsg>) {
-    para(mut v, "title", g(s.locale, .PlanTitle), ink(font_title(), p.text_primary))
-    v.describe_heading()
     match plan_gate(s) {
         .Missing => notice(mut v, "gate", .Neutral, g(s.locale, .PlanBuilding), g(s.locale, .PlanBuildingBody), p),
         .Stale => notice(mut v, "gate", .Danger, g(s.locale, .PlanStale), g(s.locale, .PlanStaleBody), p),
@@ -254,6 +364,7 @@ priv fn plan_body(s: GuiState, p: Palette, w: f32, mut v: ui.View<GuiMsg>) {
     }
     let .Some(plan) = s.data.plan else { return }
     // Grouped by what happens, so each effect is stated once, next to everything it applies to.
+    // What cannot be undone always comes first.
     let gone: Vec<bloodspace.core.PlanItem> = []
     let trash: Vec<bloodspace.core.PlanItem> = []
     let other: Vec<bloodspace.core.PlanItem> = []
@@ -263,12 +374,14 @@ priv fn plan_body(s: GuiState, p: Palette, w: f32, mut v: ui.View<GuiMsg>) {
     plan_group(s, p, "gone", .GroupDelete, .GroupDeleteNote, gone, w, mut v)
     plan_group(s, p, "trash", .GroupTrash, .GroupTrashNote, trash, w, mut v)
     plan_group(s, p, "tool", .GroupTool, .GroupToolNote, other, w, mut v)
-    if plan.excluded_items.len() > 0u64 {
-        v.col("excluded", ui.Box { gap: SP_8 }) { mut v =>
-            heading(mut v, "title", g(s.locale, .PlanExcluded), p)
-            for i in 0u64..plan.excluded_items.len() {
-                let it = plan.excluded_items[i]
-                v.col_ix(i, ui.Box { gap: 2.0 }) { mut v =>
+    if plan.excluded_items.is_empty() { return }
+    v.col("excluded", ui.Box { gap: SP_12 }) { mut v =>
+        heading(mut v, "title", g(s.locale, .PlanExcluded), p)
+        for i in 0u64..plan.excluded_items.len() {
+            let it = plan.excluded_items[i]
+            v.row_ix(i, ui.Box { gap: SP_12, align: .Start }) { mut v =>
+                draw_icon(mut v, "mark", .Lock, 14.0, p.faint)
+                v.col("words", ui.Box { gap: SP_4 }) { mut v =>
                     para(mut v, "path", it.path, ink(font_mono(), p.text_secondary))
                     para(mut v, "why", match it.blocked_reason { .Some(r) => r.clone(), .None => g(s.locale, .ExcludedMark) }, ink(font_caption(), p.text_muted))
                 }
@@ -278,8 +391,13 @@ priv fn plan_body(s: GuiState, p: Palette, w: f32, mut v: ui.View<GuiMsg>) {
 }
 
 pub fn plan_irreversible(plan: bloodspace.core.CleanupPlan) -> bool {
-    for it in plan.items { if it.reversibility is .Irreversible { return true } }
+    for it in plan.items { if it.reversibility is .Irreversible || it.action is .DeletePermanent { return true } }
     false
+}
+
+/// A plan with anything permanent in it is authorized only by typing its code; a tick is too easy.
+priv fn plan_needs_code(s: GuiState) -> bool {
+    match s.data.plan { .Some(plan) => plan_irreversible(plan), .None => false }
 }
 
 /// One effect with its total and every path it applies to, wrapped rather than shortened.
@@ -288,30 +406,39 @@ priv fn plan_group(s: GuiState, p: Palette, key: str, title: GuiText, note: GuiT
     let final_step = title is .GroupDelete
     let total: u64 = 0u64
     for it in items { total += it.allocated_bytes }
-    v.col(key, ui.Box { gap: SP_8 }) { mut v =>
-        v.col("head", ui.Box { gap: 2.0 }) { mut v =>
+    v.col(key, ui.Box { gap: SP_12 }) { mut v =>
+        v.col("head", ui.Box { gap: SP_4 }) { mut v =>
             v.row("line", ui.Box { gap: SP_8, align: .Center }) { mut v =>
-                if final_step { draw_icon(mut v, "mark", .Alert, 16.0, p.danger) }
-                para(mut v, "title", g(s.locale, title), ink(font_heading(), if final_step { p.danger } else { p.text_primary }))
+                if final_step { draw_icon(mut v, "mark", .Alert, ICON, p.danger_ink) }
+                line(mut v, "title", g(s.locale, title), ink(font_heading(), if final_step { p.danger_ink } else { p.text_primary }))
                 v.describe_heading()
-                num_cell(mut v, "total", "≈ ${bytes_text(s, total)}", 112.0, ink(font_tabular_strong(), p.text_primary))
+                num(mut v, "total", estimate_text(bytes_text(s, total)), 120.0, ink(figures(font_heading()), p.text_primary))
             }
             para(mut v, "note", g(s.locale, note), ink(font_body(), p.text_secondary))
         }
+        hairline(mut v, "rule", if final_step { p.danger } else { p.line })
         for i in 0u64..items.len() {
             v.row_ix(i, ui.Box { gap: SP_16, align: .Start }) { mut v =>
-                v.text_box("path", items[i].path, .Fixed { pt: std.num.max<f32>(w - 128.0, 120.0) }, .Hug, v.style(ink(font_mono(), p.text_primary)))
-                num_cell(mut v, "bytes", "≈ ${bytes_text(s, items[i].allocated_bytes)}", 112.0, ink(font_tabular(), p.text_secondary))
+                v.col("what", ui.Box { w: .Fixed { pt: std.num.max<f32>(w - 136.0, 120.0) }, gap: SP_4 }) { mut v =>
+                    para(mut v, "path", items[i].path, ink(font_mono(), p.text_primary))
+                    if !items[i].reason.is_empty() { para(mut v, "why", items[i].reason, ink(font_caption(), p.text_muted)) }
+                }
+                num(mut v, "bytes", estimate_text(bytes_text(s, items[i].allocated_bytes)), 120.0, ink(figures(font_body()), p.text_secondary))
             }
         }
     }
+}
+
+/// Path of the plan code field inside the window.
+pub fn plan_code_field_id() -> ui.Id {
+    ui.key("app").child("plan-review").child("center").child("panel").child("footer").child("code").child("field")
 }
 
 priv fn plan_footer(s: GuiState, p: Palette, mut v: ui.View<GuiMsg>) {
     let ready = plan_is_ready(s)
     let armed = can_apply(s)
     let label = ""
-    let final_step = false
+    let final_step = plan_needs_code(s)
     if s.data.plan is .Some(plan) {
         let trash: u64 = 0u64
         let gone: u64 = 0u64
@@ -320,26 +447,30 @@ priv fn plan_footer(s: GuiState, p: Palette, mut v: ui.View<GuiMsg>) {
             if it.action is .DeletePermanent { gone += 1u64 }
         }
         label = apply_text(s.locale, trash, gone, plan.items.len() - trash - gone)
-        final_step = plan_irreversible(plan)
     }
-    v.col("footer", ui.Box { gap: SP_16, pad: ui.Insets { left: SP_32, top: SP_16, right: SP_32, bottom: SP_24 } }) { mut v =>
+    v.col("footer", ui.Box { gap: SP_12, pad: ui.Insets { left: SP_24, top: SP_16, right: SP_24, bottom: SP_16 } }) { mut v =>
         if ready && s.data.plan is .Some(plan) {
-            v.row("authorize", ui.Box { gap: SP_12, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(0.0, SP_4), ..row_style(p, false, s.reduced_motion) }) }) { mut v =>
-                v.on_click(.SetPlanAuthorized { on: !s.plan_authorized })
-                v.describe(if s.plan_authorized { ui.CHECKED } else { 0u8 }, "")
-                let on = s.plan_authorized
-                v.row("box", ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 }, align: .Center, justify: .Center, style: v.style(ui.Style { radius: SP_4, bg: .Some(if on { p.accent } else { p.bg_elevated }), border_w: 1.5, border: .Some(if on { p.accent } else { p.text_muted }), ..ui.Style {} }) }) { mut v =>
-                    v.decorative()
-                    if on { draw_icon(mut v, "tick", .Check, 14.0, p.on_accent) } else { v.spacer("empty", .Fixed { pt: 14.0 }, .Fixed { pt: 14.0 }) }
-                }
-                v.col("words", ui.Box { gap: 2.0 }) { mut v =>
-                    para(mut v, "ask", g(s.locale, .PlanAuthorize), ink(font_body(), p.text_primary))
-                    para(mut v, "scope", plan_scope_text(s.locale, plan.plan_digest, moment_text(plan.expires_at_ns)), ink(font_caption(), p.text_muted))
+            v.row("code", ui.Box { h: .Fixed { pt: CONTROL_H }, gap: SP_12, align: .Center }) { mut v =>
+                let code = plan_code(plan)
+                txt(mut v, "ask", code_text(s.locale, code), ink(font_body(), p.text_primary))
+                v.field("field", g(s.locale, .CodeField), s.plan_confirm, ui.FieldSpec { w: .Fixed { pt: 128.0 }, h: .Fixed { pt: CONTROL_H }, style: v.style(ui.Style { font: font_mono(), ..field_style(p, s.plan_confirm.is_empty()) }), ..ui.FieldSpec {} }) { move text => GuiMsg.EditPlanConfirm { text: move text } }
+                v.on_key(.Enter, ui.Mods { cmd: true }, .ApplyPlan)
+                if armed { tag(mut v, "state", .Check, g(s.locale, .CodeArmed), p.success, p.text_primary) }
+                else if s.plan_confirm.trim().len() >= 4u64 { tag(mut v, "state", .Alert, g(s.locale, .CodeWrong), p.warning, p.text_secondary) }
+            }
+            if !final_step {
+                v.row("tick", ui.Box { h: .Fixed { pt: 32.0 }, gap: SP_12, align: .Center, style: v.style(row_style(p, false, s.reduced_motion)) }) { mut v =>
+                    v.on_click(.SetPlanAuthorized { on: !s.plan_authorized })
+                    v.describe(if s.plan_authorized { ui.CHECKED } else { 0u8 }, "")
+                    check_mark(mut v, "box", s.plan_authorized, p)
+                    line(mut v, "ask", g(s.locale, .PlanAuthorize), ink(font_body(), p.text_primary))
                 }
             }
+            para(mut v, "scope", plan_scope_text(s.locale, plan.plan_id, moment_text(plan.expires_at_ns)), ink(figures(font_caption()), p.text_muted))
         }
         v.row("buttons", ui.Box { gap: SP_8, align: .Center }) { mut v =>
-            para(mut v, "hint", if ready && !armed { g(s.locale, .PlanNeedsAuthorization) } else { "" }, ink(font_caption(), p.text_secondary))
+            v.space()
+            if armed { keycaps(mut v, "keys", ["Ctrl", "Enter"], p) }
             btn(mut v, "close", g(s.locale, .KeepReviewing), .Secondary, p, .ClosePlanReview)
             if armed {
                 btn(mut v, "apply", label, if final_step { .Danger } else { .Primary }, p, .ApplyPlan)
@@ -349,85 +480,5 @@ priv fn plan_footer(s: GuiState, p: Palette, mut v: ui.View<GuiMsg>) {
                 btn(mut v, "rebuild", g(s.locale, .PlanRebuild), .Primary, p, .RebuildPlan)
             }
         }
-    }
-}
-
-// Duplicates.
-
-pub fn draw_duplicates(s: GuiState, p: Palette, compact: bool, mut v: ui.View<GuiMsg>) {
-    let .Some(at) = selected_group_index(s) else {
-        page(mut v, "duplicates", s, compact, 1200.0) { mut v, _w => para(mut v, "none", g(s.locale, .DupEmpty), ink(font_body(), p.text_secondary)) }
-        return
-    }
-    let pad = gutter(compact)
-    let list_w: f32 = if compact { 248.0 } else { 288.0 }
-    let detail_w = std.num.min<f32>(workspace_width(s, compact, v.vp().w) - list_w - SP_32 - pad * 2.0 + SP_8, 960.0)
-    v.row("duplicates", ui.Box { h: .Fill, gap: SP_32, pad: ui.Insets { left: pad - SP_8, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
-        v.scroll("groups", ui.Box { w: .Fixed { pt: list_w }, h: .Fill, gap: 2.0, pad: ui.Insets { left: 0.0, top: SP_12, right: 0.0, bottom: SP_48 } }) { mut v =>
-            for i in 0u64..s.data.duplicate_groups.len() { group_row(s, p, s.data.duplicate_groups[i], i == at, list_w, mut v) }
-        }
-        v.scroll("compare", ui.Box { h: .Fill, pad: ui.Insets { left: 0.0, top: SP_12, right: pad, bottom: SP_48 } }) { mut v =>
-            v.col("column", ui.Box { w: .Fixed { pt: detail_w }, gap: SP_24 }) { mut v => group_detail(s, p, s.data.duplicate_groups[at], detail_w, mut v) }
-        }
-    }
-}
-
-priv fn base_name(path: str) -> str {
-    let at: u64 = 0u64
-    let bytes: [u8] = path
-    for i in 0u64..bytes.len() { if bytes[i] == 47u8 { at = i + 1u64 } }
-    if at >= path.len() { path.clone() } else { path[at..path.len()].clone() }
-}
-
-priv fn group_row(s: GuiState, p: Palette, grp: bloodspace.core.DuplicateGroup, on: bool, w: f32, mut v: ui.View<GuiMsg>) {
-    v.col_bytes(std.bytes.of_str(grp.id), ui.Box { gap: 2.0, style: v.style(ui.Style { pad: ui.Insets.xy(SP_8, SP_8), ..row_style(p, on, s.reduced_motion) }) }) { mut v =>
-        v.on_click(.SelectDuplicateGroup { id: grp.id.clone() })
-        v.describe(ui.SELECTABLE | (if on { ui.SELECTED } else { 0u8 }), "")
-        let name = fit(mut v, base_name(keeper_path(s, grp)), font_body(), w - SP_16, true)
-        txt(mut v, "name", name, ink(font_body(), p.text_primary))
-        txt(mut v, "size", copies_text(s.locale, grp.members.len(), bytes_text(s, grp.logical_bytes)), ink(font_tabular_caption(), p.text_secondary))
-    }
-}
-
-/// One group as a pick-one list. Choosing a copy moves the protection to it, so there is never a
-/// moment, or a control, that leaves the group without a kept copy.
-priv fn group_detail(s: GuiState, p: Palette, grp: bloodspace.core.DuplicateGroup, w: f32, mut v: ui.View<GuiMsg>) {
-    let keeper = keeper_path(s, grp)
-    v.col("answer", ui.Box { gap: SP_4 }) { mut v =>
-        para(mut v, "title", base_name(keeper), ink(font_title(), p.text_primary))
-        v.describe_heading()
-        let facts = copies_text(s.locale, grp.members.len(), bytes_text(s, grp.logical_bytes))
-        if grp.byte_verified { facts.push(". ${g(s.locale, .DupVerified)}. ${extra_text(s.locale, bytes_text(s, grp.reclaimable_bytes))}") }
-        para(mut v, "facts", facts, ink(font_tabular(), p.text_secondary))
-        if !grp.byte_verified { para(mut v, "unverified", g(s.locale, .DupUnverified), ink(font_body(), p.warning)) }
-    }
-    v.col("members", ui.Box { gap: SP_4 }) { mut v =>
-        heading(mut v, "title", g(s.locale, .DupChoose), p)
-        for i in 0u64..grp.members.len() { member(s, p, grp, i, grp.members[i].path == keeper, w, mut v) }
-    }
-}
-
-priv fn member(s: GuiState, p: Palette, grp: bloodspace.core.DuplicateGroup, i: u64, kept: bool, w: f32, mut v: ui.View<GuiMsg>) {
-    let m = grp.members[i]
-    v.row_ix(i, ui.Box { gap: SP_12, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(0.0, SP_12), ..row_style(p, false, s.reduced_motion) }) }) { mut v =>
-        v.on_click(.SetKeeper { group_id: grp.id.clone(), path: m.path.clone() })
-        v.describe_radio(kept)
-        radio_dot(mut v, "dot", kept, p)
-        v.col("what", ui.Box { gap: SP_4 }) { mut v =>
-            v.text_box("path", m.path, .Fixed { pt: std.num.max<f32>(w - 312.0, 160.0) }, .Hug, v.style(ink(font_mono(), p.text_primary)))
-            if kept { tag(mut v, "role", .Lock, g(s.locale, .DupKept), p.text_secondary) }
-            else if m.is_hardlink_group || m.nlink > 1u64 { para(mut v, "role", g(s.locale, .DupHardlink), ink(font_caption(), p.text_muted)) }
-            else { txt(mut v, "role", "${g(s.locale, .DupExtra)}, ${bytes_text(s, m.allocated_bytes)}", ink(font_tabular_caption(), p.text_muted)) }
-        }
-        num_cell(mut v, "changed", age_text(s.locale, s.data.now_ns, m.mtime_ns), 96.0, ink(font_tabular(), p.text_secondary))
-        btn(mut v, "copy", g(s.locale, .CopyShort), .Quiet, p, .CopyPath { path: m.path.clone() })
-    }
-}
-
-/// The dot of a pick-one row.
-pub fn radio_dot(mut v: ui.View<GuiMsg>, key: str, on: bool, p: Palette) {
-    v.row(key, ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, align: .Center, justify: .Center, style: v.style(ui.Style { corners: .Circle, border_w: 1.5, border: .Some(if on { p.accent } else { p.text_muted }), ..ui.Style {} }) }) { mut v =>
-        v.decorative()
-        if on { v.rect("in", ui.Box { w: .Fixed { pt: SP_8 }, h: .Fixed { pt: SP_8 }, style: v.style(ui.Style { corners: .Circle, bg: .Some(p.accent), ..ui.Style {} }) }) }
     }
 }

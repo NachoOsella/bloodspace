@@ -53,9 +53,24 @@ priv fn demo_nodes() -> Vec<bloodspace.core.TreeNode> {
         demo_node(121u64, 12u64, "/home/demo/.cache", "mozilla", .Dir, 7u64 * GIB, 60120u64, 0i64),
         demo_node(122u64, 12u64, "/home/demo/.cache", "pip", .Dir, 6u64 * GIB, 20110u64, 14i64),
         demo_node(123u64, 12u64, "/home/demo/.cache", "thumbnails", .Dir, 4u64 * GIB, 15778u64, 0i64),
+        demo_node(130u64, 13u64, "/home/demo/Downloads", "installer-images", .Dir, 14u64 * GIB, 9u64, 380i64),
+        demo_node(131u64, 13u64, "/home/demo/Downloads", "patagonia-2023 (1).mp4", .File, 4u64 * GIB, 1u64, 120i64),
+        demo_node(132u64, 13u64, "/home/demo/Downloads", "datasets", .Dir, 13u64 * GIB, 1194u64, 2i64),
+        demo_node(140u64, 14u64, "/home/demo/Pictures", "Archive", .Dir, 16u64 * GIB, 9044u64, 60i64),
+        demo_node(141u64, 14u64, "/home/demo/Pictures", "Camera", .Dir, 11u64 * GIB, 9189u64, 9i64),
+        demo_node(150u64, 15u64, "/home/demo/.local", "share", .Dir, 19u64 * GIB, 60110u64, 0i64),
+        demo_node(151u64, 15u64, "/home/demo/.local", "state", .Dir, 3u64 * GIB, 932u64, 0i64),
+        demo_node(160u64, 16u64, "/home/demo/VMs", "workstation.qcow2", .File, 13u64 * GIB, 1u64, 118i64),
+        demo_node(161u64, 16u64, "/home/demo/VMs", "debian-test.qcow2", .File, 6u64 * GIB, 1u64, 190i64),
+        demo_node(200u64, 100u64, "/home/demo/Projects/storefront", "node_modules", .Dir, 18u64 * GIB, 188204u64, 96i64),
+        demo_node(201u64, 100u64, "/home/demo/Projects/storefront", "media", .Dir, 12u64 * GIB, 8210u64, 96i64),
+        demo_node(202u64, 100u64, "/home/demo/Projects/storefront", ".git", .Dir, 4u64 * GIB, 4920u64, 96i64),
+        demo_node(210u64, 103u64, "/home/demo/Projects/infra", "target", .Dir, 8u64 * GIB, 48110u64, 45i64),
+        demo_node(211u64, 103u64, "/home/demo/Projects/infra", "images", .Dir, 3u64 * GIB, 12100u64, 12i64),
     ]
     for n in mut nodes {
         if n.id == 16u64 { n.allocation_uncertain = true; n.logical_bytes = 80u64 * GIB }
+        if n.id == 160u64 { n.allocation_uncertain = true; n.logical_bytes = 64u64 * GIB }
         if n.id == 24u64 { n.coverage = .Denied }
     }
     nodes
@@ -99,6 +114,19 @@ priv fn demo_candidates() -> Vec<bloodspace.core.Candidate> {
             ..bloodspace.core.Candidate {}
         },
         bloodspace.core.Candidate {
+            id: "cand-render", detector: "build_artifacts", rule_id: .Some("inactive_build_outputs"),
+            path: "/home/demo/Projects/sketches/build", root_path: "/home/demo",
+            logical_bytes: 3u64 * GIB, allocated_bytes: 3u64 * GIB, mtime_ns: DEMO_NOW_NS - 33i64 * DAY_NS,
+            risk: .Review, proposed_action: .Trash, reversibility: .TrashRecoverable, reason_code: "regenerable_output",
+            reason: "CMake build output that can be compiled again",
+            side_effects: "The next build starts from scratch.",
+            evidence: [
+                bloodspace.core.EvidenceItem { key: "Manifest", value: "CMakeLists.txt present" },
+                bloodspace.core.EvidenceItem { key: "Git state", value: "clean, build is ignored" },
+            ],
+            ..bloodspace.core.Candidate {}
+        },
+        bloodspace.core.Candidate {
             id: "cand-models", detector: "ai_model_caches", rule_id: .Some("ai_model_caches"),
             path: "/home/demo/.cache/huggingface", root_path: "/home/demo",
             logical_bytes: 21u64 * GIB, allocated_bytes: 21u64 * GIB, mtime_ns: DEMO_NOW_NS - 30i64 * DAY_NS,
@@ -136,10 +164,11 @@ priv fn demo_plan() -> bloodspace.core.CleanupPlan {
         plan_id: "plan-7f21", snapshot_id: "snap-3", status: .Ready,
         created_at_ns: DEMO_NOW_NS - 60000000000i64, expires_at_ns: DEMO_NOW_NS + 840000000000i64,
         config_digest: "c0f1a2", plan_digest: "9b1fd4c27ae05533",
-        estimated_immediate_reclaim_bytes: 0u64, estimated_trashed_bytes: 26u64 * GIB,
+        estimated_immediate_reclaim_bytes: 0u64, estimated_trashed_bytes: 29u64 * GIB,
         items: [
             demo_plan_item("cand-node", "/home/demo/Projects/storefront/node_modules", 18u64 * GIB, .Trash),
             demo_plan_item("cand-target", "/home/demo/Projects/infra/target", 8u64 * GIB, .Trash),
+            demo_plan_item("cand-render", "/home/demo/Projects/sketches/build", 3u64 * GIB, .Trash),
         ],
         excluded_items: [
             bloodspace.core.PlanItem {
@@ -279,7 +308,7 @@ pub fn sample_demo_data() -> UiData {
             item_count: 645338u64, mtime_ns: DEMO_NOW_NS, ..bloodspace.core.TreeNode {}
         }),
         nodes: demo_nodes(),
-        estimated_reclaimable_bytes: .Some(31u64 * GIB),
+        estimated_reclaimable_bytes: .Some(34u64 * GIB),
         candidates: demo_candidates(),
         plan: .Some(demo_plan()),
         operations: [sample_partial_operation(), sample_irreversible_operation()],
@@ -297,7 +326,7 @@ pub fn sample_demo_data() -> UiData {
         config: move config,
         rule_matches: [
             RuleMatchPreview { rule_id: "old_node_modules", match_count: 2u64, matched_bytes: 28u64 * GIB },
-            RuleMatchPreview { rule_id: "inactive_build_outputs", match_count: 1u64, matched_bytes: 8u64 * GIB },
+            RuleMatchPreview { rule_id: "inactive_build_outputs", match_count: 2u64, matched_bytes: 11u64 * GIB },
         ],
         ..UiData {}
     }

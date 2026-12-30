@@ -1,0 +1,485 @@
+/// Explorer: one folder at a time, seen three ways that always agree.
+///
+/// The map on top shows proportion. Below it three columns show place: the folder among its
+/// siblings, its own contents, and what is inside the selected item. A selection made in any of them
+/// is the selection in all of them.
+namespace bloodspace.gui
+
+/// Space around the map and between it and what follows.
+priv const MAP_PAD: f32 = 12.0
+/// Line between the map and the columns: what is pointed at, the filter and the measure.
+priv const STRIP_H: f32 = 44.0
+priv const COL_SIZE: f32 = 84.0
+priv const COL_ITEMS: f32 = 72.0
+priv const COL_CHANGED: f32 = 100.0
+priv const SCROLLBAR_W: f32 = 10.0
+
+/// Widths of the three columns. The outer ones give way first, the parent before the preview.
+@derive(Copy)
+priv struct Miller {
+    parent: f32
+    list: f32
+    inside: f32
+}
+
+priv fn miller(w: f32) -> Miller {
+    let parent: f32 = if w >= 1080.0 { 224.0 } else if w >= 820.0 { 200.0 } else { 0.0 }
+    let inside: f32 = if w >= 1080.0 { 272.0 } else if w >= 640.0 { 232.0 } else { 0.0 }
+    Miller { parent, list: w - parent - inside, inside }
+}
+
+pub fn draw_explorer(s: GuiState, p: Palette, compact: bool, mut v: ui.View<GuiMsg>) {
+    let vp = v.vp()
+    let w = workspace_width(s, compact, vp.w)
+    let h = workspace_height(s, compact, vp.h)
+    v.col("explorer", ui.Box { h: .Fill }) { mut v =>
+        if s.data.root is .None {
+            explorer_empty(s, p, compact, mut v)
+            return
+        }
+        let map_w = w - MAP_PAD * 2.0
+        let map_h = std.num.max<f32>((h * 0.44).round(), 180.0)
+        // Lay the map out for the width it has without the inspector, then squeeze it, so opening
+        // the details never rearranges the tiles.
+        let ref_w = (if compact { vp.w } else { vp.w - RAIL_W - PANE_GAP }) - MAP_PAD * 2.0
+        let tiles = compute_treemap(s.level, Rect { x: 0.0, y: 0.0, w: ref_w, h: map_h }, s.use_allocated_size, EXPLORER_MAX_TILES)
+        for t in mut tiles {
+            t.rect.x = t.rect.x * map_w / ref_w
+            t.rect.w = t.rect.w * map_w / ref_w
+        }
+        let cols = miller(w)
+        let cols_h = h - map_h - MAP_PAD - STRIP_H
+        let page = list_page_rows(cols_h)
+        v.key(.Down, ui.Mods {}, .StepRows { delta: 1i64, page })
+        v.key(.Up, ui.Mods {}, .StepRows { delta: -1i64, page })
+        v.key(.PageDown, ui.Mods {}, .StepRows { delta: page.to_i64(), page })
+        v.key(.PageUp, ui.Mods {}, .StepRows { delta: 0i64 - page.to_i64(), page })
+        if s.selected_node_id is .Some(id) { v.key(.Right, ui.Mods {}, .ZoomInto { node_id: id, from: origin_of(tiles, id, map_w, map_h) }) }
+        let pointed: Option<u64> = .None
+        v.col("map-side", ui.Box { pad: ui.Insets { left: MAP_PAD, top: MAP_PAD, right: MAP_PAD, bottom: 0.0 } }) { mut v => pointed = treemap_view(s, p, tiles, map_w, map_h, mut v) }
+        strip(s, p, tiles, pointed, w, mut v)
+        hairline(mut v, "rule", p.line_subtle)
+        v.row("columns", ui.Box { h: .Fill }) { mut v =>
+            if cols.parent > 0.0 {
+                v.col("parent", ui.Box { w: .Fixed { pt: cols.parent }, h: .Fill, pad: ui.Insets.xy(SP_8, 0.0) }) { mut v => parent_column(s, p, cols.parent - SP_16, page, mut v) }
+                vline(mut v, "edge-a", p.line_subtle)
+            }
+            v.col("list", ui.Box { w: .Fixed { pt: cols.list - (if cols.parent > 0.0 { 1.0 } else { 0.0 }) - (if cols.inside > 0.0 { 1.0 } else { 0.0 }) }, h: .Fill, pad: ui.Insets { left: SP_8, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v => file_list(s, p, tiles, cols.list - SP_8 - 2.0, cols_h, map_w, map_h, mut v) }
+            if cols.inside > 0.0 {
+                vline(mut v, "edge-b", p.line_subtle)
+                v.col("inside", ui.Box { w: .Fixed { pt: cols.inside }, h: .Fill, pad: ui.Insets.xy(SP_8, 0.0) }) { mut v => inside_column(s, p, cols.inside - SP_16, page, mut v) }
+            }
+        }
+    }
+}
+
+priv fn explorer_empty(s: GuiState, p: Palette, compact: bool, mut v: ui.View<GuiMsg>) {
+    v.col("empty", ui.Box { w: .Fixed { pt: 560.0 }, gap: SP_12, pad: ui.Insets.xy(gutter(compact), SP_48) }) { mut v =>
+        if s.load_state is .Scanning { .. } {
+            para(mut v, "title", bloodspace.i18n.t(s.locale, .StateScanning), ink(font_title(), p.text_primary))
+            para(mut v, "body", g(s.locale, .ScanTotalUnknown), ink(font_prose(), p.text_secondary))
+        } else {
+            para(mut v, "title", bloodspace.i18n.t(s.locale, .StateEmptyTitle), ink(font_title(), p.text_primary))
+            para(mut v, "body", g(s.locale, .ExplorerEmpty), ink(font_prose(), p.text_secondary))
+            v.row("act", ui.Box { pad: ui.Insets { left: 0.0, top: SP_8, right: 0.0, bottom: 0.0 } }) { mut v => btn(mut v, "scan", g(s.locale, .ChooseFolder), .Primary, p, .Navigate { screen: .Overview }) }
+        }
+    }
+}
+
+// The line between the map and the columns.
+
+/// What the pointer is on, or what the folder adds up to. With a filter on, how much of the folder
+/// is still listed.
+priv fn strip(s: GuiState, p: Palette, tiles: [TreemapTile], pointed: Option<u64>, w: f32, mut v: ui.View<GuiMsg>) {
+    let filtered = !s.search_query.is_empty()
+    v.row("strip", ui.Box { h: .Fixed { pt: STRIP_H }, gap: SP_12, align: .Center, pad: ui.Insets.xy(SP_16, 0.0) }) { mut v =>
+        let all: u64 = 0u64
+        for n in s.level { all += node_bytes(n, s.use_allocated_size) }
+        let text = match pointed {
+            .Some(i) => tile_name(s, tiles[i]),
+            .None => if filtered {
+                let part: u64 = 0u64
+                for ix in s.row_order { part += node_bytes(s.level[ix], s.use_allocated_size) }
+                filtered_text(s.locale, count_text(s.locale, s.row_order.len()), count_text(s.locale, s.level.len()), bytes_text(s, part), bytes_text(s, all))
+            } else {
+                total_text(s.locale, count_text(s.locale, s.level.len()), bytes_text(s, all))
+            },
+        }
+        let a = v.measure_text(g(s.locale, .OnDisk), font_strong())
+        let b = v.measure_text(g(s.locale, .FileSize), font_strong())
+        let field_w: f32 = 200.0
+        let room = w - SP_32 - field_w - (a + b + 46.0) - SP_24 - (if filtered { 40.0 } else { 0.0 })
+        let shown = fit(mut v, text, font_body(), room, true)
+        line(mut v, "sum", shown, ink(figures(font_body()), p.text_secondary))
+        if pointed is .None { v.describe_live_polite() }
+        v.field("filter", g(s.locale, .SearchName), s.search_query, ui.FieldSpec { w: .Fixed { pt: field_w }, h: .Fixed { pt: CONTROL_H }, style: v.style(field_style(p, s.search_query.is_empty())), ..ui.FieldSpec {} }) { move text => GuiMsg.SetSearch { text: move text } }
+        if filtered { icon_btn(mut v, "clear", .Cross, g(s.locale, .ClearSearch), false, p, .ClearSearch) }
+        segment_group(mut v, "measure", p) { mut v =>
+            segment(mut v, "allocated", g(s.locale, .OnDisk), s.use_allocated_size, p, .SetAllocated { on: true })
+            segment(mut v, "logical", g(s.locale, .FileSize), !s.use_allocated_size, p, .SetAllocated { on: false })
+        }
+    }
+}
+
+pub fn explorer_filter_id(explorer: ui.Id) -> ui.Id { explorer.child("strip").child("filter") }
+
+// Map.
+
+/// Where a tile sits during the current zoom. Going in, the new level grows out of the folder's own
+/// tile; coming out, the view pulls back from that same tile.
+pub fn zoom_transform(s: GuiState, r: Rect, w: f32, h: f32) -> Rect {
+    if s.zoom_progress >= 1.0 || !(w > 0.0 && h > 0.0) { return r }
+    let f = Rect.lerp(s.zoom_from, Rect.unit(), s.zoom_progress)
+    if s.zoom_is_out {
+        if !(f.w > 0.0 && f.h > 0.0) { return r }
+        Rect { x: (r.x - f.x * w) / f.w, y: (r.y - f.y * h) / f.h, w: r.w / f.w, h: r.h / f.h }
+    } else {
+        Rect { x: f.x * w + r.x * f.w, y: f.y * h + r.y * f.h, w: r.w * f.w, h: r.h * f.h }
+    }
+}
+
+priv fn clip_rect(r: Rect, w: f32, h: f32) -> Rect {
+    let x0 = std.num.max<f32>(r.x, 0.0)
+    let y0 = std.num.max<f32>(r.y, 0.0)
+    let x1 = std.num.min<f32>(r.x + r.w, w)
+    let y1 = std.num.min<f32>(r.y + r.h, h)
+    Rect { x: x0, y: y0, w: std.num.max<f32>(x1 - x0, 0.0), h: std.num.max<f32>(y1 - y0, 0.0) }
+}
+
+/// The part of a folder tile that previews its children, below its label.
+priv fn preview_rect(r: Rect) -> Option<Rect> {
+    if r.w < 132.0 || r.h < 104.0 { return .None }
+    .Some(Rect { x: r.x + SP_8, y: r.y + 48.0, w: r.w - SP_16, h: r.h - 48.0 - SP_8 })
+}
+
+/// Fraction of the map a zoom into this tile starts from.
+priv fn zoom_origin(t: TreemapTile, w: f32, h: f32) -> Rect {
+    let r = preview_rect(t.rect) ?? t.rect
+    Rect { x: r.x / w, y: r.y / h, w: r.w / w, h: r.h / h }
+}
+
+priv fn origin_of(tiles: [TreemapTile], id: u64, w: f32, h: f32) -> Rect {
+    for t in tiles { if t.node_id == id { return zoom_origin(t, w, h) } } else { Rect {} }
+}
+
+/// Draws the map and returns the tile under the pointer.
+priv fn treemap_view(s: GuiState, p: Palette, tiles: [TreemapTile], w: f32, h: f32, mut v: ui.View<GuiMsg>) -> Option<u64> {
+    let needle = ascii_lower(s.search_query)
+    let pointed: Option<u64> = .None
+    v.stack("map", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: v.style(ui.Style { clip_children: true, ..ui.Style {} }) }) { mut v =>
+        if tiles.is_empty() {
+            let why = if s.level.is_empty() { empty_level_text(s) } else { g(s.locale, .FolderEmpty) }
+            v.row("nothing", ui.Box { h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(p.bg_well), radius: RADIUS_CAP, ..ui.Style {} }) }) { mut v => txt(mut v, "why", why, ink(font_body(), p.text_secondary)) }
+        }
+        for i in 0u64..tiles.len() {
+            let t = tiles[i]
+            let r = clip_rect(zoom_transform(s, t.rect, w, h), w, h)
+            if r.w < 1.0 || r.h < 1.0 { continue }
+            // The wrapper only positions the tile; it takes no input of its own.
+            v.stack_ix(t.node_id, ui.Box { w: .Fixed { pt: r.x + r.w }, h: .Fixed { pt: r.y + r.h }, pad: ui.Insets { left: r.x + 1.0, top: r.y + 1.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                if v.is_hovered(v.scope_id().child("tile")) { pointed = .Some(i) }
+                draw_tile(s, p, t, r, w, h, name_matches(t.label, needle), mut v)
+            }
+        }
+    }
+    pointed
+}
+
+priv fn empty_level_text(s: GuiState) -> str {
+    let waiting = match current_dir_id(s) {
+        .Some(id) => match find_node(s.data, id) { .Some(n) => n.item_count > 0u64, .None => false },
+        .None => false,
+    }
+    g(s.locale, if waiting { .FolderLoading } else { .FolderEmpty })
+}
+
+priv fn tile_label(s: GuiState, t: TreemapTile) -> str {
+    if t.is_other && t.node_id == OTHER_NODE_ID {
+        "${bloodspace.i18n.t(s.locale, .OtherBucket)} (${count_text(s.locale, t.node_count)})"
+    } else {
+        t.label.clone()
+    }
+}
+
+/// Everything a tile says, for the line below the map and for assistive technology.
+priv fn tile_name(s: GuiState, t: TreemapTile) -> str {
+    let out = "${tile_label(s, t)}, ${bytes_text(s, t.bytes)}, ${percent_text(s.locale, t.share_pct)}"
+    if t.allocation_uncertain { out.push(", ${g(s.locale, .UncertainShort)}") }
+    out
+}
+
+/// One piece of the map: a flat tint with its name, its size and, for folders, what is inside. The
+/// same rule as the list: a click selects, a click on the selected folder opens it.
+priv fn draw_tile(s: GuiState, p: Palette, t: TreemapTile, r: Rect, map_w: f32, map_h: f32, matches: bool, mut v: ui.View<GuiMsg>) {
+    let bucket = t.node_id == OTHER_NODE_ID
+    let selected = if bucket { s.other_selected } else { match s.selected_node_id { .Some(id) => id == t.node_id, .None => false } }
+    let base = if t.is_other || !matches { p.tile_other } else { p.tint(t.color_slot) }
+    let can_open = t.is_dir && !t.is_other
+    let msg: GuiMsg = if bucket { .SelectOther }
+        else if selected && can_open { .ZoomInto { node_id: t.node_id, from: zoom_origin(t, map_w, map_h) } }
+        else { .SelectNode { node_id: t.node_id } }
+    let st = v.style(ui.Style {
+        radius: RADIUS_CAP,
+        bg: .Some(base),
+        hover_bg: .Some(ui.Color.over_srgb(base, p.text_primary, 0.06)),
+        pressed_bg: .Some(ui.Color.over_srgb(base, p.text_primary, 0.10)),
+        border_w: if selected { 2.0 } else { 0.0 },
+        border: .Some(p.accent),
+        transition: if s.zoom_progress < 1.0 { .Snap } else { motion_or_snap(MOTION_QUICK, s.reduced_motion) },
+        ..ui.Style {}
+    })
+    let w = std.num.max<f32>(r.w - 2.0, 1.0)
+    let h = std.num.max<f32>(r.h - 2.0, 1.0)
+    v.stack("tile", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.describe_click_label(tile_name(s, t))
+        if can_open && s.zoom_progress >= 1.0 && preview_rect(t.rect) is .Some(area) { tile_preview(s, p, t, base, area, map_w, map_h, mut v) }
+        // A cut figure misleads, so a size is drawn whole or not at all. Names need a little height
+        // to read as a label instead of a button.
+        let size = bytes_text(s, t.bytes)
+        let sized = h >= 48.0 && v.measure_text(size, font_caption()) <= w - SP_16
+        if w >= 52.0 && (sized || h > 52.0) {
+            let ink_1 = if matches { p.text_primary } else { p.text_secondary }
+            let mark_w: f32 = if t.allocation_uncertain && w >= 96.0 { 14.0 + SP_8 } else { 0.0 }
+            v.col("label", ui.Box { gap: SP_2, pad: ui.Insets { left: SP_8, top: SP_8, right: SP_8, bottom: 0.0 } }) { mut v =>
+                v.row("line", ui.Box { gap: SP_8, align: .Center }) { mut v =>
+                    let name = fit(mut v, tile_label(s, t), font_strong(), w - SP_16 - mark_w, false)
+                    txt(mut v, "name", name, ink(font_strong(), ink_1))
+                    if mark_w > 0.0 { draw_icon(mut v, "uncertain", .Shared, 14.0, p.text_secondary) }
+                }
+                if sized { txt(mut v, "size", size, ink(figures(font_caption()), p.text_secondary)) }
+            }
+        }
+    }
+}
+
+/// The folder's own map drawn small inside its tile. It is the exact layout a zoom will open, so
+/// the transition only has to grow it.
+priv fn tile_preview(s: GuiState, p: Palette, t: TreemapTile, base: ui.Color, area: Rect, map_w: f32, map_h: f32, mut v: ui.View<GuiMsg>) {
+    let at: Option<u64> = .None
+    for i in 0u64..s.level_kids.len() { if s.level_kids[i].node_id == t.node_id { at = .Some(i) } }
+    let .Some(ix) = at else { return }
+    if s.level_kids[ix].kids.is_empty() { return }
+    let inner = compute_treemap(s.level_kids[ix].kids, Rect { x: 0.0, y: 0.0, w: map_w, h: map_h }, s.use_allocated_size, 12u64)
+    let kx = area.w / map_w
+    let ky = area.h / map_h
+    let shade = v.style(ui.Style { radius: 3.0, bg: .Some(ui.Color.over_srgb(base, p.text_primary, if p.is_dark { 0.05 } else { 0.045 })), ..ui.Style {} })
+    v.stack("preview", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.decorative()
+        for i in 0u64..inner.len() {
+            let q = inner[i].rect
+            let cw = q.w * kx - 2.0
+            let ch = q.h * ky - 2.0
+            if cw < 3.0 || ch < 3.0 { continue }
+            let x = area.x - t.rect.x + q.x * kx
+            let y = area.y - t.rect.y + q.y * ky
+            v.stack_ix(i, ui.Box { w: .Fixed { pt: x + cw }, h: .Fixed { pt: y + ch }, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.col("cell", ui.Box { w: .Fixed { pt: cw }, h: .Fixed { pt: ch }, pad: ui.Insets { left: SP_8, top: SP_8, right: SP_8, bottom: 0.0 }, style: shade }) { mut v =>
+                    // Whole names only: a list of stubs says nothing, and the column below has them all.
+                    let name = tile_label(s, inner[i])
+                    if ch >= 36.0 && v.measure_text(name, font_caption()) <= cw - SP_16 {
+                        txt(mut v, "name", name, ink(font_caption(), p.text_secondary))
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Side columns.
+
+priv fn column_head(mut v: ui.View<GuiMsg>, title: str, w: f32, p: Palette) {
+    v.row("head", ui.Box { h: .Fixed { pt: HEAD_H }, align: .Center, pad: ui.Insets.xy(SP_8, 0.0) }) { mut v =>
+        let shown = fit(mut v, title, font_caption(), w - SP_16, true)
+        eyebrow(mut v, "title", shown, p)
+    }
+}
+
+/// A row of a side column: symbol, name, size.
+priv fn side_row(mut v: ui.View<GuiMsg>, ix: u64, s: GuiState, p: Palette, icon: Icon, name: str, size: str, on: bool, w: f32, move msg: GuiMsg) {
+    v.row_ix(ix, ui.Box { h: .Fixed { pt: ROW_H }, gap: SP_8, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(SP_8, 0.0), ..row_style(p, on, s.reduced_motion) }) }) { mut v =>
+        v.on_click(move msg)
+        v.describe(if on { ui.SELECTED } else { 0u8 }, "")
+        draw_icon(mut v, "kind", icon, ICON, if on { p.text_primary } else { p.text_muted })
+        let size_w = v.measure_text(size, font_caption()) + SP_2
+        let shown = fit(mut v, name, font_body(), w - SP_16 - ICON - SP_16 - size_w, true)
+        line(mut v, "name", shown, ink(font_body(), if on { p.text_primary } else { p.text_secondary }))
+        num(mut v, "size", size, size_w, ink(figures(font_caption()), p.text_muted))
+    }
+}
+
+priv fn node_icon(n: bloodspace.core.TreeNode) -> Icon {
+    if n.is_other_bucket { .More } else if n.kind is .Dir { .Folder } else { .File }
+}
+
+/// The folder in view among the folders beside it, or the disks when it is the root of the scan.
+priv fn parent_column(s: GuiState, p: Palette, w: f32, rows: u64, mut v: ui.View<GuiMsg>) {
+    let depth = s.treemap_zoom_stack.len()
+    if depth == 0u64 {
+        column_head(mut v, g(s.locale, .Disks), w, p)
+        for i in 0u64..std.num.min<u64>(s.data.volumes.len(), rows) {
+            let vol = s.data.volumes[i]
+            side_row(mut v, i, s, p, .Overview, vol.mount_point, bytes_text(s, vol.total_bytes), i == s.data.active_volume, w, .SelectVolume { index: i })
+        }
+        return
+    }
+    let title = if depth >= 2u64 { s.treemap_zoom_stack[depth - 2u64].name.clone() } else { match s.data.root { .Some(root) => root.path.clone(), .None => "" } }
+    column_head(mut v, title, w, p)
+    let here = current_dir_id(s)
+    let n = s.siblings.len()
+    let at: u64 = 0u64
+    for i in 0u64..n { if here == .Some(s.siblings[i].id) { at = i } }
+    // A window over the siblings that always contains the folder in view.
+    let first = if at + 1u64 > rows { at + 1u64 - rows } else { 0u64 }
+    for i in first..std.num.min<u64>(first + rows, n) {
+        let node = s.siblings[i]
+        side_row(mut v, node.id, s, p, node_icon(node), node.name, bytes_text(s, node_bytes(node, s.use_allocated_size)), i == at, w, .OpenSibling { node_id: node.id })
+    }
+}
+
+/// What is inside the selected folder, before opening it.
+priv fn inside_column(s: GuiState, p: Palette, w: f32, rows: u64, mut v: ui.View<GuiMsg>) {
+    let node = match s.selected_node_id { .Some(id) => find_node(s.data, id), .None => Option<bloodspace.core.TreeNode>.None }
+    let quiet = ui.Style { pad: ui.Insets { left: SP_8, top: SP_8, right: SP_8, bottom: 0.0 }, ..ink(font_body(), p.text_muted) }
+    let .Some(n) = node else {
+        column_head(mut v, "", w, p)
+        para(mut v, "hint", g(s.locale, .PickToLookInside), quiet)
+        return
+    }
+    column_head(mut v, if n.kind is .Dir { inside_text(s.locale, n.name) } else { n.name.clone() }, w, p)
+    if !(n.kind is .Dir) {
+        v.col("facts", ui.Box { gap: SP_8, pad: ui.Insets.xy(SP_8, SP_4) }) { mut v =>
+            let plain = ink(figures(font_body()), p.text_primary)
+            fact(mut v, "kind", g(s.locale, .Kind), kind_text(s.locale, n.kind), plain, 72.0, p)
+            fact(mut v, "disk", g(s.locale, .OnDiskShort), bytes_text(s, n.allocated_bytes), plain, 72.0, p)
+            fact(mut v, "file", g(s.locale, .FileSizeShort), bytes_text(s, n.logical_bytes), plain, 72.0, p)
+            fact(mut v, "changed", g(s.locale, .Modified), age_text(s.locale, s.data.now_ns, n.mtime_ns), plain, 72.0, p)
+        }
+        return
+    }
+    if s.preview.is_empty() {
+        para(mut v, "hint", g(s.locale, if n.item_count > 0u64 { .OpenToRead } else { .FolderEmpty }), quiet)
+        return
+    }
+    let total = s.preview.len()
+    let shown = if total > rows { std.num.max<u64>(rows, 2u64) - 1u64 } else { total }
+    for i in 0u64..shown {
+        let kid = s.preview[i]
+        side_row(mut v, kid.id, s, p, node_icon(kid), kid.name, bytes_text(s, node_bytes(kid, s.use_allocated_size)), false, w, .OpenChild { parent_id: n.id, node_id: kid.id })
+    }
+    if total > shown {
+        v.row("more", ui.Box { h: .Fixed { pt: ROW_H }, align: .Center, pad: ui.Insets { left: SP_8 + ICON + SP_8, top: 0.0, right: SP_8, bottom: 0.0 } }) { mut v => line(mut v, "count", more_text(s.locale, count_text(s.locale, total - shown)), ink(figures(font_body()), p.text_muted)) }
+    }
+}
+
+// List.
+
+priv fn list_page_rows(cols_h: f32) -> u64 {
+    std.num.max<u64>(((cols_h - HEAD_H - SP_8) / ROW_H).to_u64(), 1u64)
+}
+
+/// Which optional columns fit beside a readable name.
+@derive(Copy)
+priv struct ListColumns {
+    name: f32
+    items: f32
+    changed: f32
+}
+
+priv fn list_columns(w: f32) -> ListColumns {
+    let items: f32 = if w >= 520.0 { COL_ITEMS } else { 0.0 }
+    let changed: f32 = if w >= 400.0 { COL_CHANGED } else { 0.0 }
+    // Row padding, dot, symbol and the gaps between columns.
+    let fixed = SP_16 + DOT + 10.0 + ICON + SP_8 + SP_12 + COL_SIZE
+    let extra = (if items > 0.0 { items + SP_12 } else { 0.0 }) + (if changed > 0.0 { changed + SP_12 } else { 0.0 })
+    ListColumns { name: std.num.max<f32>(w - fixed - extra, 80.0), items, changed }
+}
+
+priv fn sort_head(mut v: ui.View<GuiMsg>, key: str, label: str, col: SortColumn, w: ui.Sizing, right: bool, s: GuiState, p: Palette) {
+    let on = s.sort_col == col
+    let st = v.style(ui.Style { radius: RADIUS_CAP, bg: .Some(ui.Color.clear()), hover_bg: .Some(p.bg_hover), pressed_bg: .Some(p.bg_hover), ..ui.Style {} })
+    v.row(key, ui.Box { w, h: .Fixed { pt: SP_24 }, gap: SP_2, align: .Center, justify: if right { .End } else { .Start }, style: st }) { mut v =>
+        v.on_click(.SetSort { col })
+        v.describe(if on { ui.SELECTED } else { 0u8 }, if !on { "" } else if s.sort_dir is .Desc { "descending" } else { "ascending" })
+        // Beside a right-aligned heading the arrow goes first, so the words stay over the figures.
+        let arrow: Icon = if s.sort_dir is .Desc { .ChevronDown } else { .ChevronUp }
+        if on && right { draw_icon(mut v, "dir", arrow, 12.0, p.text_secondary) }
+        txt(mut v, "word", label, ink(font_caption(), if on { p.text_primary } else { p.text_muted }))
+        if on && !right { draw_icon(mut v, "dir", arrow, 12.0, p.text_secondary) }
+    }
+}
+
+/// Stable identity of a file-list row, so keyboard moves can focus it.
+pub fn explorer_row_id(explorer: ui.Id, row: u64) -> ui.Id {
+    explorer.child("columns").child("list").child("frame").child("rows").index(row)
+}
+
+/// The sortable list. Only the rows inside the viewport are declared, however long the folder is.
+priv fn file_list(s: GuiState, p: Palette, tiles: [TreemapTile], w: f32, h: f32, map_w: f32, map_h: f32, mut v: ui.View<GuiMsg>) {
+    let rows_w = w - SCROLLBAR_W
+    let cols = list_columns(rows_w)
+    let page = list_page_rows(h)
+    // Whole rows only, so nothing is cut at rest.
+    let view_h = page.to_f32() * ROW_H
+    let n = s.row_order.len()
+    v.row("head", ui.Box { h: .Fixed { pt: HEAD_H }, gap: SP_12, align: .Center, pad: ui.Insets { left: SP_8, top: 0.0, right: SP_8 + SCROLLBAR_W, bottom: 0.0 } }) { mut v =>
+        sort_head(mut v, "name", g(s.locale, .ColName), .Name, .Fill, false, s, p)
+        if cols.items > 0.0 { sort_head(mut v, "items", g(s.locale, .ColItems), .Items, .Fixed { pt: cols.items }, true, s, p) }
+        if cols.changed > 0.0 { sort_head(mut v, "changed", g(s.locale, .ColModified), .Modified, .Fixed { pt: cols.changed }, true, s, p) }
+        sort_head(mut v, "size", g(s.locale, .ColSize), .Size, .Fixed { pt: COL_SIZE }, true, s, p)
+    }
+    if n == 0u64 {
+        let why = if s.level.is_empty() { empty_level_text(s) } else { g(s.locale, .NoMatches) }
+        v.row("none", ui.Box { h: .Fixed { pt: ROW_H }, align: .Center, pad: ui.Insets.xy(SP_8, 0.0) }) { mut v => txt(mut v, "why", why, ink(font_body(), p.text_secondary)) }
+        return
+    }
+    let list_h = std.num.min<f32>(view_h, n.to_f32() * ROW_H)
+    let most = std.num.max<f32>(n.to_f32() * ROW_H - list_h, 0.0)
+    let offset = std.num.min<f32>(s.list_offset, most)
+    let first = (offset / ROW_H).to_u64()
+    let end = std.num.min<u64>(first + (list_h / ROW_H).to_u64() + 2u64, n)
+    v.row("frame", ui.Box { h: .Fixed { pt: list_h } }) { mut v =>
+        v.list("rows", ui.Box { w: .Fixed { pt: rows_w }, h: .Fixed { pt: list_h } }, ui.ListAt { first, end, anchor: first, top: first.to_f32() * ROW_H - offset, sticky: .None, count: n }) { mut v =>
+            for r in first..end { file_row(s, p, tiles, r, cols, map_w, map_h, mut v) }
+        }
+        if most > 0.0 {
+            let thumb_h = std.num.max<f32>(list_h * list_h / (n.to_f32() * ROW_H), SP_24)
+            let thumb_y = offset / most * (list_h - thumb_h)
+            v.col("bar", ui.Box { w: .Fixed { pt: SCROLLBAR_W }, h: .Fill, pad: ui.Insets { left: SP_2, top: thumb_y, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.on_drag { ev => if ev.kind is .Start | .Move { Option.Some(GuiMsg.ScrollRowsTo { ratio: ev.ratio_y(), page }) } else { Option.None } }
+                v.rect("thumb", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: thumb_h }, style: v.style(ui.Style { corners: .Capsule, bg: .Some(p.line_strong), ..ui.Style {} }) })
+                v.decorative()
+            }
+        }
+    }
+    v.on_input { move ev => match ev.kind {
+        .Wheel { dy, .. } => ui.Reply.Send(GuiMsg.ScrollRows { points: dy, page }),
+        _ => ui.Reply.Pass,
+    } }
+}
+
+priv fn file_row(s: GuiState, p: Palette, tiles: [TreemapTile], r: u64, cols: ListColumns, map_w: f32, map_h: f32, mut v: ui.View<GuiMsg>) {
+    let node = s.level[s.row_order[r]]
+    let selected = match s.selected_node_id { .Some(id) => id == node.id, .None => false }
+    let can_open = node.kind is .Dir && !node.is_other_bucket
+    v.row_ix(r, ui.Box { h: .Fixed { pt: ROW_H }, gap: SP_12, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(SP_8, 0.0), ..row_style(p, selected, s.reduced_motion) }) }) { mut v =>
+        let origin = origin_of(tiles, node.id, map_w, map_h)
+        // The first click selects and a second one opens, so a double click works as expected.
+        v.on_click(if selected && can_open { .ZoomInto { node_id: node.id, from: origin } } else { .SelectNode { node_id: node.id } })
+        v.describe(ui.SELECTABLE | (if selected { ui.SELECTED } else { 0u8 }), "")
+        v.on_key(.Enter, ui.Mods {}, if can_open { .ZoomInto { node_id: node.id, from: origin } } else { .Inspect { node_id: node.id } })
+        v.row("name", ui.Box { gap: SP_8, align: .Center }) { mut v =>
+            // The same identity color as the tile, which ties the row to the map above it.
+            v.row("mark", ui.Box { w: .Fixed { pt: DOT + 2.0 }, align: .Center }) { mut v => dot_mark(mut v, "dot", if node.is_other_bucket { p.faint } else { p.dot(color_slot_for(node.path)) }) }
+            draw_icon(mut v, "kind", node_icon(node), ICON, if selected { p.text_primary } else { p.text_muted })
+            let doubt = node.allocation_uncertain || !(node.coverage is .Complete)
+            let name = fit(mut v, node.name, font_body(), cols.name - (if doubt { 22.0 } else { 0.0 }), true)
+            txt(mut v, "text", name, ink(font_body(), p.text_primary))
+            if !(node.coverage is .Complete) { draw_icon(mut v, "coverage", .Lock, 14.0, p.warning) }
+            else if node.allocation_uncertain { draw_icon(mut v, "uncertain", .Shared, 14.0, p.faint) }
+        }
+        if cols.items > 0.0 { num(mut v, "items", if node.kind is .Dir { count_text(s.locale, node.item_count) } else { "" }, cols.items, ink(figures(font_body()), p.text_muted)) }
+        if cols.changed > 0.0 { num(mut v, "changed", age_text(s.locale, s.data.now_ns, node.mtime_ns), cols.changed, ink(figures(font_body()), p.text_muted)) }
+        num(mut v, "size", bytes_text(s, node_bytes(node, s.use_allocated_size)), COL_SIZE, ink(figures(font_strong()), p.text_primary))
+    }
+}
