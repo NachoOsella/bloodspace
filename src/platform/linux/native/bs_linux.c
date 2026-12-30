@@ -32,11 +32,26 @@ uint32_t bs_linux_geteuid(void) {
 
 static int bs_copy_cpath(const uint8_t *path, size_t len, char *out, size_t cap) {
     if (len == 0) return -EINVAL;
-    if (len + 1 > cap) return -ENAMETOOLONG;
+    if (len >= cap) return -ENAMETOOLONG;
     if (memchr(path, 0, len) != NULL) return -EINVAL;
     memcpy(out, path, len);
     out[len] = '\0';
     return 0;
+}
+
+static int64_t bs_timespec_to_ns(struct timespec ts) {
+    const int64_t ns_per_sec = 1000000000LL;
+    int64_t sec = (int64_t)ts.tv_sec;
+    int64_t nsec = (int64_t)ts.tv_nsec;
+    if (nsec < 0 || nsec >= ns_per_sec) {
+        return sec < 0 ? INT64_MIN : INT64_MAX;
+    }
+    if (sec > INT64_MAX / ns_per_sec) return INT64_MAX;
+    if (sec < INT64_MIN / ns_per_sec) return INT64_MIN;
+    int64_t base = sec * ns_per_sec;
+    if (base > INT64_MAX - nsec) return INT64_MAX;
+    if (base < INT64_MIN + nsec) return INT64_MIN;
+    return base + nsec;
 }
 
 int32_t bs_linux_statvfs(
@@ -131,8 +146,8 @@ int32_t bs_linux_fstatat_full(
     *out_gid = (uint64_t)st.st_gid;
     *out_size = st.st_size < 0 ? 0u : (uint64_t)st.st_size;
     *out_blocks = st.st_blocks < 0 ? 0u : (uint64_t)st.st_blocks;
-    *out_mtime_ns = (int64_t)st.st_mtim.tv_sec * 1000000000LL + (int64_t)st.st_mtim.tv_nsec;
-    *out_ctime_ns = (int64_t)st.st_ctim.tv_sec * 1000000000LL + (int64_t)st.st_ctim.tv_nsec;
+    *out_mtime_ns = bs_timespec_to_ns(st.st_mtim);
+    *out_ctime_ns = bs_timespec_to_ns(st.st_ctim);
     return 0;
 }
 
@@ -161,8 +176,8 @@ int32_t bs_linux_fstat_full(
     *out_gid = (uint64_t)st.st_gid;
     *out_size = st.st_size < 0 ? 0u : (uint64_t)st.st_size;
     *out_blocks = st.st_blocks < 0 ? 0u : (uint64_t)st.st_blocks;
-    *out_mtime_ns = (int64_t)st.st_mtim.tv_sec * 1000000000LL + (int64_t)st.st_mtim.tv_nsec;
-    *out_ctime_ns = (int64_t)st.st_ctim.tv_sec * 1000000000LL + (int64_t)st.st_ctim.tv_nsec;
+    *out_mtime_ns = bs_timespec_to_ns(st.st_mtim);
+    *out_ctime_ns = bs_timespec_to_ns(st.st_ctim);
     return 0;
 }
 

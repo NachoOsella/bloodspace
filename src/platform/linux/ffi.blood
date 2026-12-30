@@ -100,3 +100,33 @@ test "LinuxSys ABI version and statvfs smoke test" {
         assert blocks > 0u64
     }
 }
+
+test "LinuxSys rejects NUL injection and overlong paths before syscalls" {
+    provide { LinuxSys } {
+        let bsize: u64 = 0u64
+        let frsize: u64 = 0u64
+        let blocks: u64 = 0u64
+        let bfree: u64 = 0u64
+        let bavail: u64 = 0u64
+        let files: u64 = 0u64
+        let ffree: u64 = 0u64
+        let flag: u64 = 0u64
+        let with_nul: [u8] = [47u8, 0u8, 116u8]
+        let nul_rejected = try {
+            let _ = LinuxSys.statvfs(with_nul, mut bsize, mut frsize, mut blocks, mut bfree, mut bavail, mut files, mut ffree, mut flag)?
+            false
+        } catch {
+            std.os.Errno { .. } => true,
+        }
+        assert nul_rejected
+        let long = std.bytes.Bytes.with_capacity(4096u64)
+        for _ in 0u64..4096u64 { long.push_byte(47u8) }
+        let long_rejected = try {
+            let _ = LinuxSys.statvfs(long.view_of(), mut bsize, mut frsize, mut blocks, mut bfree, mut bavail, mut files, mut ffree, mut flag)?
+            false
+        } catch {
+            std.os.Errno { .. } => true,
+        }
+        assert long_rejected
+    }
+}
