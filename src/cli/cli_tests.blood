@@ -476,11 +476,24 @@ test "gui bridge: real data, empty state, action draining and authorization" {
         let plan_digest = plan.plan_digest.clone()
         let config_digest = plan.config_digest.clone()
 
+        // A forged host action without the one-shot GUI authorization receipt is refused.
         state.action_requests.push(.AuthorizeAndApply {
-            plan_id: plan_id, plan_digest: plan_digest, config_digest: config_digest,
+            plan_id: plan_id, plan_digest: plan_digest.clone(), config_digest: config_digest,
         })
         bloodspace.app.drain_gui_actions(paths, mut state, mut cfg)
+        assert std.sys.Fs.exists(target_path)?
+        assert state.action_requests.is_empty()
+        assert state.authorized_apply_digest.is_empty()
+
+        // The real GUI interaction records the receipt and then applies once.
+        bloodspace.gui.reduce(mut state, .SetPlanAuthorized { on: true })
+        assert bloodspace.gui.can_apply(state)
+        bloodspace.gui.reduce(mut state, .ApplyPlan)
+        assert state.action_requests.len() == 1u64
+        assert state.authorized_apply_digest == plan_digest
+        bloodspace.app.drain_gui_actions(paths, mut state, mut cfg)
         assert !std.sys.Fs.exists(target_path)?
+        assert state.authorized_apply_digest.is_empty()
         let .Some(applied) = state.data.plan else { assert false; return }
         assert applied.status is .Applied
         let .Some(op) = state.data.last_operation else { assert false; return }

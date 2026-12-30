@@ -162,6 +162,44 @@ test "apply refuses missing, revoked, expired, drifted and forged authorization"
     }
 }
 
+test "a non-ready plan is rejected even with an otherwise valid approval" {
+    provide { std.sys.Host, std.os.Libc, bloodspace.platform.linux.LinuxSys } {
+        let tmp = std.test.TempDir.with_prefix("bs-reuse-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let home = "${tmp.path()}/home"
+        let target = "${home}/work/ready.bin"
+        bloodspace.detect.fixture_write(target, "payload")?
+        let ctx = context(home)
+        let t0 = now()
+        let cands: Vec<bloodspace.core.Candidate> = [candidate(target, "${home}/work")?]
+        let plan = plan_of(cands, "conservative", ctx, t0)?
+        let token = approve(plan, ctx, t0)?
+        let statuses: Vec<bloodspace.core.PlanStatus> = [.Applied, .Partial, .Blocked, .Stale, .Expired]
+        for st in statuses {
+            let reused = plan.clone()
+            reused.status = st
+            assert outcome(try apply_plan(reused, .Some(token.clone()), ctx, t0)) == "stale_plan"
+        }
+        assert read(target) == "payload"
+        assert !exists("${ctx.trash_dir}/files/ready.bin")
+    }
+}
+
+test "authorization state refuses insecure directories" {
+    provide { std.sys.Host, std.os.Libc, bloodspace.platform.linux.LinuxSys } {
+        let tmp = std.test.TempDir.with_prefix("bs-keydir-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let state = "${tmp.path()}/state"
+        std.sys.Fs.make_dir_all(state)?
+        let dir = std.os.DirFd.open_dir(state)?
+        defer std.os.DirFd.close_quiet(move dir)
+        std.os.fchmod(dir.raw_fd(), 0o755)?
+        let refused = try load_or_create_auth_secret(state)
+        assert refused.is_err()
+        assert !exists("${state}/auth.key")
+    }
+}
+
 test "authorization key is private and stable" {
     provide { std.sys.Host } {
         let tmp = std.test.TempDir.with_prefix("bs-key-")?
@@ -174,6 +212,32 @@ test "authorization key is private and stable" {
         }
         let st = std.sys.Fs.lstat("${state}/auth.key")?
         assert (st.mode & 511u16) == 384u16
+    }
+}
+
+test "apply refuses an insecure Trash directory without creating files or moving targets" {
+    provide { std.sys.Host, std.os.Libc, bloodspace.platform.linux.LinuxSys } {
+        let tmp = std.test.TempDir.with_prefix("bs-trash-mode-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let home = "${tmp.path()}/home"
+        let target = "${home}/work/payload.bin"
+        bloodspace.detect.fixture_write(target, "payload")?
+        let ctx = context(home)
+        let t0 = now()
+        let cands: Vec<bloodspace.core.Candidate> = [candidate(target, "${home}/work")?]
+        let plan = plan_of(cands, "conservative", ctx, t0)?
+        let token = approve(plan, ctx, t0)?
+
+        std.sys.Fs.make_dir_all(ctx.trash_dir)?
+        let dir = std.os.DirFd.open_dir(ctx.trash_dir)?
+        defer std.os.DirFd.close_quiet(move dir)
+        std.os.fchmod(dir.raw_fd(), 0o755)?
+
+        let op = apply_plan(plan, .Some(token), ctx, t0)?
+        assert op.status == "failed"
+        assert op.items_failed == 1u64
+        assert read(target) == "payload"
+        assert !exists("${ctx.trash_dir}/files")
     }
 }
 
@@ -380,6 +444,26 @@ test "executor enforces hard protections even for a sealed and approved plan" {
     }
 }
 
+test "executor refuses unknown detectors even in a sealed approved plan" {
+    provide { std.sys.Host, std.os.Libc, bloodspace.platform.linux.LinuxSys } {
+        let tmp = std.test.TempDir.with_prefix("bs-unknown-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let home = "${tmp.path()}/home"
+        let target = "${home}/work/unknown.bin"
+        bloodspace.detect.fixture_write(target, "payload")?
+        let ctx = context(home)
+        let t0 = now()
+        let cands: Vec<bloodspace.core.Candidate> = [candidate(target, "${home}/work")?]
+        let plan = plan_of(cands, "conservative", ctx, t0)?
+        let forged = plan.clone()
+        forged.items[0u64].detector = "not_a_real_detector"
+        forged.plan_digest = bloodspace.plan.compute_plan_digest(forged)
+        assert outcome(try apply_plan(forged, .Some(approve(forged, ctx, t0)?), ctx, t0)) == "stale_plan"
+        assert read(target) == "payload"
+        assert !exists("${ctx.trash_dir}/files/unknown.bin")
+    }
+}
+
 test "read-only actions never touch the filesystem" {
     provide { std.sys.Host, std.os.Libc, bloodspace.platform.linux.LinuxSys } {
         let tmp = std.test.TempDir.with_prefix("bs-ro-")?
@@ -448,7 +532,7 @@ test "trash apply writes trashinfo, journals, undoes and refuses restore collisi
 
         // Something new now lives at one original path: never overwrite it.
         bloodspace.detect.fixture_write(one, "new work")?
-        let undo = undo_operation(loaded, now())?
+        let undo = undo_operation(loaded, now(), home, ctx.config.protected.paths, ctx.trash_dir)?
         assert undo.status == "partial"
         assert undo.restored_count == 3u64
         assert undo.failed_count == 1u64
@@ -498,7 +582,7 @@ test "permanent delete needs the profile, stays beneath the target and cannot be
         assert read(outside) == "precious"
         assert std.sys.Fs.list(work)?.is_empty()
 
-        let undo = undo_operation(op, now())?
+        let undo = undo_operation(op, now(), home, ctx.config.protected.paths, ctx.trash_dir)?
         assert undo.restored_count == 0u64
         assert undo.skipped_count == 2u64
         let note = undo.items[0u64].message ?? ""
@@ -654,7 +738,8 @@ test "crash recovery reconciles executing items without rerunning anything" {
 
         save_operation("${home}/.local/state/bloodspace", settled)?
         let loaded = load_operation("${home}/.local/state/bloodspace", "op_crashed")?
-        let undo = undo_operation(loaded, 43i64)?
+        let no_protected: Vec<str> = []
+        let undo = undo_operation(loaded, 43i64, home, no_protected, trash)?
         assert undo.restored_count == 1u64
         assert read(moved) == "moved"
         assert (try load_operation(home, "../etc")).is_err()
@@ -686,10 +771,62 @@ test "undo refuses a journal that points outside a Trash entry or into protected
         }
         let items: Vec<bloodspace.core.JournalItem> = [outside_layout, into_ssh]
         let op = bloodspace.core.OperationRecord { operation_id: "op_forged", items: items }
-        let undo = undo_operation(op, 1i64)?
+        let no_protected: Vec<str> = []
+        let undo = undo_operation(op, 1i64, home, no_protected, trash)?
         assert undo.restored_count == 0u64
         assert undo.failed_count == 2u64
         assert read(source) == "attacker bytes"
         assert !exists("${home}/.ssh/authorized_keys")
+    }
+}
+
+test "undo refuses user protected destinations and Trash paths outside the configured root" {
+    provide { std.sys.Host, std.os.Libc, bloodspace.platform.linux.LinuxSys } {
+        let tmp = std.test.TempDir.with_prefix("bs-undo-boundary-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let home = "${tmp.path()}/home"
+        let work = "${home}/work"
+        let trash = "${home}/.local/share/Trash"
+        let staged = "${trash}/files/staged.bin"
+        bloodspace.detect.fixture_write(staged, "staged")?
+        bloodspace.detect.fixture_write("${trash}/info/staged.bin.trashinfo", "[Trash Info]\n")?
+        bloodspace.detect.fixture_write("${home}/keep/.keep", "")?
+        let c = candidate(staged, trash)?
+        let protected_item = bloodspace.core.JournalItem {
+            item_id: "1", path: "${home}/keep/new.bin", action: .Trash, state: .Trashed,
+            restorable: true, dev: c.dev, ino: c.ino, logical_bytes: c.logical_bytes,
+            allocated_bytes: c.allocated_bytes,
+            trash_file_path: .Some(staged.clone()),
+            trash_info_path: .Some("${trash}/info/staged.bin.trashinfo"),
+        }
+        let protected_roots: Vec<str> = ["~/keep"]
+        let protected_op = bloodspace.core.OperationRecord {
+            operation_id: "op_protected", items: [protected_item.clone()],
+        }
+        let undo = undo_operation(protected_op, 1i64, home, protected_roots, trash)?
+        assert undo.restored_count == 0u64 && undo.failed_count == 1u64
+        assert !exists("${home}/keep/new.bin")
+        assert exists(staged)
+
+        let other = "${home}/other"
+        let outside_file = "${other}/files/plain.bin"
+        bloodspace.detect.fixture_write(outside_file, "staged")?
+        bloodspace.detect.fixture_write("${other}/info/plain.bin.trashinfo", "[Trash Info]\n")?
+        let oc = candidate(outside_file, "${other}/files")?
+        let outside_item = bloodspace.core.JournalItem {
+            item_id: "2", path: "${work}/restored.bin", action: .Trash, state: .Trashed,
+            restorable: true, dev: oc.dev, ino: oc.ino, logical_bytes: oc.logical_bytes,
+            allocated_bytes: oc.allocated_bytes,
+            trash_file_path: .Some(outside_file.clone()),
+            trash_info_path: .Some("${other}/info/plain.bin.trashinfo"),
+        }
+        let outside_op = bloodspace.core.OperationRecord {
+            operation_id: "op_outside", items: [outside_item],
+        }
+        let no_protected: Vec<str> = []
+        let undo_outside = undo_operation(outside_op, 1i64, home, no_protected, trash)?
+        assert undo_outside.restored_count == 0u64 && undo_outside.failed_count == 1u64
+        assert exists(outside_file)
+        assert !exists("${work}/restored.bin")
     }
 }

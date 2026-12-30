@@ -7,7 +7,8 @@ priv const MODE_PRIVATE_FILE: u32 = 384u32
 /// Create `dir` (mode 0700) if missing and refuse anything that is not a real
 /// directory, or that other users may write to.
 priv fn ensure_private_dir(dir: str) needs { std.sys.Fs } fails { bloodspace.core.AppError } {
-    if bloodspace.detect.normalize_abs_path(dir).is_none() {
+    let norm: str = bloodspace.detect.normalize_abs_path(dir) ?? ""
+    if norm.is_empty() || norm != dir || dir == "/" {
         fail bloodspace.core.AppError.InvalidInput { message: "state directory must be a normalized absolute path" }
     }
     try {
@@ -19,8 +20,8 @@ priv fn ensure_private_dir(dir: str) needs { std.sys.Fs } fails { bloodspace.cor
             _ => ?,
         }
         let st = std.sys.Fs.lstat(dir)?
-        if !(st.kind is .Dir) || (st.mode & 18u16) != 0u16 {
-            fail bloodspace.core.AppError.Denied { message: "state directory is not a private directory" }
+        if !(st.kind is .Dir) || (st.mode & 0o7777u16) != 0o700u16 {
+            fail bloodspace.core.AppError.Denied { message: "state directory must be private (mode 0700)" }
         }
     } catch {
         std.sys.IoError { .. } => fail bloodspace.core.AppError.Io { message: "cannot prepare the private state directory" },
@@ -184,6 +185,9 @@ priv fn check_token(
     }
     if !bloodspace.plan.verify_plan_integrity(plan) {
         fail bloodspace.core.AppError.StalePlan { message: "plan digest does not match its contents" }
+    }
+    if !(plan.status is .Ready) {
+        fail bloodspace.core.AppError.StalePlan { message: "plan is no longer ready for execution" }
     }
     if now_ns >= plan.expires_at_ns {
         fail bloodspace.core.AppError.StalePlan { message: "plan has expired" }

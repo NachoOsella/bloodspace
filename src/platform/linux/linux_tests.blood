@@ -44,6 +44,19 @@ test "private directories and capacity on a temporary volume" {
     }
 }
 
+test "stat preserves extreme timestamps without signed overflow" {
+    provide { std.sys.Host, LinuxSys, std.os.Libc } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = t.join("extreme")?
+        std.sys.write_text(path, "x")?
+        std.sys.Fs.set_times(path, .Omit, .At { value: std.time.Timestamp { ns: std.i64.MIN } })?
+        assert stat_path_full(path)?.mtime_ns == std.i64.MIN
+        std.sys.Fs.set_times(path, .Omit, .At { value: std.time.Timestamp { ns: std.i64.MAX } })?
+        assert stat_path_full(path)?.mtime_ns == std.i64.MAX
+    }
+}
+
 test "Trash codec preserves raw bytes and rejects damaged records" {
     let raw: [u8; 5] = [47, 255, 32, 37, 10]
     assert percent_encode_trash_path(raw) == "/%FF%20%25%0A"

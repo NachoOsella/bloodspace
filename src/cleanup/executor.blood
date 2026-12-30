@@ -73,6 +73,9 @@ priv fn static_reason(
     user_protected: [str],
     home_dir: str,
 ) -> Option<str> {
+    if !bloodspace.detect.is_known_detector(item.detector) {
+        return .Some("detector is unknown or unsupported")
+    }
     if item.excluded || item.blocked_reason.is_some() {
         return .Some("item is excluded from the plan")
     }
@@ -317,9 +320,6 @@ priv fn make_private_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError
 priv fn prepare_trash(trash_dir: str) -> Option<str> needs { std.sys.Fs, std.os.Libc, bloodspace.platform.linux.LinuxSys } {
     try {
         std.sys.Fs.make_dir_all(bloodspace.detect.parent_dir(trash_dir))?
-        make_private_dir(trash_dir)?
-        make_private_dir("${trash_dir}/files")?
-        make_private_dir("${trash_dir}/info")?
     } catch {
         std.sys.IoError { .. } => return .Some("Trash directory cannot be created"),
     }
@@ -327,10 +327,16 @@ priv fn prepare_trash(trash_dir: str) -> Option<str> needs { std.sys.Fs, std.os.
     let parts: Vec<str> = [trash_dir.clone(), "${trash_dir}/files", "${trash_dir}/info"]
     for dir in parts {
         try {
+            make_private_dir(dir)?
+        } catch {
+            std.sys.IoError { .. } => return .Some("Trash directory cannot be created"),
+        }
+        try {
             let fd = open_dir_strict(dir, false)?
             defer close_raw(fd)
-            if stat_open(fd)?.uid != euid {
-                return .Some("Trash directory is owned by another user")
+            let st = stat_open(fd)?
+            if st.uid != euid || (st.mode & 0o7777u64) != 0o700u64 {
+                return .Some("Trash directory must be private and owned by this user")
             }
         } catch {
             std.os.Errno { .. } => return .Some("Trash path is unavailable or traverses a symlink"),
@@ -807,7 +813,7 @@ pub fn apply_plan(
 // ------------------------------------------------------------------------ undo
 
 /// Validate that journaled Trash paths have the expected shape before use.
-priv fn trash_layout_ok(file_path: str, info_path: str) -> bool {
+priv fn trash_layout_ok(file_path: str, info_path: str, expected_trash_dir: str) -> bool {
     let norm: str = bloodspace.detect.normalize_abs_path(file_path) ?? ""
     if norm != file_path {
         return false
@@ -818,15 +824,18 @@ priv fn trash_layout_ok(file_path: str, info_path: str) -> bool {
     }
     let trash = bloodspace.detect.parent_dir(files)
     let name = bloodspace.detect.base_name(file_path)
-    info_path == "${trash}/info/${name}.trashinfo"
+    info_path == "${trash}/info/${name}.trashinfo" && trash == expected_trash_dir
 }
 
 priv fn restore_item(
     item: bloodspace.core.JournalItem,
     file_path: str,
     info_path: str,
+    home_dir: str,
+    user_protected: [str],
+    expected_trash_dir: str,
 ) -> Option<str> needs { std.sys.Fs, std.os.Libc, bloodspace.platform.linux.LinuxSys } {
-    if !trash_layout_ok(file_path, info_path) {
+    if !trash_layout_ok(file_path, info_path, expected_trash_dir) {
         return .Some("journaled Trash paths are not a valid Trash entry")
     }
     let norm: str = bloodspace.detect.normalize_abs_path(item.path) ?? ""
@@ -834,7 +843,7 @@ priv fn restore_item(
         return .Some("original path is not normalized")
     }
     // The journal is untrusted: never restore into a protected location.
-    if bloodspace.detect.check_hard_protection(item.path, [], "").is_protected {
+    if bloodspace.detect.check_hard_protection(item.path, user_protected, home_dir).is_protected {
         return .Some("original path is protected; restore it manually")
     }
     try {
@@ -869,6 +878,9 @@ priv fn restore_item(
 pub fn undo_operation(
     op: bloodspace.core.OperationRecord,
     now_ns: i64,
+    home_dir: str,
+    user_protected: [str],
+    expected_trash_dir: str,
 ) -> bloodspace.core.UndoResult needs { std.sys.Fs, std.os.Libc, bloodspace.platform.linux.LinuxSys } fails { bloodspace.core.AppError } {
     if bloodspace.platform.linux.LinuxSys.geteuid() == 0u32 {
         fail bloodspace.core.AppError.RootForbidden { message: "restore never runs as root" }
@@ -891,7 +903,7 @@ pub fn undo_operation(
         } else {
             match (item.trash_file_path, item.trash_info_path) {
                 (.Some(file_path), .Some(info_path)) => {
-                    match restore_item(item, file_path, info_path) {
+                    match restore_item(item, file_path, info_path, home_dir, user_protected, expected_trash_dir) {
                         .Some(why) => {
                             item.message = .Some(why.clone())
                             failed += 1u64

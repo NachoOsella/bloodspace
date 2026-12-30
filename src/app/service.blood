@@ -655,7 +655,14 @@ pub fn undo_cleanup_operation(paths: AppPaths, op_id: str) -> bloodspace.core.Un
         .Some(o) => o,
         .None => fail .NotFound { message: "no such operation: ${op_id}" },
     }
-    let result = bloodspace.cleanup.undo_operation(op, wall_ns())?
+    let cfg = load_config(paths)?
+    let protected: Vec<str> = []
+    for p in cfg.protected.paths {
+        protected.push(p.clone())
+    }
+    let result = bloodspace.cleanup.undo_operation(
+        op, wall_ns(), paths.home_dir, protected, paths.trash_dir,
+    )?
     let updated = op.clone()
     updated.items = result.items.clone()
     updated.completed_at_ns = .Some(wall_ns())
@@ -1013,7 +1020,18 @@ pub fn drain_gui_actions(
                 }
             },
             .AuthorizeAndApply { plan_id, plan_digest, config_digest } => {
+                let receipt = state.authorized_apply_digest.clone()
+                state.authorized_apply_digest = ""
+                let current_matches = match state.data.plan {
+                    .Some(current) => current.plan_id == plan_id && current.plan_digest == plan_digest,
+                    .None => false,
+                }
                 let apply_result = try {
+                    if receipt.is_empty() || receipt != plan_digest || !current_matches {
+                        fail bloodspace.core.AppError.AuthRequired {
+                            message: "explicit GUI authorization is required for this plan",
+                        }
+                    }
                     let plan = inspect_cleanup_plan(paths, plan_id)?
                     if plan.plan_digest != plan_digest || plan.config_digest != config_digest {
                         fail bloodspace.core.AppError.StalePlan { message: "plan changed before authorization" }
@@ -1029,8 +1047,13 @@ pub fn drain_gui_actions(
                 if ok {
                     state.plan_authorized = false
                     state.authorized_digest = ""
+                    state.authorized_apply_digest = ""
                     refresh_gui(paths, mut state, cfg)
                 } else {
+                    state.plan_authorized = false
+                    state.authorized_digest = ""
+                    state.authorized_apply_digest = ""
+                    state.apply_requested = false
                     set_banner(mut state, .Warning, "authorization or cleanup was refused")
                 }
             },
