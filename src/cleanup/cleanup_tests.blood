@@ -207,12 +207,27 @@ test "changed files, swapped inodes and changed directory contents are refused" 
         // Deep change: the top directory's own timestamps do not move.
         bloodspace.detect.fixture_write("${tree}/a/b/new-notes.bin", "keep me")?
 
+        let size_reason = revalidate_item(p3.items[0u64], ctx.config.protected.paths, home) ?? ""
+        assert size_reason.contains("directory contents changed")
+
         assert outcome(try apply_plan(p1, .Some(approve(p1, ctx, t0)?), ctx, t0)) == "stale_plan"
         assert outcome(try apply_plan(p2, .Some(approve(p2, ctx, t0)?), ctx, t0)) == "stale_plan"
         assert outcome(try apply_plan(p3, .Some(approve(p3, ctx, t0)?), ctx, t0)) == "stale_plan"
         assert read(edited) == "after the plan"
         assert read(swapped) == "same"
         assert read("${tree}/a/b/new-notes.bin") == "keep me"
+
+        // Same size, same names: only the descendant timestamps reveal it.
+        let quiet = "${work}/quiet"
+        bloodspace.detect.fixture_write("${quiet}/a/data.bin", "AAAA")?
+        tick()
+        let t1 = now()
+        let c4: Vec<bloodspace.core.Candidate> = [candidate(quiet, work)?]
+        let p4 = plan_of(c4, "conservative", ctx, t1)?
+        tick()
+        bloodspace.detect.fixture_write("${quiet}/a/data.bin", "BBBB")?
+        assert outcome(try apply_plan(p4, .Some(approve(p4, ctx, t1)?), ctx, t1)) == "stale_plan"
+        assert read("${quiet}/a/data.bin") == "BBBB"
     }
 }
 
@@ -256,6 +271,30 @@ test "symlink swaps of the target or a parent are blocked" {
         assert read("${outside}/nested.bin") == "precious too"
         assert exists(target)
         assert !exists(good)
+    }
+}
+
+test "a parent swapped for a symlink to the same files is still refused" {
+    provide { std.sys.Host, std.os.Libc, bloodspace.platform.linux.LinuxSys } {
+        let tmp = std.test.TempDir.with_prefix("bs-alias-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let home = "${tmp.path()}/home"
+        let work = "${home}/work"
+        let nested = "${work}/sub/nested.bin"
+        bloodspace.detect.fixture_write(nested, "disposable")?
+        let ctx = context(home)
+        tick()
+        let t0 = now()
+        let cands: Vec<bloodspace.core.Candidate> = [candidate(nested, work)?]
+        let plan = plan_of(cands, "conservative", ctx, t0)?
+
+        // Same inode and timestamps, reachable only through a link that stays
+        // beneath the root.
+        std.sys.Fs.rename("${work}/sub", "${work}/sub-moved")?
+        std.sys.Fs.symlink("sub-moved", "${work}/sub")?
+
+        assert outcome(try apply_plan(plan, .Some(approve(plan, ctx, t0)?), ctx, t0)) == "stale_plan"
+        assert read("${work}/sub-moved/nested.bin") == "disposable"
     }
 }
 
@@ -310,6 +349,26 @@ test "executor enforces hard protections even for a sealed and approved plan" {
         forged.plan_digest = bloodspace.plan.compute_plan_digest(forged)
         assert outcome(try apply_plan(forged, .Some(approve(forged, ctx, t0)?), ctx, t0)) == "stale_plan"
         assert read(key) == "secret"
+
+        // Sources and lockfiles have no protected identity on disk: only the
+        // static policy stands between a forged plan and these files.
+        let names: Vec<str> = ["main.rs", "Cargo.lock"]
+        for name in names {
+            let path = "${home}/work/${name}"
+            bloodspace.detect.fixture_write(path, "do not remove")?
+            let c = candidate(path, "${home}/work")?
+            let sealed = plan.clone()
+            sealed.items[0u64].path = path.clone()
+            sealed.items[0u64].raw_path = std.bytes.of_str(path)
+            sealed.items[0u64].dev = c.dev
+            sealed.items[0u64].ino = c.ino
+            sealed.items[0u64].mtime_ns = c.mtime_ns
+            sealed.items[0u64].ctime_ns = c.ctime_ns
+            sealed.items[0u64].logical_bytes = c.logical_bytes
+            sealed.plan_digest = bloodspace.plan.compute_plan_digest(sealed)
+            assert outcome(try apply_plan(sealed, .Some(approve(sealed, ctx, t0)?), ctx, t0)) == "stale_plan"
+            assert read(path) == "do not remove"
+        }
 
         // A protection added after planning still applies.
         let dir: Vec<bloodspace.core.Candidate> = [candidate("${home}/work/keepdir", "${home}/work")?]
