@@ -1,0 +1,61 @@
+namespace bloodspace.platform.linux
+
+pub struct XdgPaths {
+    pub config_dir: str,
+    pub cache_dir: str,
+    pub state_dir: str,
+    pub data_dir: str,
+    pub trash_dir: str,
+    pub home_dir: str,
+}
+
+pub fn expand_tilde(raw: str, home_dir: str) -> str {
+    if raw == "~" { return home_dir.clone() }
+    if !raw.starts_with("~/") { return raw.clone() }
+    let suffix = raw[1..raw.len()]
+    "${home_dir}${suffix}"
+}
+
+priv fn absolute_base(path: str) -> bool {
+    path.starts_with("/") && !path.contains("\0") && !path.split("/").contains("..")
+}
+
+priv fn xdg_base(key: str, home: str, fallback: str) -> str needs { std.sys.Env } {
+    let path = std.sys.Env.var(key) ?? ""
+    if absolute_base(path) { std.path.normalize(path) } else { std.path.join(home, fallback) }
+}
+
+pub fn resolve_xdg_paths() -> XdgPaths needs { std.sys.Env } fails { bloodspace.core.AppError } {
+    let raw = std.sys.Env.var("HOME") ?? ""
+    if !absolute_base(raw) { fail .InvalidInput { message: "HOME must be an absolute path" } }
+    let home = std.path.normalize(raw)
+    let data = xdg_base("XDG_DATA_HOME", home, ".local/share")
+    XdgPaths {
+        config_dir: std.path.join(xdg_base("XDG_CONFIG_HOME", home, ".config"), "bloodspace"),
+        cache_dir: std.path.join(xdg_base("XDG_CACHE_HOME", home, ".cache"), "bloodspace"),
+        state_dir: std.path.join(xdg_base("XDG_STATE_HOME", home, ".local/state"), "bloodspace"),
+        trash_dir: std.path.join(data, "Trash"), data_dir: data, home_dir: home,
+    }
+}
+
+/// Only for application state. Reject existing symlinks and insecure final modes
+/// instead of chmod'ing an unrelated directory supplied through the environment.
+pub fn ensure_private_dir(path: str) needs { std.sys.Fs } fails { bloodspace.core.AppError } {
+    if !absolute_base(path) || path == "/" || path != std.path.normalize(path) {
+        fail .InvalidInput { message: "Expected an absolute application directory" }
+    }
+    let current = ""
+    for part in path.split("/") {
+        if part.is_empty() { continue }
+        current.push("/")
+        current.push(part)
+        std.sys.Fs.create_dir_mode(current, 0o700) catch {
+            std.sys.IoError { kind: .Exists, .. } => {},
+            _ => fail .Io { message: "Cannot create application directory" },
+        }
+        let st = std.sys.Fs.lstat(current) ?? fail .Io { message: "Cannot inspect application directory" }
+        if st.kind != .Dir || (current == path && (st.mode & 0o7777) != 0o700) {
+            fail .Blocked { message: "Expected a private directory without symlinks" }
+        }
+    }
+}

@@ -1,0 +1,45 @@
+namespace bloodspace.platform.linux
+
+test "mountinfo handles escaped fields, optional propagation fields and virtual mounts" {
+    let mounts = parse_mountinfo("invalid\n21 1 8:2 /dir\\040one /mnt\\040two ro,nosuid shared:3 - ext4 /dev/foo\\134bar rw\n22 1 0:1 / /proc rw - proc proc rw\n")
+    assert mounts.len() == 2
+    assert mounts[0].root == "/dir one"
+    assert mounts[0].mount_point == "/mnt two"
+    assert mounts[0].source == "/dev/foo\\bar"
+    assert mounts[0].is_bind && mounts[0].read_only && !mounts[0].is_pseudo
+    assert mounts[1].is_pseudo && !mounts[1].is_bind
+    assert is_pseudo_fs_magic(0x9fa0) && !is_pseudo_fs_magic(0xef53)
+    assert is_pseudo_fs_type("overlay") && is_pseudo_fs_type("squashfs")
+}
+
+test "XDG defaults, absolute overrides and literal tilde expansion" {
+    let env = std.sys.EnvMap.from([("HOME", "/fixture"), ("XDG_CACHE_HOME", "/cache"), ("XDG_DATA_HOME", "/data"), ("XDG_CONFIG_HOME", "relative")])?
+    provide { std.sys.Env.Fixed(move env) } {
+        let paths = resolve_xdg_paths()?
+        assert paths.config_dir == "/fixture/.config/bloodspace"
+        assert paths.state_dir == "/fixture/.local/state/bloodspace"
+        assert paths.cache_dir == "/cache/bloodspace"
+        assert paths.trash_dir == "/data/Trash"
+        assert expand_tilde("~/x", paths.home_dir) == "/fixture/x"
+        assert expand_tilde("~", paths.home_dir) == "/fixture"
+        assert expand_tilde("~other", paths.home_dir) == "~other"
+    }
+}
+
+test "private directories and capacity on a temporary volume" {
+    provide { std.sys.Host, LinuxSys } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = t.join("state/bloodspace")?
+        ensure_private_dir(path)?
+        ensure_private_dir(path)?
+        assert (stat_path_full(path)?.mode & 0o777) == 0o700
+        let v = stat_volume(path)?
+        assert v.total_bytes > 0 && v.free_bytes + v.used_bytes == v.total_bytes
+        assert v.free_bytes >= v.available_bytes
+        let link = t.join("link")?
+        std.sys.Fs.symlink(path, link)?
+        assert (try ensure_private_dir("${link}/child")).is_err()
+        assert !std.sys.Fs.exists("${path}/child")?
+    }
+}

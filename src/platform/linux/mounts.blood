@@ -1,0 +1,164 @@
+namespace bloodspace.platform.linux
+
+pub fn ensure_not_root() needs { LinuxSys } fails { bloodspace.core.AppError } {
+    if LinuxSys.geteuid() == 0 {
+        fail .RootForbidden { message: "Bloodspace cannot run as root" }
+    }
+}
+
+/// Exclude virtual, volatile, layered and image mounts from disk attribution.
+pub fn is_pseudo_fs_magic(magic: u64) -> bool {
+    match magic & 0xffffffffu64 {
+        0x9fa0 | 0x62656572 | 0x01021994 | 0x27e0eb | 0x63677270 => true,
+        0x64626720 | 0x74726163 | 0x73636673 | 0x6165676c | 0x62656570 => true,
+        0x65735543 | 0xcafe4a11 | 0x0187 | 0x1cd1 | 0x19800202 => true,
+        0x958458f6 | 0x858458f6 | 0x794c7630 | 0x73717368 | 0xde5e81e4 => true,
+        0x42494e4d | 0xf97cff8c | 0x6e736673 => true,
+        _ => false,
+    }
+}
+
+pub fn is_pseudo_fs_type(fs_type: str) -> bool {
+    match fs_type {
+        "proc" | "sysfs" | "tmpfs" | "devtmpfs" | "cgroup" | "cgroup2" => true,
+        "debugfs" | "tracefs" | "securityfs" | "pstore" | "configfs" => true,
+        "fusectl" | "bpf" | "autofs" | "devpts" | "mqueue" | "hugetlbfs" => true,
+        "ramfs" | "overlay" | "squashfs" | "efivarfs" | "binfmt_misc" | "selinuxfs" | "nsfs" => true,
+        _ => false,
+    }
+}
+
+priv fn mount_field(s: str) -> str {
+    // Decode backslash last so a literal backslash followed by digits stays literal.
+    s.replace("\\040", " ").replace("\\011", "\t").replace("\\012", "\n").replace("\\134", "\\")
+}
+
+priv fn mount_line(line: str) -> Option<bloodspace.core.MountInfo> {
+    let fields = line.split(" ")
+    if fields.len() < 10 { return .None }
+    let sep = fields.len() - 4
+    if fields[sep] != "-" { return .None }
+    let device = fields[2].split(":")
+    if device.len() != 2 { return .None }
+    let id = std.num.parse_u64(fields[0]) ?? return .None
+    let parent = std.num.parse_u64(fields[1]) ?? return .None
+    let major = std.num.parse_u64(device[0]) ?? return .None
+    let minor = std.num.parse_u64(device[1]) ?? return .None
+    let root = mount_field(fields[3])
+    let point = mount_field(fields[4])
+    if !root.starts_with("/") || !point.starts_with("/") { return .None }
+    let opts = fields[5].split(",")
+    let fs = fields[sep + 1]
+    // mountinfo doesn't distinguish all binds from filesystem subvolumes.
+    .Some(bloodspace.core.MountInfo {
+        mount_id: id, parent_id: parent, major, minor, root: root.clone(),
+        mount_point: point, fs_type: fs.clone(), source: mount_field(fields[sep + 2]),
+        read_only: opts.contains("ro") || fields[sep + 3].split(",").contains("ro"),
+        is_pseudo: is_pseudo_fs_type(fs),
+        is_bind: opts.contains("bind") || (root != "/" && fs != "btrfs"),
+    })
+}
+
+pub fn parse_mountinfo(content: str) -> Vec<bloodspace.core.MountInfo> {
+    let out: Vec<bloodspace.core.MountInfo> = []
+    for line in content.lines() {
+        if mount_line(line) is .Some(m) { out.push(move m) }
+    }
+    out
+}
+
+pub fn read_mounts() -> Vec<bloodspace.core.MountInfo> needs { std.sys.Fs } fails { bloodspace.core.AppError } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow("/proc/self/mountinfo", 16777216) ?? fail .Io { message: "Cannot read mount table" }
+    let content = data.to_str() ?? fail .Io { message: "Invalid UTF-8 in mount table" }
+    parse_mountinfo(content)
+}
+
+@derive(Copy, Eq, Show)
+pub struct RawStatInfo {
+    pub dev: u64,
+    pub ino: u64,
+    pub mode: u64,
+    pub nlink: u64,
+    pub uid: u64,
+    pub gid: u64,
+    pub size: u64,
+    pub blocks: u64,
+    pub allocated_bytes: u64,
+    pub mtime_ns: i64,
+    pub ctime_ns: i64,
+}
+
+priv fn stat_info(fd: i32, rel: [u8], flags: u32, by_fd: bool) -> RawStatInfo needs { LinuxSys } fails { std.os.Errno } {
+    let dev: u64 = 0
+    let ino: u64 = 0
+    let mode: u64 = 0
+    let nlink: u64 = 0
+    let uid: u64 = 0
+    let gid: u64 = 0
+    let size: u64 = 0
+    let blocks: u64 = 0
+    let mtime_ns: i64 = 0
+    let ctime_ns: i64 = 0
+    if by_fd {
+        let _ = LinuxSys.fstat_full(fd, mut dev, mut ino, mut mode, mut nlink, mut uid, mut gid, mut size, mut blocks, mut mtime_ns, mut ctime_ns)?
+    } else {
+        let _ = LinuxSys.fstatat_full(fd, rel, flags, mut dev, mut ino, mut mode, mut nlink, mut uid, mut gid, mut size, mut blocks, mut mtime_ns, mut ctime_ns)?
+    }
+    if blocks > std.u64.MAX / 512 { fail std.os.Errno { code: 75 } }
+    RawStatInfo { dev, ino, mode, nlink, uid, gid, size, blocks, allocated_bytes: blocks * 512, mtime_ns, ctime_ns }
+}
+
+pub fn fstat_full_info(fd: i32) -> RawStatInfo needs { LinuxSys } fails { std.os.Errno } {
+    stat_info(fd, "", 0, true)?
+}
+
+pub fn fstatat_full_info(dirfd: i32, rel: [u8], nofollow: bool) -> RawStatInfo needs { LinuxSys } fails { std.os.Errno } {
+    stat_info(dirfd, rel, if nofollow { AT_SYMLINK_NOFOLLOW_U32 } else { 0 }, false)?
+}
+
+pub fn stat_path_full(path: [u8]) -> RawStatInfo needs { LinuxSys } fails { std.os.Errno } {
+    fstatat_full_info(std.os.AT_FDCWD, path, true)?
+}
+
+pub fn stat_volume(path: str) -> bloodspace.core.VolumeInfo needs { LinuxSys } fails { bloodspace.core.AppError } {
+    let bsize: u64 = 0
+    let frsize: u64 = 0
+    let blocks: u64 = 0
+    let free: u64 = 0
+    let avail: u64 = 0
+    let files: u64 = 0
+    let ffree: u64 = 0
+    let flags: u64 = 0
+    let st = stat_path_full(path) ?? fail .Io { message: "Cannot stat volume" }
+    if (st.mode & 0xf000) == 0xa000 { fail .Blocked { message: "Symbolic link volume" } }
+    let _ = LinuxSys.statvfs(path, mut bsize, mut frsize, mut blocks, mut free, mut avail, mut files, mut ffree, mut flags) ?? fail .Io { message: "Cannot measure volume" }
+    let unit = if frsize == 0 { bsize } else { frsize }
+    if unit == 0 || blocks > std.u64.MAX / unit || free > blocks || avail > blocks {
+        fail .Io { message: "Invalid volume counters" }
+    }
+    bloodspace.core.VolumeInfo {
+        mount_point: path.clone(), dev: st.dev, total_bytes: blocks * unit,
+        free_bytes: free * unit, available_bytes: avail * unit, used_bytes: (blocks - free) * unit,
+        total_inodes: files, free_inodes: ffree, read_only: (flags & ST_RDONLY_U64) != 0,
+    }
+}
+
+pub fn list_volumes() -> Vec<bloodspace.core.VolumeInfo> needs { std.sys.Fs, LinuxSys } fails { bloodspace.core.AppError } {
+    let mounts = read_mounts()?
+    let seen: Vec<u64> = []
+    let volumes: Vec<bloodspace.core.VolumeInfo> = []
+    for binds in [false, true] {
+        for m in mounts {
+            if m.is_pseudo || m.is_bind != binds { continue }
+            let v = stat_volume(m.mount_point) ?? continue
+            if seen.contains(v.dev) { continue }
+            seen.push(v.dev)
+            v.fs_type = m.fs_type.clone()
+            v.source = m.source.clone()
+            v.is_bind = m.is_bind
+            v.read_only = v.read_only || m.read_only
+            volumes.push(move v)
+        }
+    }
+    volumes
+}
