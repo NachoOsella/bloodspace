@@ -175,13 +175,13 @@ priv fn estimate(s: GuiState, p: Palette, w: f32, mut v: ui.View<GuiMsg>) {
         para(mut v, "no-estimate", g(s.locale, .NoSuggestions), ink(font_body(), p.text_secondary))
         return
     }
-    let h: f32 = 60.0
+    let h: f32 = 64.0
     v.stack("estimate", ui.Box { h: .Fixed { pt: h } }) { mut v =>
         dashed_frame(mut v, "frame", w, h, p.faint)
         v.row("content", ui.Box { h: .Fixed { pt: h }, gap: SP_12, align: .Center, pad: ui.Insets { left: SP_16, top: 0.0, right: SP_16, bottom: 0.0 } }) { mut v =>
             hatch(mut v, "swatch", 14.0, 14.0, p.warning)
-            v.col("copy", ui.Box { gap: SP_2 }) { mut v =>
-                v.row("figure", ui.Box { gap: SP_8, align: .Center }) { mut v =>
+            v.col("copy", ui.Box { gap: SP_4 }) { mut v =>
+                v.row("figure", ui.Box { gap: SP_12, align: .Center }) { mut v =>
                     let size = match s.data.estimated_reclaimable_bytes { .Some(est) => estimate_text(bytes_text(s, est)), .None => g(s.locale, .NoEstimate) }
                     txt(mut v, "size", size, ink(figures(font_heading()), p.text_primary))
                     txt(mut v, "what", bloodspace.i18n.t(s.locale, .MetricEstimatedReclaimable), ink(font_body(), p.text_secondary))
@@ -218,8 +218,8 @@ priv fn largest(s: GuiState, p: Palette, w: f32, mut v: ui.View<GuiMsg>) {
     let bar_w: f32 = 120.0
     v.col("largest", ui.Box {}) { mut v =>
         table_title(mut v, g(s.locale, .Largest), p, .Some((g(s.locale, .OpenExplorer), .Explorer)))
-        let head = ink(font_caption(), p.text_muted)
-        v.row("head", ui.Box { h: .Fixed { pt: ROW_H }, gap: SP_16, align: .Center, pad: ui.Insets.xy(SP_8, 0.0) }) { mut v =>
+        let head = ink(font_eyebrow(), p.text_muted)
+        v.row("head", ui.Box { h: .Fixed { pt: HEAD_H }, gap: SP_16, align: .Center, pad: ui.Insets.xy(SP_8, 0.0) }) { mut v =>
             line(mut v, "name", g(s.locale, .ColName), head)
             cell(mut v, "share", g(s.locale, .Share), bar_w, head)
             if wide {
@@ -228,6 +228,7 @@ priv fn largest(s: GuiState, p: Palette, w: f32, mut v: ui.View<GuiMsg>) {
             }
             num(mut v, "size", g(s.locale, .ColSize), 80.0, head)
         }
+        v.col("head-rule", ui.Box { pad: ui.Insets { left: SP_8, top: 0.0, right: SP_8, bottom: SP_4 } }) { mut v => hairline(mut v, "line", p.line_subtle) }
         for i in 0u64..std.num.min<u64>(top.len(), TOP_ROWS) {
             let n = top[i]
             if n.allocated_bytes == 0u64 { continue }
@@ -294,7 +295,7 @@ priv fn suggestions(s: GuiState, p: Palette, w: f32, mut v: ui.View<GuiMsg>) {
             shown += 1u64
             bleed_row(mut v, i, 36.0, row_style(p, false, s.reduced_motion)) { mut v =>
                 v.on_click(.ReviewCandidate { id: c.id.clone() })
-                let where_w: f32 = if wide { 200.0 } else { 160.0 }
+                let where_w: f32 = if wide { 216.0 } else { 164.0 }
                 let place = fit(mut v, short_path(c.path), font_body(), where_w, true)
                 cell(mut v, "path", place, where_w, ink(font_body(), p.text_primary))
                 let room = w - where_w - EFFECT_W - 80.0 - SP_16 * 3.0
