@@ -1,0 +1,92 @@
+namespace bloodspace.config
+
+test "config v1 expands roots, layers profiles and rules, and fingerprints canonical fields" {
+    let source = "schema_version = 1\n[scan]\nroots = ['~/Projects', '~']\nmax_workers = 6\n[profiles.readonly]\nplan_ttl_seconds = 60\n[[rules]]\nid='old_node_modules'\nenabled=false\n[[rules]]\nid='logs'\ndetector='logs_coredumps'\naction='tool_managed'\n"
+    let cfg = parse_and_validate_toml(source, "/fixture")?
+    assert cfg.scan.roots[0] == "/fixture/Projects"
+    assert cfg.scan.roots[1] == "/fixture"
+    assert cfg.profiles[2].max_risk == .Informational
+    assert cfg.rules.len() == default_config().rules.len() + 1
+    assert !cfg.rules[0].enabled && cfg.rules[0].source == .User
+    assert cfg.rules[1].source == .BuiltIn
+    assert cfg.rules[cfg.rules.len() - 1].action == .ToolManaged
+    assert cfg.fingerprint.len() == 64
+    assert parse_and_validate_toml(render_config_toml(cfg), "/fixture")?.fingerprint == cfg.fingerprint
+    assert parse_and_validate_toml("# foo\n${source}", "/fixture")?.fingerprint == cfg.fingerprint
+    assert parse_and_validate_toml("schema_version=1", "/fixture")?.fingerprint != cfg.fingerprint
+}
+
+test "config edits preserve comments and validate before replacing the file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("config.toml")?
+        assert load_config_file(path, dir.path())?.fingerprint.len() == 64
+        let original = "# config\nschema_version=1\n[scan]\nmax_workers = 4 # cpu\n"
+        std.sys.write_text(path, original)?
+        let cfg = edit_config_value(path, "scan.max_workers", "8", dir.path())?
+        assert cfg.scan.max_workers == 8
+        let expected = original.replace("4", "8")
+        assert std.sys.Fs.read_text(path)? == expected
+        assert (try edit_config_value(path, "scan.max_workers", "99", dir.path())).is_err()
+        assert std.sys.Fs.read_text(path)? == expected
+    }
+}
+
+test "config rejects unknown fields with source coordinates" {
+    let sections: Vec<str> = ["", "[scan]\n", "[history]\n", "[protected]\n", "[profiles.dev]\n", "[ui]\n", "[[rules]]\nid='a'\n"]
+    let locations: Vec<str> = ["typo", "scan.typo", "history.typo", "protected.typo", "profiles.dev.typo", "ui.typo", "rules[0].typo"]
+    for i in 0..sections.len() {
+        let text = "schema_version=1\n${sections[i]}  typo=true\n"
+        let ds = validate_toml_diagnostics(text, "/fixture")
+        assert ds.len() == 1
+        assert ds[0].location == locations[i]
+        assert ds[0].reason == "unknown field"
+        assert ds[0].col == 3
+        assert ds[0].line == if i == 0 { 2u64 } else if i == 6 { 4u64 } else { 3u64 }
+    }
+    let d = validate_toml_diagnostics("schema_version=1\nscan={ typo=3 }", "/fixture")
+    assert d[0].col == 8
+}
+
+test "config rejects wrong schemas, types, limits, detectors, actions and unsafe paths" {
+    let bad: Vec<str> = ["", "schema_version=2", "schema_version='1'", "schema_version=1\nscan=3"]
+    for text in bad { assert (try parse_and_validate_toml(text, "/fixture")).is_err() }
+    let invalid_fields: Vec<str> = ["scan.roots=['$(id)']", "protected.paths=['`id`']",
+        "scan.roots=[\"a\\u0000b\"]", "scan.max_workers=0", "scan.max_open_fds=4097",
+        "scan.follow_symlinks='false'", "profiles.dev.max_risk='anything'",
+        "profiles.dev.allowed_actions=['blocked']", "[[rules]]\nid='a'\ndetector='unknown'",
+        "[[rules]]\nid='old_node_modules'\naction='exec'", "[[rules]]\nid='old_node_modules'\nexclude=['$(x)']"]
+    for field in invalid_fields {
+        assert (try parse_and_validate_toml("schema_version=1\n${field}", "/fixture")).is_err()
+    }
+}
+
+test "config semantic diagnostics target the second rule and preserve TOML parse coordinates" {
+    let text = "schema_version=1\n[[rules]]\nid='old_node_modules'\n[[rules]]\nid='exact_duplicates'\n  surprise=0\n"
+    let errors = validate_toml_diagnostics(text, "/fixture")
+    assert errors[0].location == "rules[1].surprise"
+    assert errors[0].line == 6 && errors[0].col == 3
+    let syntax = validate_toml_diagnostics("schema_version=1\n[scan]\na=]", "/fixture")
+    assert syntax[0].location == "toml" && syntax[0].line == 3 && syntax[0].col == 3
+    let limits = parse_and_validate_toml("schema_version=1\nscan.max_workers=64\nscan.max_open_fds=16", "/fixture")?
+    assert limits.scan.max_workers == 64 && limits.scan.max_open_fds == 16
+}
+
+@target(os: "linux")
+test "config refuses invalid UTF-8, symlinks and nonregular inputs instead of using defaults" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("cfg")?
+        let link = dir.join("link")?
+        std.sys.Fs.write(path, [255u8])?
+        assert (try load_config_file(path, dir.path())).is_err()
+        assert (try load_config_file(dir.path(), dir.path())).is_err()
+        std.sys.write_text(path, "schema_version=1")?
+        std.sys.Fs.symlink(path, link)?
+        assert (try load_config_file(link, dir.path())).is_err()
+        assert (try edit_config_value(link, "scan.max_workers", "8", dir.path())).is_err()
+        assert std.sys.Fs.read_text(path)? == "schema_version=1"
+    }
+}

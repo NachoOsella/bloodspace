@@ -1,0 +1,384 @@
+namespace bloodspace.config
+
+priv const MAX_CONFIG_BYTES: u64 = 1048576
+
+priv fn invalid(at: str, reason: str) -> ConfigDiagnostic {
+    ConfigDiagnostic { location: at.clone(), reason: reason.clone() }
+}
+
+priv fn table(v: toml.Value, at: str) -> view Vec<toml.Entry> fails { ConfigDiagnostic } {
+    if v is .Table(fields) { return fields }
+    fail invalid(at, "expected a table")
+}
+
+priv fn array(v: toml.Value, at: str) -> view Vec<toml.Value> fails { ConfigDiagnostic } {
+    if v is .Array(items) { return items }
+    fail invalid(at, "expected an array")
+}
+
+priv fn string_value(v: toml.Value, at: str) -> str fails { ConfigDiagnostic } {
+    if v is .Str(s) { return s.clone() }
+    fail invalid(at, "expected a string")
+}
+
+priv fn boolean(v: toml.Value, at: str) -> bool fails { ConfigDiagnostic } {
+    if v is .Bool(b) { return b }
+    fail invalid(at, "expected a boolean")
+}
+
+priv fn natural(v: toml.Value, at: str) -> u64 fails { ConfigDiagnostic } {
+    if v is .Int(n) {
+        if n >= 0 { return n.to_u64() }
+    }
+    fail invalid(at, "expected a non-negative integer")
+}
+
+priv fn action(v: toml.Value, at: str) -> bloodspace.core.ActionKind fails { ConfigDiagnostic } {
+    let s = string_value(v, at)?
+    if bloodspace.core.ActionKind.from_code(s) is .Some(a) {
+        if a != .Blocked { return a }
+    }
+    fail invalid(at, "expected suggest, trash, delete or tool_managed")
+}
+
+priv fn unsafe_path(s: str) -> bool {
+    s.contains("\0") || s.contains(r"$(") || s.contains("`")
+}
+
+priv fn paths(v: toml.Value, at: str, home: str) -> Vec<str> fails { ConfigDiagnostic } {
+    let out: Vec<str> = []
+    for item in array(v, at)? {
+        let loc = "${at}[${out.len()}]"
+        let s = string_value(item, loc)?
+        if s.is_empty() || unsafe_path(s) {
+            fail invalid(loc, "expected a nonempty path without NUL or command substitution")
+        }
+        if s.starts_with("~") {
+            if (s != "~" && !s.starts_with("~/")) || !home.starts_with("/") || unsafe_path(home) {
+                fail invalid(loc, "only ~ and ~/ are supported and require an absolute home directory")
+            }
+            let suffix = if home.ends_with("/") && s.len() > 1 { 2u64 } else { 1u64 }
+            if home.len() > 4096 || s.len() - suffix > 4096 - home.len() {
+                fail invalid(loc, "expanded path exceeds 4096 bytes")
+            }
+            out.push("${home}${s[suffix..s.len()]}")
+        } else {
+            if s.len() > 4096 { fail invalid(loc, "path exceeds 4096 bytes") }
+            out.push(move s)
+        }
+    }
+    out
+}
+
+priv fn read_profiles(mut cfg: Config, v: toml.Value) fails { ConfigDiagnostic } {
+    for entry in table(v, "profiles")? {
+        let loc = "profiles.${entry.key}"
+        if entry.key.trim().is_empty() { fail invalid(loc, "profile name is required") }
+        let p = ProfileConfig { name: entry.key.clone() }
+        let idx = cfg.profiles.len()
+        for i in 0..cfg.profiles.len() {
+            if cfg.profiles[i].name == entry.key {
+                idx = i
+                p = cfg.profiles[i].clone()
+                break
+            }
+        }
+        for field in table(entry.value, loc)? {
+            let at = "${loc}.${field.key}"
+            match field.key {
+                "allowed_actions" => {
+                    p.allowed_actions.clear()
+                    for item in array(field.value, at)? {
+                        p.allowed_actions.push(action(item, at)?)
+                    }
+                },
+                "max_risk" => {
+                    let risk = string_value(field.value, at)?
+                    let .Some(level) = bloodspace.core.RiskLevel.from_code(risk) else {
+                        fail invalid(at, "expected informational, review, high_risk or protected")
+                    }
+                    p.max_risk = level
+                },
+                "plan_ttl_seconds" => { p.plan_ttl_seconds = natural(field.value, at)? },
+                _ => fail invalid(at, "unknown field"),
+            }
+        }
+        if idx == cfg.profiles.len() { cfg.profiles.push(move p) } else { cfg.profiles[idx] = move p }
+    }
+}
+
+priv fn read_rules(mut cfg: Config, v: toml.Value, home: str) fails { ConfigDiagnostic } {
+    let detectors: Vec<str> = ["large_old_files", "node_dependencies", "build_artifacts",
+        "pacman_cache", "docker_storage", "browser_app_caches", "logs_coredumps",
+        "duplicates", "ai_model_caches"]
+    let seen = Set.new<str>()
+    let rules = array(v, "rules")?
+    let builtin_count = cfg.rules.len()
+    for i in 0..rules.len() {
+        let loc = "rules[${i}]"
+        let fields = table(rules[i], loc)?
+        let id = rules[i].get_str("id") ?? ""
+        if id.trim().is_empty() { fail invalid("${loc}.id", "expected a nonempty rule id") }
+        if !seen.insert(id.clone()) { fail invalid("${loc}.id", "duplicate rule id") }
+        let r = RuleConfig { id: id.clone() }
+        let idx = builtin_count
+        for j in 0..builtin_count {
+            if cfg.rules[j].id == id {
+                r = cfg.rules[j].clone()
+                idx = j
+                break
+            }
+        }
+        r.source = .User
+        for f in fields {
+            let at = "${loc}.${f.key}"
+            match f.key {
+                "id" => (),
+                "detector" => { r.detector = string_value(f.value, at)? },
+                "description" => { r.description = string_value(f.value, at)? },
+                "roots" => { r.roots = paths(f.value, at, home)? },
+                "exclude" => { r.exclude = paths(f.value, at, home)? },
+                "min_size_bytes" => { r.min_size_bytes = natural(f.value, at)? },
+                "project_inactive_days" => { r.project_inactive_days = natural(f.value, at)? },
+                "enabled" => { r.enabled = boolean(f.value, at)? },
+                "action" => { r.action = action(f.value, at)? },
+                _ => fail invalid(at, "unknown field"),
+            }
+        }
+        if !detectors.contains(r.detector) { fail invalid("${loc}.detector", "missing or unknown detector") }
+        if idx == builtin_count { cfg.rules.push(move r) } else { cfg.rules[idx] = move r }
+    }
+}
+
+priv fn decode_config(text: str, home: str) -> Config fails { ConfigDiagnostic } {
+    if text.len() > MAX_CONFIG_BYTES { fail invalid("config", "configuration exceeds 1 MiB") }
+    let doc = toml.parse(text) catch {
+        toml.Error { line, col, msg, .. } => fail ConfigDiagnostic { location: "toml", line, col, reason: msg.clone() },
+    }
+    if doc.get_int("schema_version") != .Some(1) {
+        fail invalid("schema_version", "expected schema_version = 1")
+    }
+    let cfg = default_config()
+    let defaults: Vec<toml.Value> = []
+    for path in cfg.protected.paths { defaults.push(.Str(path.clone())) }
+    cfg.protected.paths = paths(toml.Value.Array(move defaults), "protected.paths", home)?
+    for section in table(doc, "config")? {
+        match section.key {
+            "schema_version" => (),
+            "profiles" => read_profiles(mut cfg, section.value)?,
+            "rules" => read_rules(mut cfg, section.value, home)?,
+            "scan" => {
+                for f in table(section.value, "scan")? {
+                    let at = "scan.${f.key}"
+                    match f.key {
+                        "roots" => { cfg.scan.roots = paths(f.value, at, home)? },
+                        "cross_mounts" => { cfg.scan.cross_mounts = boolean(f.value, at)? },
+                        "follow_symlinks" => { cfg.scan.follow_symlinks = boolean(f.value, at)? },
+                        "max_workers" => { cfg.scan.max_workers = natural(f.value, at)? },
+                        "max_open_fds" => { cfg.scan.max_open_fds = natural(f.value, at)? },
+                        "watch_active_roots" => { cfg.scan.watch_active_roots = boolean(f.value, at)? },
+                        _ => fail invalid(at, "unknown field"),
+                    }
+                }
+            },
+            "history" => {
+                for f in table(section.value, "history")? {
+                    let at = "history.${f.key}"
+                    match f.key {
+                        "retention_days" => { cfg.history.retention_days = natural(f.value, at)? },
+                        "max_snapshots" => { cfg.history.max_snapshots = natural(f.value, at)? },
+                        "max_index_mb" => { cfg.history.max_index_mb = natural(f.value, at)? },
+                        _ => fail invalid(at, "unknown field"),
+                    }
+                }
+            },
+            "protected" => {
+                for f in table(section.value, "protected")? {
+                    let at = "protected.${f.key}"
+                    match f.key {
+                        "paths" => { cfg.protected.paths = paths(f.value, at, home)? },
+                        _ => fail invalid(at, "unknown field"),
+                    }
+                }
+            },
+            "ui" => {
+                for f in table(section.value, "ui")? {
+                    let at = "ui.${f.key}"
+                    match f.key {
+                        "theme" => { cfg.ui.theme = string_value(f.value, at)? },
+                        "reduced_motion" => { cfg.ui.reduced_motion = boolean(f.value, at)? },
+                        "locale" => { cfg.ui.locale = string_value(f.value, at)? },
+                        "size_unit" => { cfg.ui.size_unit = string_value(f.value, at)? },
+                        _ => fail invalid(at, "unknown field"),
+                    }
+                }
+            },
+            _ => fail invalid(section.key, "unknown field"),
+        }
+    }
+    if cfg.scan.max_workers < 1 || cfg.scan.max_workers > 64 {
+        fail invalid("scan.max_workers", "expected an integer in 1..=64")
+    }
+    if cfg.scan.max_open_fds < 16 || cfg.scan.max_open_fds > 4096 {
+        fail invalid("scan.max_open_fds", "expected an integer in 16..=4096")
+    }
+    cfg.profiles.sort_by { a, b => a.name.cmp(b.name) }
+    cfg.fingerprint = bloodspace.core.sha256_hex(render_config_toml(cfg))
+    cfg
+}
+
+priv fn quoted(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str_with(mut b, s, std.json.PutStrOptions { escape_del: true })
+    b.to_str() ?? "\"\""
+}
+
+priv fn string_array(items: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for s in items { parts.push(quoted(s)) }
+    let body = std.text.join(parts, ", ")
+    "[${body}]"
+}
+
+/// Stable effective configuration. Provenance and the digest are derived, never input fields.
+pub fn render_config_toml(cfg: Config) -> str {
+    let out = "schema_version = ${cfg.schema_version}\n"
+    out.push("\n[scan]\n")
+    out.push("roots = ${string_array(cfg.scan.roots)}\n")
+    out.push("cross_mounts = ${cfg.scan.cross_mounts}\n")
+    out.push("follow_symlinks = ${cfg.scan.follow_symlinks}\n")
+    out.push("max_workers = ${cfg.scan.max_workers}\n")
+    out.push("max_open_fds = ${cfg.scan.max_open_fds}\n")
+    out.push("watch_active_roots = ${cfg.scan.watch_active_roots}\n")
+    out.push("\n[history]\n")
+    out.push("retention_days = ${cfg.history.retention_days}\n")
+    out.push("max_snapshots = ${cfg.history.max_snapshots}\n")
+    out.push("max_index_mb = ${cfg.history.max_index_mb}\n")
+    out.push("\n[protected]\n")
+    out.push("paths = ${string_array(cfg.protected.paths)}\n")
+    out.push("\n[ui]\n")
+    out.push("theme = ${quoted(cfg.ui.theme)}\n")
+    out.push("reduced_motion = ${cfg.ui.reduced_motion}\n")
+    out.push("locale = ${quoted(cfg.ui.locale)}\n")
+    out.push("size_unit = ${quoted(cfg.ui.size_unit)}\n")
+    for p in cfg.profiles {
+        let actions: Vec<str> = []
+        for a in p.allowed_actions { actions.push(a.code()) }
+        out.push("\n[profiles.${quoted(p.name)}]\n")
+        out.push("allowed_actions = ${string_array(actions)}\n")
+        out.push("max_risk = ${quoted(p.max_risk.code())}\n")
+        out.push("plan_ttl_seconds = ${p.plan_ttl_seconds}\n")
+    }
+    for r in cfg.rules {
+        out.push("\n[[rules]]\n")
+        out.push("id = ${quoted(r.id)}\ndetector = ${quoted(r.detector)}\n")
+        out.push("description = ${quoted(r.description)}\n")
+        out.push("roots = ${string_array(r.roots)}\nexclude = ${string_array(r.exclude)}\n")
+        out.push("min_size_bytes = ${r.min_size_bytes}\nproject_inactive_days = ${r.project_inactive_days}\n")
+        out.push("enabled = ${r.enabled}\naction = ${quoted(r.action.code())}\n")
+    }
+    out
+}
+
+pub fn parse_and_validate_toml(text: str, home_dir: str) -> Config fails { bloodspace.core.AppError } {
+    decode_config(text, home_dir) catch {
+        ConfigDiagnostic { location, reason, .. } => fail .ConfigInvalid { location: location.clone(), message: reason.clone() },
+    }
+}
+
+priv fn read_config(path: str) -> str needs { std.sys.Fs } fails { bloodspace.core.AppError } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_CONFIG_BYTES) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return "schema_version = 1\n",
+        std.sys.IoError { .. } => fail .Io { message: "cannot read regular configuration file (1 MiB limit)" },
+    }
+    bytes.to_str() catch {
+        std.Malformed { .. } => fail .ConfigInvalid { location: "config", message: "expected UTF-8" },
+    }
+}
+
+pub fn load_config_file(path: str, home_dir: str) -> Config needs { std.sys.Fs } fails { bloodspace.core.AppError } {
+    parse_and_validate_toml(read_config(path)?, home_dir)?
+}
+
+pub fn edit_config_value(path: str, key_path: str, raw_value: str, home_dir: str) -> Config
+    needs { std.sys.Fs } fails { bloodspace.core.AppError } {
+    let source = read_config(path)?
+    let edited = toml.set_value(source, key_path, raw_value) catch {
+        e => fail .ConfigInvalid { location: key_path.clone(), message: "invalid TOML edit: $e" },
+    }
+    let cfg = parse_and_validate_toml(edited, home_dir)?
+    std.sys.Fs.write_atomic(path, edited) catch {
+        std.sys.IoError { .. } => fail .Io { message: "cannot atomically replace configuration" },
+    }
+    cfg
+}
+
+// Resolve semantic paths against the lossless tree only on validation failure.
+// This handles quoted/dotted keys and repeated [[rules]] without searching comments.
+priv fn field_path(base: str, key: str) -> str {
+    if base.is_empty() { key.clone() } else { "${base}.${key}" }
+}
+
+priv fn value_offset(v: toml.CstValue, base: str, target: str) -> Option<u64> {
+    if v is .InlineTable(t) {
+        for e in t.entries {
+            let path = base.clone()
+            for key in e.keys {
+                path = field_path(path, key.name)
+                if path == target { return .Some(key.span.start) }
+            }
+            if value_offset(e.value, path, target) is .Some(n) { return .Some(n) }
+        }
+    }
+    if v is .Array(a) {
+        for i in 0..a.items.len() {
+            let path = "${base}[${i}]"
+            if path == target { return .Some(a.items[i].value_span.start) }
+            if value_offset(a.items[i].value, path, target) is .Some(n) { return .Some(n) }
+        }
+    }
+    .None
+}
+
+priv fn location_offset(text: str, target: str) -> u64 {
+    let doc = toml.parse_cst_bytes_with(text, .V1_1) catch { toml.Error { offset, .. } => return offset }
+    let fallback = 0u64
+    for s in doc.sections {
+        let base = ""
+        for i in 0..s.addr.len() {
+            let part = s.addr[i]
+            base = field_path(base, part.key)
+            if base == target { return s.header_keys[i].span.start }
+            if part.aot_index is .Some(idx) { base.push("[${idx}]") }
+            if target.starts_with("${base}.") { fallback = s.header_line_span.start }
+        }
+        for item in s.items {
+            if item is .Entry(e) {
+                let path = base.clone()
+                for key in e.keys {
+                    path = field_path(path, key.name)
+                    if path == target { return key.span.start }
+                }
+                if value_offset(e.value, path, target) is .Some(n) { return n }
+            }
+        }
+    }
+    fallback
+}
+
+/// Report the first blocking diagnostic with one-based Unicode scalar coordinates.
+pub fn validate_toml_diagnostics(text: str, home_dir: str) -> Vec<ConfigDiagnostic> {
+    let result = try decode_config(text, home_dir)
+    let .Err(d) = move result else { return [] }
+    if d.line != 0 { return [move d] }
+    let n = if text.len() > MAX_CONFIG_BYTES { 0u64 } else { location_offset(text, d.location) }
+    let line = 1u64
+    let col = 1u64
+    for c in text[0..n].chars() {
+        if c == '\n' {
+            line += 1
+            col = 1
+        } else { col += 1 }
+    }
+    [ConfigDiagnostic { location: d.location.clone(), reason: d.reason.clone(), line, col }]
+}

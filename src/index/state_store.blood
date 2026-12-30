@@ -1,0 +1,376 @@
+namespace bloodspace.index
+
+// Durable state never references the disposable index by foreign key. A plan
+// retains its original snapshot ID and item identities even after cache pruning.
+priv const STATE_V1: str = """
+    CREATE TABLE plans (
+        schema_version INTEGER NOT NULL, plan_id TEXT NOT NULL, snapshot_id TEXT NOT NULL,
+        profile TEXT NOT NULL, status TEXT NOT NULL, created_at_ns INTEGER NOT NULL,
+        expires_at_ns INTEGER NOT NULL, config_digest TEXT NOT NULL, plan_digest TEXT NOT NULL,
+        estimated_immediate_reclaim_bytes INTEGER NOT NULL, estimated_trashed_bytes INTEGER NOT NULL,
+        requires_authorization INTEGER NOT NULL,
+        PRIMARY KEY(plan_id), UNIQUE(plan_id,plan_digest), UNIQUE(plan_id,plan_digest,config_digest)
+    );
+    CREATE INDEX plan_history ON plans(created_at_ns DESC,plan_id);
+    CREATE TABLE plan_items (
+        plan_id TEXT NOT NULL REFERENCES plans(plan_id), bucket INTEGER NOT NULL, pos INTEGER NOT NULL,
+        id TEXT NOT NULL, detector TEXT NOT NULL, rule_id TEXT, path TEXT NOT NULL,
+        raw_path BLOB NOT NULL, root_path TEXT NOT NULL, dev INTEGER NOT NULL, ino INTEGER NOT NULL,
+        kind TEXT NOT NULL, logical_bytes INTEGER NOT NULL, allocated_bytes INTEGER NOT NULL,
+        mtime_ns INTEGER NOT NULL, ctime_ns INTEGER NOT NULL, nlink INTEGER NOT NULL, risk TEXT NOT NULL,
+        action TEXT NOT NULL, reversibility TEXT NOT NULL, reason_code TEXT NOT NULL,
+        reason TEXT NOT NULL, side_effects TEXT NOT NULL, excluded INTEGER NOT NULL, blocked_reason TEXT,
+        PRIMARY KEY(plan_id,bucket,pos), UNIQUE(plan_id,id)
+    );
+    CREATE TABLE auth_tokens (
+        token_id TEXT NOT NULL, plan_id TEXT NOT NULL, plan_digest TEXT NOT NULL,
+        config_digest TEXT NOT NULL, issued_at_ns INTEGER NOT NULL, expires_at_ns INTEGER NOT NULL,
+        channel TEXT NOT NULL, signature TEXT NOT NULL, revoked INTEGER NOT NULL,
+        PRIMARY KEY(token_id),
+        FOREIGN KEY(plan_id,plan_digest,config_digest) REFERENCES plans(plan_id,plan_digest,config_digest)
+    );
+    CREATE INDEX token_history ON auth_tokens(plan_id,issued_at_ns DESC);
+    CREATE TABLE operations (
+        operation_id TEXT NOT NULL, plan_id TEXT NOT NULL, plan_digest TEXT NOT NULL,
+        started_at_ns INTEGER NOT NULL, completed_at_ns INTEGER, status TEXT NOT NULL,
+        observed_avail_before_bytes INTEGER, observed_avail_after_bytes INTEGER,
+        observed_freed_delta_bytes INTEGER, trashed_bytes INTEGER NOT NULL,
+        deleted_bytes INTEGER NOT NULL, items_succeeded INTEGER NOT NULL, items_skipped INTEGER NOT NULL,
+        items_failed INTEGER NOT NULL,
+        PRIMARY KEY(operation_id), FOREIGN KEY(plan_id,plan_digest) REFERENCES plans(plan_id,plan_digest)
+    );
+    CREATE INDEX operation_history ON operations(started_at_ns DESC,operation_id);
+    CREATE TABLE journal (
+        operation_id TEXT NOT NULL REFERENCES operations(operation_id), pos INTEGER NOT NULL,
+        item_id TEXT NOT NULL, path TEXT NOT NULL, action TEXT NOT NULL, state TEXT NOT NULL,
+        dev INTEGER NOT NULL, ino INTEGER NOT NULL, logical_bytes INTEGER NOT NULL,
+        allocated_bytes INTEGER NOT NULL, trash_file_path TEXT, trash_info_path TEXT,
+        restorable INTEGER NOT NULL, message TEXT, updated_at_ns INTEGER NOT NULL,
+        PRIMARY KEY(operation_id,item_id), UNIQUE(operation_id,pos)
+    );
+    """
+
+pub fn migrate_state(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    migrate(mut db, "state", [STATE_V1])?
+}
+
+pub fn open_state(path: str) -> bsqlite.Database
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let db = connect(path, true)?
+    errdefer bsqlite.Database.close(move db)
+    migrate_state(mut db)?
+    move db
+}
+
+// Several domain from_code helpers return fallback variants. Recovery must
+// reject unknown codes, especially an unknown journal state or action.
+priv fn read_status(r: bsqlite.OutRow, i: u64) -> bloodspace.core.PlanStatus fails { bsqlite.Error } {
+    let s = string_col(r, i)?
+    let status = bloodspace.core.PlanStatus.from_code(s)
+    if status.code() != s { fail .Corrupt }
+    status
+}
+
+priv fn read_state(r: bsqlite.OutRow, i: u64) -> bloodspace.core.JournalState fails { bsqlite.Error } {
+    let s = string_col(r, i)?
+    let state = bloodspace.core.JournalState.from_code(s)
+    if state.code() != s { fail .Corrupt }
+    state
+}
+
+priv fn read_action(r: bsqlite.OutRow, i: u64) -> bloodspace.core.ActionKind fails { bsqlite.Error } {
+    let .Some(a) = bloodspace.core.ActionKind.from_code(string_col(r, i)?) else { fail .Corrupt }
+    a
+}
+
+priv fn read_risk(r: bsqlite.OutRow, i: u64) -> bloodspace.core.RiskLevel fails { bsqlite.Error } {
+    let .Some(level) = bloodspace.core.RiskLevel.from_code(string_col(r, i)?) else { fail .Corrupt }
+    level
+}
+
+priv fn read_reversibility(r: bsqlite.OutRow, i: u64) -> bloodspace.core.Reversibility fails { bsqlite.Error } {
+    match string_col(r, i)? {
+        "trash_recoverable" => .TrashRecoverable,
+        "irreversible" => .Irreversible,
+        "read_only" => .NoneReadOnly,
+        _ => fail .Corrupt,
+    }
+}
+
+priv const PLAN_COLUMNS: str = """
+    schema_version, plan_id, snapshot_id, profile, status, created_at_ns, expires_at_ns, config_digest,
+    plan_digest, estimated_immediate_reclaim_bytes, estimated_trashed_bytes, requires_authorization
+    """
+
+priv const ITEM_COLUMNS: str = """
+    id, detector, rule_id, path, raw_path, root_path, dev, ino, kind, logical_bytes, allocated_bytes,
+    mtime_ns, ctime_ns, nlink, risk, action, reversibility, reason_code, reason, side_effects, excluded,
+    blocked_reason
+    """
+
+priv fn save_items(mut db: bsqlite.Database, id: str, excluded: bool, items: [bloodspace.core.PlanItem])
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    for i in 0..items.len() {
+        let item = items[i]
+        let sql = "INSERT INTO plan_items(plan_id,bucket,pos,${ITEM_COLUMNS}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+        let _ = db.exec_params(sql, [
+            txt(id), flag(excluded), uint(i)?, txt(item.id), txt(item.detector), opt_text(item.rule_id),
+            txt(item.path), .Blob(item.raw_path.clone()), txt(item.root_path), word(item.dev),
+            word(item.ino), txt(item.kind.code()), uint(item.logical_bytes)?, uint(item.allocated_bytes)?,
+            .Int(item.mtime_ns), .Int(item.ctime_ns), uint(item.nlink)?, txt(item.risk.code()),
+            txt(item.action.code()), txt(item.reversibility.code()), txt(item.reason_code),
+            txt(item.reason), txt(item.side_effects), flag(item.excluded), opt_text(item.blocked_reason),
+        ])?
+    }
+}
+
+pub fn save_plan(mut db: bsqlite.Database, plan: bloodspace.core.CleanupPlan)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    if plan.schema_version != bloodspace.core.SCHEMA_VERSION { fail .Unsupported }
+    db.transaction_immediate() { mut tx =>
+        let _ = tx.exec_params("INSERT INTO plans(${PLAN_COLUMNS}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", [
+            uint(plan.schema_version)?, txt(plan.plan_id), txt(plan.snapshot_id), txt(plan.profile),
+            txt(plan.status.code()), .Int(plan.created_at_ns), .Int(plan.expires_at_ns),
+            txt(plan.config_digest), txt(plan.plan_digest), uint(plan.estimated_immediate_reclaim_bytes)?,
+            uint(plan.estimated_trashed_bytes)?, flag(plan.requires_authorization),
+        ])?
+        save_items(mut tx, plan.plan_id, false, plan.items)?
+        save_items(mut tx, plan.plan_id, true, plan.excluded_items)?
+    }?
+}
+
+priv fn load_items(mut db: bsqlite.Database, id: str, excluded: bool) -> Vec<bloodspace.core.PlanItem>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT ${ITEM_COLUMNS} FROM plan_items WHERE plan_id=? AND bucket=? ORDER BY pos",
+        [txt(id), flag(excluded)])?
+    let items: Vec<bloodspace.core.PlanItem> = []
+    for r in rows.rows {
+        items.push(bloodspace.core.PlanItem {
+            id: string_col(r, 0)?, detector: string_col(r, 1)?, rule_id: maybe_text(r, 2)?,
+            path: string_col(r, 3)?, raw_path: bytes_col(r, 4)?, root_path: string_col(r, 5)?,
+            dev: read_word(r, 6)?, ino: read_word(r, 7)?, kind: entry_kind(r, 8)?,
+            logical_bytes: number(r, 9)?, allocated_bytes: number(r, 10)?, mtime_ns: integer(r, 11)?,
+            ctime_ns: integer(r, 12)?, nlink: number(r, 13)?, risk: read_risk(r, 14)?,
+            action: read_action(r, 15)?, reversibility: read_reversibility(r, 16)?,
+            reason_code: string_col(r, 17)?, reason: string_col(r, 18)?, side_effects: string_col(r, 19)?,
+            excluded: truth(r, 20)?, blocked_reason: maybe_text(r, 21)?,
+        })
+    }
+    items
+}
+
+priv fn plans(mut db: bsqlite.Database, id: Option<str>, limit: u64) -> Vec<bloodspace.core.CleanupPlan>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction() { mut tx =>
+        let rows = tx.query_params("SELECT ${PLAN_COLUMNS} FROM plans WHERE (?1 IS NULL OR plan_id=?1) ORDER BY created_at_ns DESC,plan_id LIMIT ?2", [opt_text(id), page(limit)])?
+        let out: Vec<bloodspace.core.CleanupPlan> = []
+        for r in rows.rows {
+            if number(r, 0)? != bloodspace.core.SCHEMA_VERSION { fail bsqlite.Error.Unsupported }
+            let key = string_col(r, 1)?
+            out.push(bloodspace.core.CleanupPlan {
+                schema_version: number(r, 0)?, plan_id: string_col(r, 1)?, snapshot_id: string_col(r, 2)?,
+                profile: string_col(r, 3)?, status: read_status(r, 4)?, created_at_ns: integer(r, 5)?,
+                expires_at_ns: integer(r, 6)?, config_digest: string_col(r, 7)?,
+                plan_digest: string_col(r, 8)?, estimated_immediate_reclaim_bytes: number(r, 9)?,
+                estimated_trashed_bytes: number(r, 10)?, requires_authorization: truth(r, 11)?,
+                items: load_items(mut tx, key, false)?,
+                excluded_items: load_items(mut tx, key, true)?,
+            })
+        }
+        out
+    }?
+}
+
+pub fn load_plan(mut db: bsqlite.Database, plan_id: str) -> Option<bloodspace.core.CleanupPlan>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    plans(mut db, .Some(plan_id.clone()), 1)?.get_cloned(0)
+}
+
+pub fn list_plans(mut db: bsqlite.Database, limit: u64) -> Vec<bloodspace.core.CleanupPlan>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    plans(mut db, .None, limit)?
+}
+
+pub fn update_plan_status(mut db: bsqlite.Database, plan_id: str, status: bloodspace.core.PlanStatus)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    if db.exec_params("UPDATE plans SET status=? WHERE plan_id=?", [txt(status.code()), txt(plan_id)])? != 1 {
+        fail .NotFound
+    }
+}
+
+priv const TOKEN_COLUMNS: str = """
+    token_id, plan_id, plan_digest, config_digest, issued_at_ns, expires_at_ns, channel, signature,
+    revoked
+    """
+
+pub fn save_auth_token(mut db: bsqlite.Database, tok: bloodspace.core.AuthToken)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("INSERT INTO auth_tokens(${TOKEN_COLUMNS}) VALUES (?,?,?,?,?,?,?,?,?)", [
+        txt(tok.token_id), txt(tok.plan_id), txt(tok.plan_digest), txt(tok.config_digest),
+        .Int(tok.issued_at_ns), .Int(tok.expires_at_ns), txt(tok.channel), txt(tok.signature),
+        flag(tok.revoked),
+    ])?
+}
+
+/// Return the newest record even if revoked. Never fall back to older approvals.
+/// A stored token still requires independent signature, expiry and scope validation.
+pub fn load_auth_for_plan(mut db: bsqlite.Database, plan_id: str) -> Option<bloodspace.core.AuthToken>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT ${TOKEN_COLUMNS} FROM auth_tokens WHERE plan_id=? ORDER BY issued_at_ns DESC,rowid DESC LIMIT 1", [txt(plan_id)])?
+    if rows.len() == 0 { return .None }
+    let r = rows.rows[0]
+    .Some(bloodspace.core.AuthToken {
+        token_id: string_col(r, 0)?, plan_id: string_col(r, 1)?, plan_digest: string_col(r, 2)?,
+        config_digest: string_col(r, 3)?, issued_at_ns: integer(r, 4)?, expires_at_ns: integer(r, 5)?,
+        channel: string_col(r, 6)?, signature: string_col(r, 7)?, revoked: truth(r, 8)?,
+    })
+}
+
+pub fn revoke_auth_token(mut db: bsqlite.Database, token_id: str)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    if db.exec_params("UPDATE auth_tokens SET revoked=1 WHERE token_id=?", [txt(token_id)])? != 1 {
+        fail .NotFound
+    }
+}
+
+priv const OP_COLUMNS: str = """
+    operation_id, plan_id, plan_digest, started_at_ns, completed_at_ns, status,
+    observed_avail_before_bytes, observed_avail_after_bytes, observed_freed_delta_bytes, trashed_bytes,
+    deleted_bytes, items_succeeded, items_skipped, items_failed
+    """
+
+priv const JOURNAL_COLUMNS: str = """
+    item_id, path, action, state, dev, ino, logical_bytes, allocated_bytes, trash_file_path,
+    trash_info_path, restorable, message, updated_at_ns
+    """
+
+pub fn save_operation(mut db: bsqlite.Database, op: bloodspace.core.OperationRecord)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate() { mut tx =>
+        let _ = tx.exec_params("INSERT INTO operations(${OP_COLUMNS}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", [
+            txt(op.operation_id), txt(op.plan_id), txt(op.plan_digest), .Int(op.started_at_ns),
+            opt_int(op.completed_at_ns), txt(op.status), opt_uint(op.observed_avail_before_bytes)?,
+            opt_uint(op.observed_avail_after_bytes)?, opt_int(op.observed_freed_delta_bytes),
+            uint(op.trashed_bytes)?, uint(op.deleted_bytes)?, uint(op.items_succeeded)?,
+            uint(op.items_skipped)?, uint(op.items_failed)?,
+        ])?
+        for i in 0..op.items.len() {
+            let item = op.items[i]
+            let sql = "INSERT INTO journal(operation_id,pos,${JOURNAL_COLUMNS}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+            let _ = tx.exec_params(sql, [
+                txt(op.operation_id), uint(i)?, txt(item.item_id), txt(item.path),
+                txt(item.action.code()), txt(item.state.code()), word(item.dev), word(item.ino),
+                uint(item.logical_bytes)?, uint(item.allocated_bytes)?, opt_text(item.trash_file_path),
+                opt_text(item.trash_info_path), flag(item.restorable), opt_text(item.message),
+                .Int(item.updated_at_ns),
+            ])?
+        }
+    }?
+}
+
+/// Update recovery information without replacing the original target identity.
+pub fn update_journal_item(mut db: bsqlite.Database, op_id: str, item: bloodspace.core.JournalItem)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = """
+        UPDATE journal SET state=?,trash_file_path=?,trash_info_path=?,restorable=?,message=?,updated_at_ns=?
+        WHERE operation_id=? AND item_id=? AND path=? AND action=? AND dev=? AND ino=?
+          AND logical_bytes=? AND allocated_bytes=? AND updated_at_ns<=?
+        """
+    let n = db.exec_params(sql, [
+        txt(item.state.code()), opt_text(item.trash_file_path), opt_text(item.trash_info_path),
+        flag(item.restorable), opt_text(item.message), .Int(item.updated_at_ns), txt(op_id), txt(item.item_id),
+        txt(item.path), txt(item.action.code()), word(item.dev), word(item.ino),
+        uint(item.logical_bytes)?, uint(item.allocated_bytes)?, .Int(item.updated_at_ns),
+    ])?
+    if n != 1 { fail .Constraint }
+}
+
+pub fn finish_operation(mut db: bsqlite.Database, op: bloodspace.core.OperationRecord)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    if op.completed_at_ns.is_none() || op.status == "in_progress" { fail .Usage }
+    db.transaction_immediate() { mut tx =>
+        let sql = """
+            UPDATE operations SET
+            completed_at_ns=?, status=?, observed_avail_before_bytes=?, observed_avail_after_bytes=?,
+            observed_freed_delta_bytes=?, trashed_bytes=?, deleted_bytes=?, items_succeeded=?,
+            items_skipped=?, items_failed=?
+            WHERE operation_id=? AND plan_id=? AND plan_digest=? AND started_at_ns=? AND completed_at_ns IS NULL
+            """
+        let n = tx.exec_params(sql, [
+            opt_int(op.completed_at_ns), txt(op.status), opt_uint(op.observed_avail_before_bytes)?,
+            opt_uint(op.observed_avail_after_bytes)?, opt_int(op.observed_freed_delta_bytes),
+            uint(op.trashed_bytes)?, uint(op.deleted_bytes)?, uint(op.items_succeeded)?,
+            uint(op.items_skipped)?, uint(op.items_failed)?,
+            txt(op.operation_id), txt(op.plan_id), txt(op.plan_digest), .Int(op.started_at_ns),
+        ])?
+        if n != 1 { fail bsqlite.Error.Constraint }
+        for item in op.items {
+            if item.state != .Planned && item.state != .Executing {
+                update_journal_item(mut tx, op.operation_id, item)?
+            }
+        }
+        let pending = tx.query_params("SELECT 1 FROM journal WHERE operation_id=? AND state IN ('planned','executing') LIMIT 1",
+            [txt(op.operation_id)])?
+        if pending.len() != 0 { fail bsqlite.Error.Constraint }
+    }?
+    checkpoint(mut db)?
+}
+
+priv fn journal_items(mut db: bsqlite.Database, id: str) -> Vec<bloodspace.core.JournalItem>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT ${JOURNAL_COLUMNS} FROM journal WHERE operation_id=? ORDER BY pos", [txt(id)])?
+    let items: Vec<bloodspace.core.JournalItem> = []
+    for r in rows.rows {
+        items.push(bloodspace.core.JournalItem {
+            item_id: string_col(r, 0)?, path: string_col(r, 1)?, action: read_action(r, 2)?,
+            state: read_state(r, 3)?, dev: read_word(r, 4)?, ino: read_word(r, 5)?,
+            logical_bytes: number(r, 6)?, allocated_bytes: number(r, 7)?,
+            trash_file_path: maybe_text(r, 8)?, trash_info_path: maybe_text(r, 9)?,
+            restorable: truth(r, 10)?, message: maybe_text(r, 11)?, updated_at_ns: integer(r, 12)?,
+        })
+    }
+    items
+}
+
+priv fn operations(mut db: bsqlite.Database, id: Option<str>, incomplete: bool, limit: u64) -> Vec<bloodspace.core.OperationRecord>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction() { mut tx =>
+        let sql = """
+            SELECT ${OP_COLUMNS} FROM operations
+            WHERE (?1 IS NULL OR operation_id=?1)
+              AND (?2=0 OR completed_at_ns IS NULL OR status='in_progress')
+            ORDER BY started_at_ns DESC,operation_id LIMIT ?3
+            """
+        let rows = tx.query_params(sql, [opt_text(id), flag(incomplete), page(limit)])?
+        let out: Vec<bloodspace.core.OperationRecord> = []
+        for r in rows.rows {
+            out.push(bloodspace.core.OperationRecord {
+                operation_id: string_col(r, 0)?, plan_id: string_col(r, 1)?,
+                plan_digest: string_col(r, 2)?, started_at_ns: integer(r, 3)?,
+                completed_at_ns: maybe_int(r, 4)?, status: string_col(r, 5)?,
+                observed_avail_before_bytes: maybe_number(r, 6)?,
+                observed_avail_after_bytes: maybe_number(r, 7)?,
+                observed_freed_delta_bytes: maybe_int(r, 8)?, trashed_bytes: number(r, 9)?,
+                deleted_bytes: number(r, 10)?, items_succeeded: number(r, 11)?,
+                items_skipped: number(r, 12)?, items_failed: number(r, 13)?,
+                items: journal_items(mut tx, string_col(r, 0)?)?,
+            })
+        }
+        out
+    }?
+}
+
+pub fn load_operation(mut db: bsqlite.Database, op_id: str) -> Option<bloodspace.core.OperationRecord>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    operations(mut db, .Some(op_id.clone()), false, 1)?.get_cloned(0)
+}
+
+pub fn list_operations(mut db: bsqlite.Database, limit: u64) -> Vec<bloodspace.core.OperationRecord>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    operations(mut db, .None, false, limit)?
+}
+
+pub fn list_incomplete_operations(mut db: bsqlite.Database) -> Vec<bloodspace.core.OperationRecord>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    operations(mut db, .None, true, std.u64.MAX)?
+}

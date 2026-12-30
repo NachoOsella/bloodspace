@@ -1,0 +1,114 @@
+namespace bloodspace.index
+
+pub struct InvalidationHint {
+    pub root_path: str,
+    pub changed_path: str,
+    pub kind: str,
+    pub requires_full_rescan: bool,
+    pub reason: str,
+}
+
+priv struct WatchedRoot {
+    id: u32,
+    path: str,
+}
+
+pub linear struct ScopeWatcher {
+    priv handle: watch.Watch,
+    priv roots: Vec<WatchedRoot>,
+    priv errors: u64,
+    priv pending: Vec<InvalidationHint>,
+}
+
+pub fn open_watcher(ignore_patterns: Vec<str>, coalesce_ms: u64) -> ScopeWatcher
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let cfg = watch.Config { ignore: ignore_patterns.clone(), coalesce_ms, gitignore: false }
+    ScopeWatcher { handle: watch.Watch.open(move cfg)?, roots: [], errors: 0, pending: [] }
+}
+
+pub fn close_watcher(move w: ScopeWatcher) needs { std.sys.Fs } {
+    let ScopeWatcher { handle, .. } = move w
+    watch.Watch.close(move handle)
+}
+
+priv fn rescan_hint(root: str, reason: str) -> InvalidationHint {
+    InvalidationHint {
+        root_path: root.clone(), changed_path: root.clone(), kind: "rescan",
+        requires_full_rescan: true, reason: reason.clone(),
+    }
+}
+
+pub fn attach_root(mut w: ScopeWatcher, root_path: str) -> bool needs { std.sys.Fs } {
+    if root_path.starts_with("/") && !root_path.contains("\0") {
+        if w.handle.attach(root_path) is .Some(id) {
+            for root in w.roots {
+                if root.path == root_path && root.id == id { return true }
+            }
+            w.roots.push(WatchedRoot { id, path: root_path.clone() })
+            return true
+        }
+    }
+    w.pending.push(rescan_hint(root_path, "watch_attach_failed"))
+    false
+}
+
+priv fn under_root(path: str, root: str) -> bool {
+    path == root || (path.starts_with(root) && (root.ends_with("/") || path.byte(root.len()) == '/'))
+}
+
+/// Events are advisory. Backend failures and lost events require reconciliation
+/// even when next_batch returned zero ordinary events.
+pub fn poll_hints(mut w: ScopeWatcher, wait_ms: u64) -> Vec<InvalidationHint>
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    let hints = std.mem.take(mut w.pending)
+    let events: Vec<watch.Event> = []
+    let overflow: Vec<watch.Overflow> = []
+    let wait = if hints.is_empty() { wait_ms } else { 0u64 }
+    let batch = try w.handle.next_batch(mut events, wait)
+    let _ = w.handle.take_overflow(mut overflow)
+    let errors = w.handle.watch_errors()
+    let failed = batch.is_err() || errors != w.errors
+    w.errors = errors
+    for root in w.roots {
+        let lost = false
+        for o in overflow {
+            if o.root_id == root.id { lost = true }
+        }
+        if lost || failed {
+            let reason = if lost { "watch_overflow" } else { "watch_error" }
+            hints.push(rescan_hint(root.path, reason))
+            continue
+        }
+        for e in events {
+            if !under_root(e.path, root.path) { continue }
+            let kind = match e.kind {
+                .Create => "create",
+                .Update => "update",
+                .Delete => "delete",
+            }
+            hints.push(InvalidationHint {
+                root_path: root.path.clone(), changed_path: e.path.clone(), kind,
+                requires_full_rescan: false, reason: "watch_event",
+            })
+        }
+    }
+    hints
+}
+
+/// Coalesce many events into one update per root. Lost coverage takes priority.
+pub fn apply_hints_to_index(mut db: bsqlite.Database, hints: [InvalidationHint]) -> u64
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    if hints.is_empty() { return 0 }
+    db.transaction_immediate() { mut tx =>
+        let seen = Set.new<str>()
+        let count = 0u64
+        for full in [true, false] {
+            for h in hints {
+                if h.requires_full_rescan == full && seen.insert(h.root_path.clone()) {
+                    count += mark_snapshot_stale(mut tx, h.root_path, h.reason)?
+                }
+            }
+        }
+        count
+    }?
+}
