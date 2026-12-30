@@ -1,0 +1,102 @@
+namespace bloodspace.platform.linux
+
+/// Linux openat2 resolve flags (from <linux/openat2.h>).
+pub const RESOLVE_NO_XDEV: u64 = 0x01u64
+pub const RESOLVE_NO_MAGICLINKS: u64 = 0x02u64
+pub const RESOLVE_NO_SYMLINKS: u64 = 0x04u64
+pub const RESOLVE_BENEATH: u64 = 0x08u64
+pub const RESOLVE_IN_ROOT: u64 = 0x10u64
+
+/// Common open(2) / *at flags for Linux x86_64.
+pub const O_RDONLY_U64: u64 = 0u64
+pub const O_DIRECTORY_U64: u64 = 0x10000u64
+pub const O_NOFOLLOW_U64: u64 = 0x20000u64
+pub const O_NONBLOCK_U64: u64 = 0x800u64
+pub const O_PATH_U64: u64 = 0x200000u64
+
+pub const AT_SYMLINK_NOFOLLOW_U32: u32 = 0x100u32
+pub const AT_REMOVEDIR_U32: u32 = 0x200u32
+pub const ST_RDONLY_U64: u64 = 1u64
+
+/// Thin C11 FFI boundary to Linux kernel/POSIX primitives absent from std.os 0.0.25.
+/// Implemented in src/platform/linux/native/bs_linux.c.
+pub shareable extern service LinuxSys {
+    fn abi_version() -> u32 = "bs_linux_abi_version"
+    fn geteuid() -> u32 = "bs_linux_geteuid"
+    fn statvfs(
+        path: [u8],
+        mut bsize: u64,
+        mut frsize: u64,
+        mut blocks: u64,
+        mut bfree: u64,
+        mut bavail: u64,
+        mut files: u64,
+        mut ffree: u64,
+        mut flag: u64,
+    ) -> i32 fails { std.os.Errno } = "bs_linux_statvfs"
+    fn openat2(
+        dirfd: i32,
+        rel: [u8],
+        flags: u64,
+        resolve_flags: u64,
+    ) -> i32 fails { std.os.Errno } = "bs_linux_openat2"
+    fn fstatat_full(
+        dirfd: i32,
+        rel: [u8],
+        at_flags: u32,
+        mut dev: u64,
+        mut ino: u64,
+        mut mode: u64,
+        mut nlink: u64,
+        mut uid: u64,
+        mut gid: u64,
+        mut size: u64,
+        mut blocks: u64,
+        mut mtime_ns: i64,
+        mut ctime_ns: i64,
+    ) -> i32 fails { std.os.Errno } = "bs_linux_fstatat_full"
+    fn fstat_full(
+        fd: i32,
+        mut dev: u64,
+        mut ino: u64,
+        mut mode: u64,
+        mut nlink: u64,
+        mut uid: u64,
+        mut gid: u64,
+        mut size: u64,
+        mut blocks: u64,
+        mut mtime_ns: i64,
+        mut ctime_ns: i64,
+    ) -> i32 fails { std.os.Errno } = "bs_linux_fstat_full"
+    fn fstatfs_magic(fd: i32, mut magic: u64) -> i32 fails { std.os.Errno } = "bs_linux_fstatfs_magic"
+    fn renameat2_noreplace(
+        olddirfd: i32,
+        oldrel: [u8],
+        newdirfd: i32,
+        newrel: [u8],
+    ) -> i32 fails { std.os.Errno } = "bs_linux_renameat2_noreplace"
+    fn unlinkat(
+        dirfd: i32,
+        rel: [u8],
+        flags: u32,
+    ) -> i32 fails { std.os.Errno } = "bs_linux_unlinkat"
+    fn close_fd(fd: i32) -> i32 = "bs_linux_close_fd"
+    fn fsync_fd(fd: i32) -> i32 fails { std.os.Errno } = "bs_linux_fsync_fd"
+}
+
+test "LinuxSys ABI version and statvfs smoke test" {
+    provide { LinuxSys } {
+        assert LinuxSys.abi_version() == 1u32
+        let bsize: u64 = 0u64
+        let frsize: u64 = 0u64
+        let blocks: u64 = 0u64
+        let bfree: u64 = 0u64
+        let bavail: u64 = 0u64
+        let files: u64 = 0u64
+        let ffree: u64 = 0u64
+        let flag: u64 = 0u64
+        let _ = LinuxSys.statvfs("/tmp", mut bsize, mut frsize, mut blocks, mut bfree, mut bavail, mut files, mut ffree, mut flag)?
+        assert frsize > 0u64
+        assert blocks > 0u64
+    }
+}
