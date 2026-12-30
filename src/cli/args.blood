@@ -1,0 +1,383 @@
+/// Strict CLI argument parser for the documented Bloodspace command surface.
+namespace bloodspace.cli
+
+@derive(Copy, Eq, Show)
+pub enum Command {
+    Scan,
+    Status,
+    Top,
+    Find,
+    Duplicates,
+    Growth,
+    RulesList,
+    RulesExplain,
+    ConfigShow,
+    ConfigValidate,
+    ConfigEdit,
+    Plan,
+    PlanInspect,
+    Authorize,
+    Apply,
+    History,
+    Undo,
+    Docs,
+    DocsAgents,
+    Doctor,
+    Completions,
+    Gui,
+    Tui,
+    Help,
+    Version,
+}
+
+pub fn Command.code(cmd: Command) -> str {
+    match cmd {
+        .Scan => "scan",
+        .Status => "status",
+        .Top => "top",
+        .Find => "find",
+        .Duplicates => "duplicates",
+        .Growth => "growth",
+        .RulesList => "rules list",
+        .RulesExplain => "rules explain",
+        .ConfigShow => "config show",
+        .ConfigValidate => "config validate",
+        .ConfigEdit => "config edit",
+        .Plan => "plan",
+        .PlanInspect => "plan inspect",
+        .Authorize => "authorize",
+        .Apply => "apply",
+        .History => "history",
+        .Undo => "undo",
+        .Docs => "docs",
+        .DocsAgents => "docs agents",
+        .Doctor => "doctor",
+        .Completions => "completions",
+        .Gui => "gui",
+        .Tui => "tui",
+        .Help => "help",
+        .Version => "version",
+    }
+}
+
+pub struct ParsedArgs {
+    pub command: Command = .Help,
+    pub json: bool = false,
+    pub ndjson: bool = false,
+    pub quiet: bool = false,
+    pub root: Option<str> = .None,
+    pub roots: Vec<str> = [],
+    pub limit: Option<u64> = .None,
+    pub cursor: u64 = 0u64,
+    pub config: Option<str> = .None,
+    pub profile: str = "conservative",
+    pub target: Option<u64> = .None,
+    pub min_size: Option<u64> = .None,
+    pub max_size: Option<u64> = .None,
+    pub entry_kind: Option<bloodspace.core.EntryKind> = .None,
+    pub older_than_ns: Option<i64> = .None,
+    pub name: Option<str> = .None,
+    pub detector: Option<str> = .None,
+    pub since_ns: Option<i64> = .None,
+    pub allocated: bool = false,
+    pub logical: bool = false,
+    pub cross_mounts: bool = false,
+    pub follow_symlinks: bool = false,
+    pub tool_probes: bool = false,
+    pub revoke: Option<str> = .None,
+    pub demo: bool = false,
+    pub locale: bloodspace.i18n.Locale = .En,
+    pub target_id: str = "",
+    pub config_key: str = "",
+    pub config_value: str = "",
+    pub shell: str = "",
+    pub positionals: Vec<str> = [],
+}
+
+priv fn invalid(message: str) -> bloodspace.core.AppError {
+    bloodspace.core.AppError.InvalidInput { message: message.clone() }
+}
+
+priv fn next_value(args: Vec<str>, idx: u64, flag: str) -> str fails { bloodspace.core.AppError } {
+    if idx >= args.len() {
+        fail invalid("missing value for ${flag}")
+    }
+    let value = args[idx].clone()
+    if value.is_empty() {
+        fail invalid("empty value for ${flag}")
+    }
+    value
+}
+
+priv fn parse_u64_arg(raw: str, flag: str) -> u64 fails { bloodspace.core.AppError } {
+    std.num.parse_u64(raw) catch {
+        _ => fail invalid("${flag} expects a non-negative integer, got '${raw}'"),
+    }
+}
+
+priv fn parse_kind(raw: str) -> bloodspace.core.EntryKind fails { bloodspace.core.AppError } {
+    let lower = std.text.ascii_lower_str(raw)
+    if lower == "directory" || lower == "folder" {
+        return .Dir
+    }
+    let .Some(kind) = bloodspace.core.EntryKind.from_code(lower) else {
+        fail invalid("--type expects file, dir, symlink or special, got '${raw}'")
+    }
+    kind
+}
+
+priv fn parse_locale(raw: str) -> bloodspace.i18n.Locale fails { bloodspace.core.AppError } {
+    if raw == "en" {
+        .En
+    } else if raw == "es" {
+        .Es
+    } else {
+        fail invalid("--locale expects en or es, got '${raw}'")
+    }
+}
+
+priv fn expect_arity(pos: Vec<str>, want: u64, usage: str) fails { bloodspace.core.AppError } {
+    if pos.len() != want {
+        fail invalid("invalid arguments; usage: ${usage}")
+    }
+}
+
+priv fn interpret_positionals(move out: ParsedArgs) -> ParsedArgs fails { bloodspace.core.AppError } {
+    let pos = out.positionals
+    if pos.is_empty() {
+        out.command = .Help
+        return out
+    }
+    let head = pos[0u64]
+    if head == "scan" {
+        expect_arity(pos, 1u64, "scan --root PATH")?
+        out.command = .Scan
+    } else if head == "status" {
+        expect_arity(pos, 1u64, "status")?
+        out.command = .Status
+    } else if head == "top" {
+        expect_arity(pos, 1u64, "top --limit N")?
+        out.command = .Top
+    } else if head == "find" {
+        expect_arity(pos, 1u64, "find [filters]")?
+        out.command = .Find
+    } else if head == "duplicates" {
+        expect_arity(pos, 1u64, "duplicates [--root PATH]")?
+        out.command = .Duplicates
+    } else if head == "growth" {
+        expect_arity(pos, 1u64, "growth --since DURATION")?
+        out.command = .Growth
+    } else if head == "rules" {
+        if pos.len() >= 2u64 && pos[1u64] == "list" {
+            expect_arity(pos, 2u64, "rules list")?
+            out.command = .RulesList
+        } else if pos.len() >= 2u64 && pos[1u64] == "explain" {
+            expect_arity(pos, 3u64, "rules explain ID")?
+            out.command = .RulesExplain
+            out.target_id = pos[2u64].clone()
+        } else {
+            fail invalid("rules expects 'list' or 'explain ID'")
+        }
+    } else if head == "config" {
+        if pos.len() >= 2u64 && pos[1u64] == "show" {
+            expect_arity(pos, 2u64, "config show")?
+            out.command = .ConfigShow
+        } else if pos.len() >= 2u64 && pos[1u64] == "validate" {
+            expect_arity(pos, 2u64, "config validate")?
+            out.command = .ConfigValidate
+        } else if pos.len() >= 2u64 && pos[1u64] == "edit" {
+            expect_arity(pos, 4u64, "config edit KEY VALUE")?
+            out.command = .ConfigEdit
+            out.config_key = pos[2u64].clone()
+            out.config_value = pos[3u64].clone()
+        } else {
+            fail invalid("config expects 'show', 'validate' or 'edit KEY VALUE'")
+        }
+    } else if head == "plan" {
+        if pos.len() == 1u64 {
+            out.command = .Plan
+        } else if pos.len() == 3u64 && pos[1u64] == "inspect" {
+            out.command = .PlanInspect
+            out.target_id = pos[2u64].clone()
+        } else {
+            fail invalid("plan expects no arguments or 'inspect ID'")
+        }
+    } else if head == "authorize" {
+        if out.revoke is .Some(_) {
+            if pos.len() > 2u64 { fail invalid("usage: authorize [--revoke TOKEN_ID] [PLAN_ID]") }
+            out.command = .Authorize
+            if pos.len() == 2u64 { out.target_id = pos[1u64].clone() }
+        } else {
+            expect_arity(pos, 2u64, "authorize PLAN_ID")?
+            out.command = .Authorize
+            out.target_id = pos[1u64].clone()
+        }
+    } else if head == "apply" {
+        if out.revoke is .Some(_) {
+            if pos.len() > 2u64 { fail invalid("usage: apply [--revoke TOKEN_ID] [PLAN_ID]") }
+            out.command = .Apply
+            if pos.len() == 2u64 { out.target_id = pos[1u64].clone() }
+        } else {
+            expect_arity(pos, 2u64, "apply PLAN_ID")?
+            out.command = .Apply
+            out.target_id = pos[1u64].clone()
+        }
+    } else if head == "history" {
+        expect_arity(pos, 1u64, "history")?
+        out.command = .History
+    } else if head == "undo" {
+        expect_arity(pos, 2u64, "undo OPERATION_ID")?
+        out.command = .Undo
+        out.target_id = pos[1u64].clone()
+    } else if head == "docs" {
+        if pos.len() == 1u64 {
+            out.command = .Docs
+        } else if pos.len() == 2u64 && pos[1u64] == "agents" {
+            out.command = .DocsAgents
+        } else {
+            fail invalid("docs expects no arguments or 'agents'")
+        }
+    } else if head == "doctor" {
+        expect_arity(pos, 1u64, "doctor")?
+        out.command = .Doctor
+    } else if head == "completions" {
+        expect_arity(pos, 2u64, "completions bash|zsh|fish")?
+        let shell = pos[1u64].clone()
+        if shell != "bash" && shell != "zsh" && shell != "fish" {
+            fail invalid("completions expects bash, zsh or fish")
+        }
+        out.command = .Completions
+        out.shell = shell
+    } else if head == "gui" {
+        expect_arity(pos, 1u64, "gui [--demo]")?
+        out.command = .Gui
+    } else if head == "tui" {
+        expect_arity(pos, 1u64, "tui")?
+        out.command = .Tui
+    } else {
+        fail invalid("unknown command '${head}'; run bloodspace --help")
+    }
+    if out.revoke is .Some(_) && !(out.command is .Apply | .Authorize) {
+        fail invalid("--revoke is only valid with apply or authorize")
+    }
+    out
+}
+
+pub fn parse_args(args: Vec<str>) -> ParsedArgs fails { bloodspace.core.AppError } {
+    let out = ParsedArgs {}
+    let mut_i: u64 = 0u64
+    let help_requested = false
+    let version_requested = false
+    while mut_i < args.len() {
+        let tok = args[mut_i].clone()
+        mut_i += 1u64
+        if tok == "--help" || tok == "-h" {
+            help_requested = true
+        } else if tok == "--version" || tok == "-V" {
+            version_requested = true
+        } else if tok == "--force" || tok == "--yes" {
+            fail invalid("safety refusal: --force and --yes are never accepted; apply requires an explicit authorization bound to a reviewed plan")
+        } else if tok == "--json" {
+            out.json = true
+        } else if tok == "--ndjson" {
+            out.ndjson = true
+        } else if tok == "--quiet" {
+            out.quiet = true
+        } else if tok == "--allocated" {
+            out.allocated = true
+        } else if tok == "--logical" {
+            out.logical = true
+        } else if tok == "--cross-mounts" {
+            out.cross_mounts = true
+        } else if tok == "--follow-symlinks" {
+            out.follow_symlinks = true
+        } else if tok == "--tool-probes" {
+            out.tool_probes = true
+        } else if tok == "--demo" {
+            out.demo = true
+        } else if tok == "--root" {
+            let value = next_value(args, mut_i, "--root")?
+            mut_i += 1u64
+            out.roots.push(value.clone())
+            out.root = .Some(value)
+        } else if tok == "--limit" {
+            let value = next_value(args, mut_i, "--limit")?
+            mut_i += 1u64
+            out.limit = .Some(parse_u64_arg(value, "--limit")?)
+        } else if tok == "--cursor" {
+            let value = next_value(args, mut_i, "--cursor")?
+            mut_i += 1u64
+            out.cursor = parse_u64_arg(value, "--cursor")?
+        } else if tok == "--config" {
+            let value = next_value(args, mut_i, "--config")?
+            mut_i += 1u64
+            out.config = .Some(value)
+        } else if tok == "--profile" {
+            let value = next_value(args, mut_i, "--profile")?
+            mut_i += 1u64
+            out.profile = value
+        } else if tok == "--target" {
+            let value = next_value(args, mut_i, "--target")?
+            mut_i += 1u64
+            out.target = .Some(bloodspace.core.parse_byte_size(value)?)
+        } else if tok == "--min-size" {
+            let value = next_value(args, mut_i, "--min-size")?
+            mut_i += 1u64
+            out.min_size = .Some(bloodspace.core.parse_byte_size(value)?)
+        } else if tok == "--max-size" {
+            let value = next_value(args, mut_i, "--max-size")?
+            mut_i += 1u64
+            out.max_size = .Some(bloodspace.core.parse_byte_size(value)?)
+        } else if tok == "--type" {
+            let value = next_value(args, mut_i, "--type")?
+            mut_i += 1u64
+            out.entry_kind = .Some(parse_kind(value)?)
+        } else if tok == "--older-than" {
+            let value = next_value(args, mut_i, "--older-than")?
+            mut_i += 1u64
+            out.older_than_ns = .Some(bloodspace.core.parse_duration_ns(value)?)
+        } else if tok == "--name" {
+            let value = next_value(args, mut_i, "--name")?
+            mut_i += 1u64
+            out.name = .Some(value)
+        } else if tok == "--detector" {
+            let value = next_value(args, mut_i, "--detector")?
+            mut_i += 1u64
+            if !bloodspace.detect.is_known_detector(value) {
+                fail invalid("unknown detector '${value}'")
+            }
+            out.detector = .Some(value)
+        } else if tok == "--since" {
+            let value = next_value(args, mut_i, "--since")?
+            mut_i += 1u64
+            out.since_ns = .Some(bloodspace.core.parse_duration_ns(value)?)
+        } else if tok == "--revoke" {
+            let value = next_value(args, mut_i, "--revoke")?
+            mut_i += 1u64
+            out.revoke = .Some(value)
+        } else if tok == "--locale" {
+            let value = next_value(args, mut_i, "--locale")?
+            mut_i += 1u64
+            out.locale = parse_locale(value)?
+        } else if tok.starts_with("-") {
+            fail invalid("unknown option '${tok}'; run bloodspace --help")
+        } else {
+            out.positionals.push(tok)
+        }
+    }
+    if out.json && out.ndjson {
+        fail invalid("choose either --json or --ndjson, not both")
+    }
+    if out.allocated && out.logical {
+        fail invalid("choose either --allocated or --logical, not both")
+    }
+    if version_requested {
+        out.command = .Version
+        return out
+    }
+    if help_requested {
+        out.command = .Help
+        return out
+    }
+    interpret_positionals(move out)?
+}
