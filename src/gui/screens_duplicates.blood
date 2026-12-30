@@ -1,0 +1,95 @@
+/// Duplicates: identical files side by side, with one copy always protected.
+///
+/// Choosing a copy moves the protection to it. There is no control, and no message, that leaves a
+/// group without a kept copy.
+namespace bloodspace.gui
+
+priv const GROUP_LIST_W: f32 = 288.0
+
+pub fn draw_duplicates(s: GuiState, p: Palette, compact: bool, mut v: ui.View<GuiMsg>) {
+    let .Some(at) = selected_group_index(s) else {
+        page(mut v, "duplicates", s, compact, 960.0, SP_24, 0.0) { mut v, _w => para(mut v, "none", g(s.locale, .DupEmpty), ink(font_prose(), p.text_secondary)) }
+        return
+    }
+    let pad = gutter(compact)
+    let detail_w = std.num.min<f32>(workspace_width(s, compact, v.vp().w) - GROUP_LIST_W - pad * 2.0, 960.0)
+    v.row("duplicates", ui.Box { h: .Fill }) { mut v =>
+        v.scroll("groups", ui.Box { w: .Fixed { pt: GROUP_LIST_W - 1.0 }, h: .Fill, gap: SP_2, pad: ui.Insets { left: SP_8, top: SP_8, right: SP_8, bottom: SP_24 } }) { mut v =>
+            for i in 0u64..s.data.duplicate_groups.len() { group_row(s, p, s.data.duplicate_groups[i], i == at, GROUP_LIST_W - SP_16 - 1.0, mut v) }
+        }
+        vline(mut v, "edge", p.line_subtle)
+        v.scroll("compare", ui.Box { h: .Fill, pad: ui.Insets { left: pad, top: SP_32, right: pad, bottom: SP_48 } }) { mut v =>
+            v.col("column", ui.Box { w: .Fixed { pt: detail_w }, gap: SP_24 }) { mut v => group_detail(s, p, s.data.duplicate_groups[at], detail_w, mut v) }
+        }
+    }
+}
+
+priv fn group_row(s: GuiState, p: Palette, grp: bloodspace.core.DuplicateGroup, on: bool, w: f32, mut v: ui.View<GuiMsg>) {
+    v.col_bytes(std.bytes.of_str(grp.id), ui.Box { h: .Fixed { pt: 48.0 }, gap: SP_2, justify: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(SP_12, 0.0), ..row_style(p, on, s.reduced_motion) }) }) { mut v =>
+        v.on_click(.SelectDuplicateGroup { id: grp.id.clone() })
+        v.describe(ui.SELECTABLE | (if on { ui.SELECTED } else { 0u8 }), "")
+        let size = if grp.byte_verified { estimate_text(bytes_text(s, grp.reclaimable_bytes)) } else { "" }
+        let size_w = v.measure_text(size, font_body()) + SP_4
+        v.row("line", ui.Box { gap: SP_8, align: .Center }) { mut v =>
+            let name = fit(mut v, base_name(keeper_path(s, grp)), font_strong(), w - SP_24 - size_w - SP_8, true)
+            line(mut v, "name", name, ink(font_strong(), if on { p.text_primary } else { p.text_secondary }))
+            if !size.is_empty() { num(mut v, "extra", size, size_w, ink(figures(font_body()), p.text_secondary)) }
+        }
+        v.row("facts", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            txt(mut v, "size", copies_text(s.locale, grp.members.len(), bytes_text(s, grp.logical_bytes)), ink(figures(font_caption()), p.text_muted))
+            v.space()
+            if !grp.byte_verified { draw_icon(mut v, "doubt", .Alert, 14.0, p.warning) }
+        }
+    }
+}
+
+priv const DUP_SIZE_W: f32 = 84.0
+priv const DUP_AGE_W: f32 = 104.0
+
+/// One group as a pick-one list. The order never changes, so a click never moves another row under
+/// the pointer.
+priv fn group_detail(s: GuiState, p: Palette, grp: bloodspace.core.DuplicateGroup, w: f32, mut v: ui.View<GuiMsg>) {
+    let keeper = keeper_path(s, grp)
+    v.col("answer", ui.Box { gap: SP_8 }) { mut v =>
+        para(mut v, "title", base_name(keeper), ink(font_title(), p.text_primary))
+        v.describe_heading()
+        let facts = copies_text(s.locale, grp.members.len(), bytes_text(s, grp.logical_bytes))
+        if grp.byte_verified { facts.push(". ${extra_text(s.locale, bytes_text(s, grp.reclaimable_bytes))}") }
+        para(mut v, "facts", facts, ink(figures(font_body()), p.text_secondary))
+        if grp.byte_verified { tag(mut v, "verified", .Check, g(s.locale, .DupVerified), p.success, p.text_secondary) }
+        else { tag(mut v, "verified", .Alert, g(s.locale, .DupUnverified), p.warning, p.text_secondary) }
+    }
+    v.col("members", ui.Box { gap: SP_2 }) { mut v =>
+        heading(mut v, "title", g(s.locale, .DupChoose), p)
+        let head = ink(font_caption(), p.text_muted)
+        v.row("head", ui.Box { h: .Fixed { pt: HEAD_H }, gap: SP_12, align: .Center, pad: ui.Insets.xy(SP_12, 0.0) }) { mut v =>
+            v.spacer("mark", .Fixed { pt: 16.0 }, .Fixed { pt: 1.0 })
+            line(mut v, "place", g(s.locale, .Location), head)
+            num(mut v, "changed", g(s.locale, .ColModified), DUP_AGE_W, head)
+            num(mut v, "size", g(s.locale, .OnDiskShort), DUP_SIZE_W, head)
+            v.spacer("act", .Fixed { pt: CONTROL_H }, .Fixed { pt: 1.0 })
+        }
+        hairline(mut v, "rule", p.line_subtle)
+        for i in 0u64..grp.members.len() { member(s, p, grp, i, grp.members[i].path == keeper, w, mut v) }
+    }
+}
+
+priv fn member(s: GuiState, p: Palette, grp: bloodspace.core.DuplicateGroup, i: u64, kept: bool, w: f32, mut v: ui.View<GuiMsg>) {
+    let m = grp.members[i]
+    v.row_ix(i, ui.Box { gap: SP_12, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(SP_12, SP_12), ..row_style(p, kept, s.reduced_motion) }) }) { mut v =>
+        // The kept copy cannot be released, only replaced: clicking it explains that.
+        v.on_click(if kept { .ReleaseKeeper { group_id: grp.id.clone() } } else { .SetKeeper { group_id: grp.id.clone(), path: m.path.clone() } })
+        v.describe_radio(kept)
+        radio_mark(mut v, "dot", kept, p)
+        let path_w = std.num.max<f32>(w - SP_24 - 16.0 - DUP_AGE_W - DUP_SIZE_W - CONTROL_H - SP_12 * 4.0, 160.0)
+        v.col("what", ui.Box { w: .Fixed { pt: path_w }, gap: SP_4 }) { mut v =>
+            para(mut v, "path", m.path, ink(font_mono(), p.text_primary))
+            if kept { tag(mut v, "role", .Lock, g(s.locale, .DupKept), p.protected, p.text_secondary) }
+            else if m.is_hardlink_group || m.nlink > 1u64 { tag(mut v, "role", .Shared, g(s.locale, .DupHardlink), p.text_muted, p.text_muted) }
+            else { txt(mut v, "role", g(s.locale, .DupExtra), ink(font_body(), p.text_muted)) }
+        }
+        num(mut v, "changed", age_text(s.locale, s.data.now_ns, m.mtime_ns), DUP_AGE_W, ink(figures(font_body()), p.text_secondary))
+        num(mut v, "size", bytes_text(s, m.allocated_bytes), DUP_SIZE_W, ink(figures(font_strong()), p.text_primary))
+        icon_btn(mut v, "copy", .Copy, "${g(s.locale, .CopyShort)}: ${m.path}", false, p, .CopyPath { path: m.path.clone() })
+    }
+}
