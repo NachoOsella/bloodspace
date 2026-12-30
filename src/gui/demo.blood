@@ -1,0 +1,304 @@
+/// Fixture data for headless tests and an explicit preview build. Nothing in the running
+/// application calls this: a window with no scan shows the empty state.
+namespace bloodspace.gui
+
+priv const GIB: u64 = 1073741824u64
+priv const MIB: u64 = 1048576u64
+priv const DAY_NS: i64 = 86400000000000i64
+/// 2026-01-15T12:00:00Z, so that ages and expiries in tests never depend on the real clock.
+pub const DEMO_NOW_NS: i64 = 1768478400000000000i64
+
+priv fn demo_node(id: u64, parent: u64, path: str, name: str, kind: bloodspace.core.EntryKind, allocated: u64, items: u64, days_old: i64) -> bloodspace.core.TreeNode {
+    bloodspace.core.TreeNode {
+        id,
+        parent_id: .Some(parent),
+        path: "${path}/${name}",
+        name: name.clone(),
+        kind,
+        logical_bytes: allocated - allocated / 50u64,
+        allocated_bytes: allocated,
+        item_count: items,
+        mtime_ns: DEMO_NOW_NS - days_old * DAY_NS,
+        ..bloodspace.core.TreeNode {}
+    }
+}
+
+priv fn demo_nodes() -> Vec<bloodspace.core.TreeNode> {
+    let home = "/home/demo"
+    let nodes: Vec<bloodspace.core.TreeNode> = [
+        demo_node(10u64, 1u64, home, "Projects", .Dir, 96u64 * GIB, 412804u64, 0i64),
+        demo_node(11u64, 1u64, home, "Videos", .Dir, 74u64 * GIB, 318u64, 41i64),
+        demo_node(12u64, 1u64, home, ".cache", .Dir, 38u64 * GIB, 96420u64, 0i64),
+        demo_node(13u64, 1u64, home, "Downloads", .Dir, 31u64 * GIB, 1204u64, 2i64),
+        demo_node(14u64, 1u64, home, "Pictures", .Dir, 27u64 * GIB, 18233u64, 9i64),
+        demo_node(15u64, 1u64, home, ".local", .Dir, 22u64 * GIB, 61042u64, 0i64),
+        demo_node(16u64, 1u64, home, "VMs", .Dir, 19u64 * GIB, 12u64, 118i64),
+        demo_node(17u64, 1u64, home, "Music", .Dir, 11u64 * GIB, 4120u64, 260i64),
+        demo_node(18u64, 1u64, home, "backup-2024.tar.zst", .File, 9u64 * GIB, 1u64, 402i64),
+        demo_node(19u64, 1u64, home, "Documents", .Dir, 6u64 * GIB, 7801u64, 1i64),
+        demo_node(20u64, 1u64, home, ".cargo", .Dir, 6u64 * GIB, 38110u64, 6i64),
+        demo_node(21u64, 1u64, home, ".mozilla", .Dir, 2u64 * GIB, 5120u64, 0i64),
+        demo_node(22u64, 1u64, home, "Desktop", .Dir, 640u64 * MIB, 42u64, 3i64),
+        demo_node(23u64, 1u64, home, ".config", .Dir, 410u64 * MIB, 2210u64, 0i64),
+        demo_node(24u64, 1u64, home, ".ssh", .Dir, 1u64 * MIB, 0u64, 90i64),
+        demo_node(100u64, 10u64, "/home/demo/Projects", "storefront", .Dir, 34u64 * GIB, 201334u64, 96i64),
+        demo_node(101u64, 10u64, "/home/demo/Projects", "renderer", .Dir, 28u64 * GIB, 40122u64, 1i64),
+        demo_node(102u64, 10u64, "/home/demo/Projects", "field-notes", .Dir, 14u64 * GIB, 98220u64, 210i64),
+        demo_node(103u64, 10u64, "/home/demo/Projects", "infra", .Dir, 11u64 * GIB, 60210u64, 12i64),
+        demo_node(104u64, 10u64, "/home/demo/Projects", "sketches", .Dir, 9u64 * GIB, 12918u64, 33i64),
+        demo_node(110u64, 11u64, "/home/demo/Videos", "Trips", .Dir, 41u64 * GIB, 122u64, 41i64),
+        demo_node(111u64, 11u64, "/home/demo/Videos", "Screen recordings", .Dir, 21u64 * GIB, 180u64, 60i64),
+        demo_node(112u64, 11u64, "/home/demo/Videos", "interview-master.mov", .File, 12u64 * GIB, 1u64, 77i64),
+        demo_node(120u64, 12u64, "/home/demo/.cache", "huggingface", .Dir, 21u64 * GIB, 412u64, 30i64),
+        demo_node(121u64, 12u64, "/home/demo/.cache", "mozilla", .Dir, 7u64 * GIB, 60120u64, 0i64),
+        demo_node(122u64, 12u64, "/home/demo/.cache", "pip", .Dir, 6u64 * GIB, 20110u64, 14i64),
+        demo_node(123u64, 12u64, "/home/demo/.cache", "thumbnails", .Dir, 4u64 * GIB, 15778u64, 0i64),
+    ]
+    for n in mut nodes {
+        if n.id == 16u64 { n.allocation_uncertain = true; n.logical_bytes = 80u64 * GIB }
+        if n.id == 24u64 { n.coverage = .Denied }
+    }
+    nodes
+}
+
+priv fn demo_candidates() -> Vec<bloodspace.core.Candidate> {
+    [
+        bloodspace.core.Candidate {
+            id: "cand-node", detector: "node_dependencies", rule_id: .Some("old_node_modules"),
+            path: "/home/demo/Projects/storefront/node_modules", root_path: "/home/demo",
+            logical_bytes: 17u64 * GIB, allocated_bytes: 18u64 * GIB, mtime_ns: DEMO_NOW_NS - 96i64 * DAY_NS,
+            risk: .Review, proposed_action: .Trash, reversibility: .TrashRecoverable, reason_code: "inactive_project",
+            reason: "Installed packages for a project untouched for 96 days",
+            side_effects: "Reinstalling needs the network and takes a few minutes.",
+            limitations: "Local edits inside node_modules cannot be detected.",
+            evidence: [
+                bloodspace.core.EvidenceItem { key: "Lockfile", value: "package-lock.json present" },
+                bloodspace.core.EvidenceItem { key: "Last project change", value: "96 days ago" },
+                bloodspace.core.EvidenceItem { key: "Git state", value: "clean, no untracked files" },
+            ],
+            ..bloodspace.core.Candidate {}
+        },
+        bloodspace.core.Candidate {
+            id: "cand-notes", detector: "node_dependencies", rule_id: .Some("old_node_modules"),
+            path: "/home/demo/Projects/field-notes/node_modules", root_path: "/home/demo",
+            logical_bytes: 9u64 * GIB, allocated_bytes: 10u64 * GIB, mtime_ns: DEMO_NOW_NS - 210i64 * DAY_NS,
+            risk: .Protected, proposed_action: .Blocked, reversibility: .NoneReadOnly, reason_code: "uncommitted_changes",
+            reason: "Installed packages for a project untouched for 210 days",
+            side_effects: "Reinstalling needs the network.",
+            blocked_reason: .Some("The project has uncommitted changes, so nothing inside it can be cleaned."),
+            ..bloodspace.core.Candidate {}
+        },
+        bloodspace.core.Candidate {
+            id: "cand-target", detector: "build_artifacts", rule_id: .Some("inactive_build_outputs"),
+            path: "/home/demo/Projects/infra/target", root_path: "/home/demo",
+            logical_bytes: 8u64 * GIB, allocated_bytes: 8u64 * GIB, mtime_ns: DEMO_NOW_NS - 45i64 * DAY_NS,
+            risk: .Review, proposed_action: .Trash, reversibility: .TrashRecoverable, reason_code: "regenerable_output",
+            reason: "Cargo build output that can be compiled again",
+            side_effects: "The next build starts from scratch.",
+            evidence: [bloodspace.core.EvidenceItem { key: "Manifest", value: "Cargo.toml present" }],
+            ..bloodspace.core.Candidate {}
+        },
+        bloodspace.core.Candidate {
+            id: "cand-models", detector: "ai_model_caches", rule_id: .Some("ai_model_caches"),
+            path: "/home/demo/.cache/huggingface", root_path: "/home/demo",
+            logical_bytes: 21u64 * GIB, allocated_bytes: 21u64 * GIB, mtime_ns: DEMO_NOW_NS - 30i64 * DAY_NS,
+            risk: .Informational, proposed_action: .SuggestOnly, reversibility: .NoneReadOnly, reason_code: "inventory",
+            reason: "Downloaded model weights",
+            side_effects: "Downloading them again could take hours.",
+            ..bloodspace.core.Candidate {}
+        },
+        bloodspace.core.Candidate {
+            id: "cand-iso", detector: "large_old_files", rule_id: .Some("large_old_downloads"),
+            path: "/home/demo/Downloads/installer-images/workstation-2024.iso", root_path: "/home/demo",
+            kind: .File, logical_bytes: 5u64 * GIB, allocated_bytes: 5u64 * GIB, mtime_ns: DEMO_NOW_NS - 380i64 * DAY_NS,
+            risk: .HighRisk, proposed_action: .DeletePermanent, reversibility: .Irreversible, reason_code: "large_old",
+            reason: "Large file in Downloads, last changed over a year ago",
+            side_effects: "It may no longer be available to download.",
+            limitations: "Age alone does not show that a file is unused.",
+            ..bloodspace.core.Candidate {}
+        },
+    ]
+}
+
+priv fn demo_plan_item(id: str, path: str, bytes: u64, action: bloodspace.core.ActionKind) -> bloodspace.core.PlanItem {
+    let permanent = action is .DeletePermanent
+    bloodspace.core.PlanItem {
+        id: id.clone(), path: path.clone(), root_path: "/home/demo", kind: if permanent { .File } else { .Dir },
+        logical_bytes: bytes, allocated_bytes: bytes, action,
+        risk: if permanent { .HighRisk } else { .Review },
+        reversibility: if permanent { .Irreversible } else { .TrashRecoverable },
+        ..bloodspace.core.PlanItem {}
+    }
+}
+
+priv fn demo_plan() -> bloodspace.core.CleanupPlan {
+    bloodspace.core.CleanupPlan {
+        plan_id: "plan-7f21", snapshot_id: "snap-3", status: .Ready,
+        created_at_ns: DEMO_NOW_NS - 60000000000i64, expires_at_ns: DEMO_NOW_NS + 840000000000i64,
+        config_digest: "c0f1a2", plan_digest: "9b1fd4c27ae05533",
+        estimated_immediate_reclaim_bytes: 0u64, estimated_trashed_bytes: 26u64 * GIB,
+        items: [
+            demo_plan_item("cand-node", "/home/demo/Projects/storefront/node_modules", 18u64 * GIB, .Trash),
+            demo_plan_item("cand-target", "/home/demo/Projects/infra/target", 8u64 * GIB, .Trash),
+        ],
+        excluded_items: [
+            bloodspace.core.PlanItem {
+                excluded: true, blocked_reason: .Some("The project has uncommitted changes."),
+                ..demo_plan_item("cand-notes", "/home/demo/Projects/field-notes/node_modules", 10u64 * GIB, .Trash)
+            },
+        ],
+        ..bloodspace.core.CleanupPlan {}
+    }
+}
+
+/// The demo plan after the user also ticked the permanent deletion.
+pub fn sample_plan_with_deletion() -> bloodspace.core.CleanupPlan {
+    let plan = demo_plan()
+    plan.plan_id = "plan-7f22"
+    plan.plan_digest = "c417e09ab2d86f10"
+    plan.estimated_immediate_reclaim_bytes = 5u64 * GIB
+    plan.items.push(demo_plan_item("cand-iso", "/home/demo/Downloads/installer-images/workstation-2024.iso", 5u64 * GIB, .DeletePermanent))
+    plan
+}
+
+priv fn demo_journal(id: str, path: str, action: bloodspace.core.ActionKind, state: bloodspace.core.JournalState, bytes: u64, message: Option<str>) -> bloodspace.core.JournalItem {
+    bloodspace.core.JournalItem {
+        item_id: id.clone(), path: path.clone(), action, state, logical_bytes: bytes, allocated_bytes: bytes,
+        restorable: state is .Trashed, message: message.clone(), updated_at_ns: DEMO_NOW_NS - 5i64 * DAY_NS,
+        ..bloodspace.core.JournalItem {}
+    }
+}
+
+/// An operation in which one item of each outcome occurred.
+pub fn sample_partial_operation() -> bloodspace.core.OperationRecord {
+    bloodspace.core.OperationRecord {
+        operation_id: "op-12", plan_id: "plan-6e02", plan_digest: "51aa09",
+        started_at_ns: DEMO_NOW_NS - 5i64 * DAY_NS, completed_at_ns: .Some(DEMO_NOW_NS - 5i64 * DAY_NS + 9000000000i64),
+        status: "partial",
+        observed_avail_before_bytes: .Some(180u64 * GIB), observed_avail_after_bytes: .Some(183u64 * GIB),
+        observed_freed_delta_bytes: .Some(3221225472i64),
+        trashed_bytes: 12u64 * GIB, deleted_bytes: 3u64 * GIB,
+        items_succeeded: 2u64, items_skipped: 1u64, items_failed: 0u64,
+        items: [
+            demo_journal("j1", "/home/demo/Projects/sketches/node_modules", .Trash, .Trashed, 12u64 * GIB, .None),
+            demo_journal("j2", "/home/demo/Downloads/old-disk.img", .DeletePermanent, .Deleted, 3u64 * GIB, .None),
+            demo_journal("j3", "/home/demo/Projects/renderer/build", .Trash, .Skipped, 2u64 * GIB, .Some("Changed after the plan was made")),
+        ],
+        ..bloodspace.core.OperationRecord {}
+    }
+}
+
+/// An operation whose only effect was permanent.
+pub fn sample_irreversible_operation() -> bloodspace.core.OperationRecord {
+    bloodspace.core.OperationRecord {
+        operation_id: "op-11", plan_id: "plan-5c19", plan_digest: "40bb1c",
+        started_at_ns: DEMO_NOW_NS - 21i64 * DAY_NS, completed_at_ns: .Some(DEMO_NOW_NS - 21i64 * DAY_NS + 2000000000i64),
+        status: "applied",
+        observed_freed_delta_bytes: .Some(2147483648i64),
+        deleted_bytes: 2u64 * GIB, items_succeeded: 1u64,
+        items: [demo_journal("j9", "/home/demo/Downloads/driver-archive.zip", .DeletePermanent, .Deleted, 2u64 * GIB, .None)],
+        ..bloodspace.core.OperationRecord {}
+    }
+}
+
+priv fn demo_member(path: str, ino: u64, bytes: u64, days_old: i64, keeper: bool) -> bloodspace.core.DuplicateMember {
+    bloodspace.core.DuplicateMember {
+        path: path.clone(), dev: 66306u64, ino, logical_bytes: bytes, allocated_bytes: bytes,
+        mtime_ns: DEMO_NOW_NS - days_old * DAY_NS, is_keeper: keeper,
+        ..bloodspace.core.DuplicateMember {}
+    }
+}
+
+priv fn demo_duplicates() -> Vec<bloodspace.core.DuplicateGroup> {
+    [
+        bloodspace.core.DuplicateGroup {
+            id: "dup-1", digest_hex: "3d5c9aa1", logical_bytes: 4u64 * GIB, byte_verified: true, reclaimable_bytes: 8u64 * GIB,
+            members: [
+                demo_member("/home/demo/Videos/Trips/patagonia-2023.mp4", 88120u64, 4u64 * GIB, 400i64, true),
+                demo_member("/home/demo/Downloads/patagonia-2023 (1).mp4", 90211u64, 4u64 * GIB, 120i64, false),
+                demo_member("/home/demo/Desktop/share/patagonia-2023.mp4", 91877u64, 4u64 * GIB, 118i64, false),
+            ],
+        },
+        bloodspace.core.DuplicateGroup {
+            id: "dup-2", digest_hex: "91f004be", logical_bytes: 820u64 * MIB, byte_verified: true, reclaimable_bytes: 820u64 * MIB,
+            members: [
+                demo_member("/home/demo/Music/live-set.flac", 70114u64, 820u64 * MIB, 260i64, true),
+                demo_member("/home/demo/Downloads/live-set.flac", 70990u64, 820u64 * MIB, 261i64, false),
+            ],
+        },
+        bloodspace.core.DuplicateGroup {
+            id: "dup-3", digest_hex: "77ab10c2", logical_bytes: 300u64 * MIB, byte_verified: false, reclaimable_bytes: 0u64,
+            members: [
+                demo_member("/home/demo/Pictures/export-a.tif", 60001u64, 300u64 * MIB, 30i64, true),
+                demo_member("/home/demo/Pictures/export-b.tif", 60002u64, 300u64 * MIB, 30i64, false),
+            ],
+        },
+    ]
+}
+
+priv fn demo_snapshot(id: str, generation: u64, days_ago: i64, status: bloodspace.core.SnapshotStatus, allocated: u64) -> bloodspace.core.SnapshotMeta {
+    bloodspace.core.SnapshotMeta {
+        id: id.clone(), generation, root_path: "/home/demo",
+        started_at_ns: DEMO_NOW_NS - days_ago * DAY_NS - 7200000000000i64,
+        completed_at_ns: .Some(DEMO_NOW_NS - days_ago * DAY_NS - 7100000000000i64),
+        status,
+        stats: bloodspace.core.ScanStats {
+            entries_scanned: 645338u64, dirs_scanned: 71020u64, files_scanned: 570110u64,
+            total_allocated_bytes: allocated, total_logical_bytes: allocated, elapsed_ms: 41200u64,
+            ..bloodspace.core.ScanStats {}
+        },
+        ..bloodspace.core.SnapshotMeta {}
+    }
+}
+
+priv fn demo_growth(path: str, before: u64, after: u64) -> bloodspace.core.GrowthEntry {
+    let delta = after.to_i64() - before.to_i64()
+    bloodspace.core.GrowthEntry {
+        path: path.clone(), before_logical_bytes: before, after_logical_bytes: after, delta_logical_bytes: delta,
+        before_allocated_bytes: before, after_allocated_bytes: after, delta_allocated_bytes: delta,
+        ..bloodspace.core.GrowthEntry {}
+    }
+}
+
+/// A complete, internally consistent snapshot for tests and previews.
+pub fn sample_demo_data() -> UiData {
+    let config = bloodspace.config.default_config()
+    config.scan.roots.push("/home/demo")
+    UiData {
+        now_ns: DEMO_NOW_NS,
+        volumes: [
+            bloodspace.core.VolumeInfo {
+                mount_point: "/home", fs_type: "ext4", source: "/dev/nvme0n1p3", dev: 66306u64,
+                total_bytes: 512u64 * GIB, free_bytes: 160u64 * GIB, available_bytes: 134u64 * GIB, used_bytes: 352u64 * GIB,
+                ..bloodspace.core.VolumeInfo {}
+            },
+        ],
+        snapshot: .Some(demo_snapshot("snap-3", 3u64, 0i64, .Complete, 342u64 * GIB)),
+        root: .Some(bloodspace.core.TreeNode {
+            id: 1u64, path: "/home/demo", name: "demo", logical_bytes: 335u64 * GIB, allocated_bytes: 342u64 * GIB,
+            item_count: 645338u64, mtime_ns: DEMO_NOW_NS, ..bloodspace.core.TreeNode {}
+        }),
+        nodes: demo_nodes(),
+        estimated_reclaimable_bytes: .Some(31u64 * GIB),
+        candidates: demo_candidates(),
+        plan: .Some(demo_plan()),
+        operations: [sample_partial_operation(), sample_irreversible_operation()],
+        duplicate_groups: demo_duplicates(),
+        snapshots: [
+            demo_snapshot("snap-3", 3u64, 0i64, .Complete, 342u64 * GIB),
+            demo_snapshot("snap-2", 2u64, 7i64, .Complete, 318u64 * GIB),
+            demo_snapshot("snap-1", 1u64, 21i64, .Partial, 301u64 * GIB),
+        ],
+        growth: [
+            demo_growth("/home/demo/.cache/huggingface", 4u64 * GIB, 21u64 * GIB),
+            demo_growth("/home/demo/Projects/renderer", 19u64 * GIB, 28u64 * GIB),
+            demo_growth("/home/demo/Downloads", 33u64 * GIB, 31u64 * GIB),
+        ],
+        config: move config,
+        rule_matches: [
+            RuleMatchPreview { rule_id: "old_node_modules", match_count: 2u64, matched_bytes: 28u64 * GIB },
+            RuleMatchPreview { rule_id: "inactive_build_outputs", match_count: 1u64, matched_bytes: 8u64 * GIB },
+        ],
+        ..UiData {}
+    }
+}
