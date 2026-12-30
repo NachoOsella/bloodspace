@@ -218,13 +218,14 @@ priv fn draw_tile(s: GuiState, p: Palette, t: TreemapTile, r: Rect, map_w: f32, 
     let msg: GuiMsg = if bucket { .SelectOther }
         else if selected && can_open { .ZoomInto { node_id: t.node_id, from: zoom_origin(t, map_w, map_h) } }
         else { .SelectNode { node_id: t.node_id } }
+    let tile_border = if selected { p.accent } else { ui.Color.over_srgb(base, p.text_primary, if p.is_dark { 0.08 } else { 0.09 }) }
     let st = v.style(ui.Style {
         radius: RADIUS_CAP,
         bg: .Some(base),
         hover_bg: .Some(ui.Color.over_srgb(base, p.text_primary, 0.06)),
         pressed_bg: .Some(ui.Color.over_srgb(base, p.text_primary, 0.10)),
-        border_w: if selected { 2.0 } else { 0.0 },
-        border: .Some(p.accent),
+        border_w: if selected { 2.0 } else { 1.0 },
+        border: .Some(tile_border),
         transition: if s.zoom_progress < 1.0 { .Snap } else { motion_or_snap(MOTION_QUICK, s.reduced_motion) },
         ..ui.Style {}
     })
@@ -289,9 +290,12 @@ priv fn tile_preview(s: GuiState, p: Palette, t: TreemapTile, base: ui.Color, ar
 // Side columns.
 
 priv fn column_head(mut v: ui.View<GuiMsg>, title: str, w: f32, p: Palette) {
-    v.row("head", ui.Box { h: .Fixed { pt: HEAD_H }, align: .Center, pad: ui.Insets.xy(SP_8, 0.0) }) { mut v =>
-        let shown = fit(mut v, title, font_caption(), w - SP_16, true)
-        eyebrow(mut v, "title", shown, p)
+    v.col("head", ui.Box { pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: SP_4 } }) { mut v =>
+        v.row("bar", ui.Box { h: .Fixed { pt: HEAD_H - 1.0 }, align: .Center, pad: ui.Insets.xy(SP_8, 0.0) }) { mut v =>
+            let shown = fit(mut v, title, font_eyebrow(), w - SP_16, true)
+            eyebrow(mut v, "title", shown, p)
+        }
+        hairline(mut v, "rule", p.line_subtle)
     }
 }
 
@@ -404,7 +408,7 @@ priv fn sort_head(mut v: ui.View<GuiMsg>, key: str, label: str, col: SortColumn,
         // Beside a right-aligned heading the arrow goes first, so the words stay over the figures.
         let arrow: Icon = if s.sort_dir is .Desc { .ChevronDown } else { .ChevronUp }
         if on && right { draw_icon(mut v, "dir", arrow, 12.0, p.text_secondary) }
-        txt(mut v, "word", label, ink(font_caption(), if on { p.text_primary } else { p.text_muted }))
+        txt(mut v, "word", label, ink(font_eyebrow(), if on { p.text_primary } else { p.text_muted }))
         if on && !right { draw_icon(mut v, "dir", arrow, 12.0, p.text_secondary) }
     }
 }
@@ -422,11 +426,14 @@ priv fn file_list(s: GuiState, p: Palette, tiles: [TreemapTile], w: f32, h: f32,
     // Whole rows only, so nothing is cut at rest.
     let view_h = page.to_f32() * ROW_H
     let n = s.row_order.len()
-    v.row("head", ui.Box { h: .Fixed { pt: HEAD_H }, gap: SP_12, align: .Center, pad: ui.Insets { left: SP_8, top: 0.0, right: SP_8 + SCROLLBAR_W, bottom: 0.0 } }) { mut v =>
-        sort_head(mut v, "name", g(s.locale, .ColName), .Name, .Fill, false, s, p)
-        if cols.items > 0.0 { sort_head(mut v, "items", g(s.locale, .ColItems), .Items, .Fixed { pt: cols.items }, true, s, p) }
-        if cols.changed > 0.0 { sort_head(mut v, "changed", g(s.locale, .ColModified), .Modified, .Fixed { pt: cols.changed }, true, s, p) }
-        sort_head(mut v, "size", g(s.locale, .ColSize), .Size, .Fixed { pt: COL_SIZE }, true, s, p)
+    v.col("head", ui.Box { pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: SP_4 } }) { mut v =>
+        v.row("bar", ui.Box { h: .Fixed { pt: HEAD_H - 1.0 }, gap: SP_12, align: .Center, pad: ui.Insets { left: SP_8, top: 0.0, right: SP_8 + SCROLLBAR_W, bottom: 0.0 } }) { mut v =>
+            sort_head(mut v, "name", g(s.locale, .ColName), .Name, .Fill, false, s, p)
+            if cols.items > 0.0 { sort_head(mut v, "items", g(s.locale, .ColItems), .Items, .Fixed { pt: cols.items }, true, s, p) }
+            if cols.changed > 0.0 { sort_head(mut v, "changed", g(s.locale, .ColModified), .Modified, .Fixed { pt: cols.changed }, true, s, p) }
+            sort_head(mut v, "size", g(s.locale, .ColSize), .Size, .Fixed { pt: COL_SIZE }, true, s, p)
+        }
+        v.col("rule-wrap", ui.Box { pad: ui.Insets { left: 0.0, top: 0.0, right: SP_8, bottom: 0.0 } }) { mut v => hairline(mut v, "rule", p.line_subtle) }
     }
     if n == 0u64 {
         let why = if s.level.is_empty() { empty_level_text(s) } else { g(s.locale, .NoMatches) }

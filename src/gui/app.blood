@@ -247,7 +247,7 @@ priv fn top_bar(s: GuiState, p: Palette, vw: f32, mut v: ui.View<GuiMsg>) {
 
 /// Where you are on the left. The command bar, the one action and the details switch on the right.
 priv fn header(s: GuiState, p: Palette, compact: bool, vw: f32, mut v: ui.View<GuiMsg>) {
-    let trigger_w: f32 = if compact { 200.0 } else { 232.0 }
+    let trigger_w: f32 = if compact { 228.0 } else { 256.0 }
     let explorer = s.screen is .Explorer && s.data.root is .Some(_)
     v.row("header", ui.Box { h: .Fixed { pt: HEADER_H - 1.0 }, gap: SP_8, align: .Center, pad: ui.Insets { left: if explorer && s.treemap_zoom_stack.len() > 0u64 { SP_12 } else { SP_16 }, top: 0.0, right: SP_8, bottom: 0.0 } }) { mut v =>
         let room = vw - (if compact { 0.0 } else { RAIL_W + PANE_GAP }) - trigger_w - 200.0
@@ -287,7 +287,8 @@ priv fn search_trigger(s: GuiState, p: Palette, w: f32, mut v: ui.View<GuiMsg>) 
     v.row("search", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: CONTROL_H }, gap: SP_8, align: .Center, style: st }) { mut v =>
         v.on_click(.TogglePalette)
         draw_icon(mut v, "icon", .Search, 14.0, p.text_muted)
-        line(mut v, "words", g(s.locale, .SearchTrigger), ink(font_body(), p.text_muted))
+        let hint = fit(mut v, g(s.locale, .SearchTrigger), font_body(), w - 104.0, false)
+        line(mut v, "words", hint, ink(font_body(), p.text_muted))
         keycaps(mut v, "keys", ["Ctrl", "K"], p)
     }
 }
@@ -385,7 +386,7 @@ priv fn facts_group(mut v: ui.View<GuiMsg>, key: str, title: str, p: Palette, bo
     }
 }
 
-priv const FACT_W: f32 = 80.0
+priv const FACT_W: f32 = 76.0
 
 priv fn inspect_node(s: GuiState, p: Palette, n: bloodspace.core.TreeNode, w: f32, mut v: ui.View<GuiMsg>) {
     let plain = ink(figures(font_body()), p.text_primary)
@@ -416,14 +417,39 @@ priv fn inspect_node(s: GuiState, p: Palette, n: bloodspace.core.TreeNode, w: f3
     }
     facts_group(mut v, "related", g(s.locale, .RelatedCandidates), p) { mut v =>
         let any = false
+        let card_inner = std.num.max<f32>(w - SP_24, 120.0)
         for i in 0u64..s.data.candidates.len() {
             let c = s.data.candidates[i]
             if !path_related(c.path, n.path) { continue }
             any = true
-            v.col_ix(i, ui.Box { gap: SP_4, style: v.style(ui.Style { border_w: 1.0, border: .Some(p.line), pad: ui.Insets.xy(SP_12, SP_8), ..row_style(p, false, s.reduced_motion) }) }) { mut v =>
+            let est = estimate_text(bytes_text(s, c.allocated_bytes))
+            let est_w = v.measure_text(est, figures(font_strong())) + SP_4
+            let final_step = candidate_irreversible(c) && candidate_selectable(c)
+            let card_st = v.style(ui.Style {
+                bg: .Some(p.bg_well),
+                hover_bg: .Some(p.bg_hover),
+                pressed_bg: .Some(p.bg_selected),
+                border_w: 1.0,
+                border: .Some(p.line_subtle),
+                hover_border: .Some(p.line),
+                pad: ui.Insets.xy(SP_12, 10.0),
+                clip_children: true,
+                ..row_style(p, false, s.reduced_motion)
+            })
+            v.col_ix(i, ui.Box { w: .Fixed { pt: w }, gap: SP_4, style: card_st }) { mut v =>
                 v.on_click(.ReviewCandidate { id: c.id.clone() })
-                para(mut v, "reason", c.reason, ink(font_body(), p.text_primary))
-                para(mut v, "effect", "${effect_text(s.locale, c)}, ${estimate_text(bytes_text(s, c.allocated_bytes))}", ink(figures(font_caption()), p.text_muted))
+                v.row("top", ui.Box { gap: SP_8, align: .Center }) { mut v =>
+                    let place = fit(mut v, short_path(c.path), font_strong(), card_inner - est_w - SP_8, true)
+                    line(mut v, "place", place, ink(font_strong(), p.text_primary))
+                    num(mut v, "size", est, est_w, ink(figures(font_strong()), p.text_secondary))
+                }
+                let why = fit(mut v, c.reason, font_caption(), card_inner, false)
+                line(mut v, "reason", why, ink(font_caption(), p.text_secondary))
+                v.row("effect", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                    if final_step { draw_icon(mut v, "mark", .Alert, 12.0, p.danger_ink) }
+                    let eff = fit(mut v, effect_text(s.locale, c), font_caption(), card_inner - (if final_step { 18.0 } else { 0.0 }), false)
+                    line(mut v, "word", eff, ink(font_caption(), if final_step { p.danger_ink } else { p.text_muted }))
+                }
             }
         }
         if !any { para(mut v, "none", g(s.locale, .NoRelated), ink(font_body(), p.text_secondary)) }
