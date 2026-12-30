@@ -1,0 +1,291 @@
+/// The command bar and the shortcut sheet: every action of the window, reachable by name.
+///
+/// The command bar only ever sends messages the window already accepts, so it adds no power: it
+/// cannot apply a plan, and it does not open over a plan review.
+namespace bloodspace.gui
+
+/// What an entry does when it is chosen.
+@derive(Copy, Eq, Show)
+pub enum PaletteTarget {
+    Go { screen: Screen },
+    Scan,
+    CancelScan,
+    ReviewPlan,
+    Details,
+    Measure,
+    Theme { dark: bool },
+    Motion,
+    Units,
+    Language,
+    Shortcuts,
+    Volume { index: u64 },
+    Node { node_id: u64 },
+}
+
+@derive(Copy, Eq, Show)
+pub enum PaletteGroup {
+    Actions,
+    Screens,
+    Files,
+}
+
+@derive(Eq)
+pub struct PaletteEntry {
+    pub target: PaletteTarget
+    pub group: PaletteGroup
+    pub icon: Icon
+    pub label: str
+    /// Shown muted after the label: the folder of a file.
+    pub detail: str = ""
+    pub keys: Vec<str> = []
+}
+
+/// The message an entry stands for.
+pub fn palette_msg(s: GuiState, t: PaletteTarget) -> GuiMsg {
+    match t {
+        .Go { screen } => .Navigate { screen },
+        .Scan => .Rescan,
+        .CancelScan => .CancelScan,
+        .ReviewPlan => .OpenPlanReview,
+        .Details => .ToggleInspector,
+        .Measure => .ToggleMeasure,
+        .Theme { dark } => .SetTheme { mode: if dark { .Dark } else { .Light } },
+        .Motion => .SetReducedMotion { on: !s.reduced_motion },
+        .Units => .SetUnitBase { base: if s.unit_base is .Binary { .Decimal } else { .Binary } },
+        .Language => .SetLocale { locale: if s.locale is .En { .Es } else { .En } },
+        .Shortcuts => .ToggleShortcuts,
+        .Volume { index } => .SelectVolume { index },
+        .Node { node_id } => .JumpToNode { node_id },
+    }
+}
+
+/// How many files and folders one search offers.
+priv const FILE_HITS: u64 = 6u64
+
+/// Every word of `query` must appear somewhere in `text` or `also`.
+priv fn words_match(text: str, also: str, query: str) -> bool {
+    let hay = ascii_lower("${text} ${also}")
+    let needle = ascii_lower(query)
+    let at: u64 = 0u64
+    let n = needle.len()
+    while at < n {
+        while at < n && needle[at] == 32u8 { at += 1u64 }
+        let end = at
+        while end < n && needle[end] != 32u8 { end += 1u64 }
+        if end > at && !name_matches(hay, needle[at..end]) { return false }
+        at = end
+    }
+    true
+}
+
+/// The entries for the current query, in display order. Actions first: they are what the bar is for.
+pub fn palette_entries(s: GuiState) -> Vec<PaletteEntry> {
+    let loc = s.locale
+    let out: Vec<PaletteEntry> = []
+    let q = s.palette_query.trim()
+    // `also` holds the words people try first, in both languages, whatever the locale.
+    if s.load_state is .Scanning { .. } {
+        offer(mut out, q, entry(.CancelScan, .Actions, .Cross, bloodspace.i18n.t(loc, .ActionCancel), []), "stop detener parar")
+    } else {
+        offer(mut out, q, entry(.Scan, .Actions, .Refresh, if s.data.snapshot is .Some(_) { g(loc, .KeyScan) } else { bloodspace.i18n.t(loc, .ActionScan) }, ["S"]), "scan rescan refresh escanear actualizar")
+    }
+    offer(mut out, q, entry(.ReviewPlan, .Actions, .Shield, bloodspace.i18n.t(loc, .ActionReviewPlan), []), "plan clean delete free limpiar borrar liberar")
+    offer(mut out, q, entry(.Measure, .Actions, .Measure, g(loc, if s.use_allocated_size { .CmdLogical } else { .CmdAllocated }), ["M"]), "logical allocated disk size logico asignado tamano")
+    if s.screen is .Explorer { offer(mut out, q, entry(.Details, .Actions, .Panel, g(loc, .CmdDetails), ["I"]), "inspector panel info") }
+    let dark = Palette.resolve(s.theme_mode, s.system_dark).is_dark
+    offer(mut out, q, entry(.Theme { dark: !dark }, .Actions, .Contrast, g(loc, if dark { .CmdLight } else { .CmdDark }), []), "theme appearance light dark tema apariencia claro oscuro")
+    offer(mut out, q, entry(.Motion, .Actions, .Motion, g(loc, if s.reduced_motion { .CmdMoreMotion } else { .CmdLessMotion }), []), "animation motion animacion movimiento")
+    offer(mut out, q, entry(.Units, .Actions, .Units, g(loc, if s.unit_base is .Binary { .CmdDecimal } else { .CmdBinary }), []), "units gb gib unidades")
+    offer(mut out, q, entry(.Language, .Actions, .Globe, g(loc, .CmdOtherLanguage), []), "language idioma english spanish espanol ingles")
+    offer(mut out, q, entry(.Shortcuts, .Actions, .Keyboard, g(loc, .CmdShortcuts), ["?"]), "keyboard help keys ayuda teclas")
+    for i in 0u64..NAV.len() {
+        let (screen, icon, key) = NAV[i]
+        offer(mut out, q, entry(.Go { screen }, .Screens, icon, bloodspace.i18n.t(loc, key), ["${i + 1u64}"]), "${bloodspace.i18n.t(.En, key)} go open ir abrir")
+    }
+    for i in 0u64..s.data.volumes.len() {
+        if i == s.data.active_volume { continue }
+        let e = entry(.Volume { index: i }, .Screens, .Overview, s.data.volumes[i].mount_point, [])
+        e.detail = g(loc, .Filesystem)
+        offer(mut out, q, move e, "disk volume disco volumen")
+    }
+    if q.len() >= 2u64 {
+        let hits: u64 = 0u64
+        for n in s.data.nodes {
+            if hits >= FILE_HITS { break }
+            if !words_match(n.name, "", q) { continue }
+            hits += 1u64
+            out.push(PaletteEntry { target: .Node { node_id: n.id }, group: .Files, icon: if n.kind is .Dir { .Folder } else { .File }, label: n.name.clone(), detail: parent_of(n.path) })
+        }
+    }
+    out
+}
+
+/// Adds `e` when every word of `query` is in its label or in `also`.
+priv fn offer(mut out: Vec<PaletteEntry>, query: str, move e: PaletteEntry, also: str) {
+    if words_match(e.label, also, query) { out.push(move e) }
+}
+
+priv fn entry(target: PaletteTarget, group: PaletteGroup, icon: Icon, label: str, keys: Vec<str>) -> PaletteEntry {
+    PaletteEntry { target, group, icon, label: label.clone(), keys: keys.clone() }
+}
+
+priv fn parent_of(path: str) -> str {
+    let name = base_name(path)
+    if path.len() <= name.len() + 1u64 { return "/" }
+    path[0u64..path.len() - name.len() - 1u64].clone()
+}
+
+/// The part of `path` after the last slash.
+pub fn base_name(path: str) -> str {
+    let at: u64 = 0u64
+    let bytes: [u8] = path
+    for i in 0u64..bytes.len() { if bytes[i] == 47u8 { at = i + 1u64 } }
+    if at >= path.len() { path.clone() } else { path[at..path.len()].clone() }
+}
+
+/// Path of the query field inside the window.
+pub fn palette_field_id() -> ui.Id {
+    ui.key("app").child("palette").child("place").child("panel").child("top").child("query")
+}
+
+/// Rows the list shows at once. The window over the entries follows the marked one, so it needs no
+/// scroll position of its own.
+priv const PALETTE_ROWS: u64 = 10u64
+priv const PALETTE_ROW_H: f32 = 34.0
+
+pub fn draw_palette(s: GuiState, p: Palette, mut v: ui.View<GuiMsg>) {
+    if !s.palette_open { return }
+    let vp = v.vp()
+    let w = std.num.min<f32>(vp.w - SP_32, 620.0)
+    v.stack("palette", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, bg: .Some(p.scrim), ..ui.Style {} }) }) { mut v =>
+        v.rect("away", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()), ..ui.Style {} }) })
+        v.on_click(.ClosePalette)
+        v.describe_click_label(g(s.locale, .Close))
+        v.col("place", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: 0.0, top: (vp.h * 0.13).round(), right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.col("panel", ui.Box { w: .Fixed { pt: w }, style: v.style(ui.Style { overlay: true, ..float_style(p, RADIUS_SHEET) }) }) { mut v =>
+                v.describe_dialog()
+                v.key(.Escape, ui.Mods {}, .ClosePalette)
+                v.key(.Char { ch: 'k' }, ui.Mods { cmd: true }, .ClosePalette)
+                v.row("top", ui.Box { h: .Fixed { pt: 48.0 }, gap: SP_4, align: .Center, pad: ui.Insets.xy(SP_16, 0.0) }) { mut v =>
+                    draw_icon(mut v, "icon", .Search, ICON, p.text_muted)
+                    let empty = s.palette_query.is_empty()
+                    let st = v.style(ui.Style {
+                        bg: .Some(p.bg_float), hover_bg: .Some(p.bg_float), pressed_bg: .Some(p.bg_float),
+                        font: ui.Font { size_pt: 15.0, ..font_body() },
+                        color: .Some(if empty { p.text_muted } else { p.text_primary }),
+                        caret_ink: .Some(p.accent),
+                        ..ui.Style {}
+                    })
+                    v.field("query", g(s.locale, .PaletteHint), s.palette_query, ui.FieldSpec { h: .Fixed { pt: 32.0 }, style: st, ..ui.FieldSpec {} }) { move text => GuiMsg.EditPaletteQuery { text: move text } }
+                    v.on_key(.Down, ui.Mods {}, .MovePalette { delta: 1i64 })
+                    v.on_key(.Up, ui.Mods {}, .MovePalette { delta: -1i64 })
+                    v.on_key(.Enter, ui.Mods {}, .RunPalette)
+                    keycaps(mut v, "esc", ["Esc"], p)
+                }
+                hairline(mut v, "rule", p.line_subtle)
+                palette_list(s, p, w, mut v)
+            }
+        }
+    }
+}
+
+priv fn palette_list(s: GuiState, p: Palette, w: f32, mut v: ui.View<GuiMsg>) {
+    let entries = palette_entries(s)
+    v.col("list", ui.Box { pad: ui.Insets.all(6.0) }) { mut v =>
+        if entries.is_empty() {
+            v.row("none", ui.Box { h: .Fixed { pt: 56.0 }, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => line(mut v, "why", g(s.locale, .PaletteNone), ink(font_body(), p.text_secondary)) }
+            return
+        }
+        let at = std.num.min<u64>(s.palette_index, entries.len() - 1u64)
+        let first = if at + 1u64 > PALETTE_ROWS { at + 1u64 - PALETTE_ROWS } else { 0u64 }
+        let end = std.num.min<u64>(first + PALETTE_ROWS, entries.len())
+        for i in first..end {
+            let e = entries[i]
+            if i == first || entries[i - 1u64].group != e.group {
+                let title: GuiText = match e.group { .Actions => .GroupActions, .Screens => .GroupGoTo, .Files => .GroupFiles }
+                v.row_at("group", i, ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => eyebrow(mut v, "title", g(s.locale, title), p) }
+            }
+            let on = i == at
+            // The mark moves at once: a command bar that eases behind the arrow keys feels slow.
+            v.row_ix(i, ui.Box { h: .Fixed { pt: PALETTE_ROW_H }, gap: SP_12, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(10.0, 0.0), ..row_style(p, on, true) }) }) { mut v =>
+                v.on_click(.RunPaletteAt { index: i })
+                v.describe(ui.SELECTABLE | (if on { ui.SELECTED } else { 0u8 }), "")
+                draw_icon(mut v, "icon", e.icon, ICON, if on { p.text_primary } else { p.text_muted })
+                let label = fit(mut v, e.label, font_strong(), w * 0.55, true)
+                txt(mut v, "label", label, ink(font_strong(), p.text_primary))
+                let detail = if e.detail.is_empty() { "" } else { fit(mut v, e.detail, font_mono(), w * 0.32, true) }
+                line(mut v, "detail", detail, ink(font_mono(), p.text_muted))
+                if !e.keys.is_empty() { keycaps(mut v, "keys", e.keys, p) }
+            }
+        }
+    }
+}
+
+// Shortcut sheet.
+
+priv fn keys_group(mut v: ui.View<GuiMsg>, key: str, s: GuiState, p: Palette, title: str, rows: [(GuiText, Vec<str>)]) {
+    v.col(key, ui.Box { gap: SP_2 }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed { pt: 24.0 }, align: .Center }) { mut v => eyebrow(mut v, "title", title, p) }
+        for i in 0u64..rows.len() {
+            v.row_ix(i, ui.Box { h: .Fixed { pt: ROW_H }, gap: SP_12, align: .Center }) { mut v =>
+                line(mut v, "what", g(s.locale, rows[i].0), ink(font_body(), p.text_primary))
+                keycaps(mut v, "keys", rows[i].1, p)
+            }
+        }
+    }
+}
+
+pub fn draw_shortcuts(s: GuiState, p: Palette, mut v: ui.View<GuiMsg>) {
+    if !s.shortcuts_open { return }
+    let vp = v.vp()
+    let w = std.num.min<f32>(vp.w - SP_32, 720.0)
+    v.stack("keys", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, bg: .Some(p.scrim), ..ui.Style {} }) }) { mut v =>
+        v.rect("away", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()), ..ui.Style {} }) })
+        v.on_click(.ToggleShortcuts)
+        v.describe_click_label(g(s.locale, .Close))
+        v.col("place", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.col("panel", ui.Box { w: .Fixed { pt: w }, style: v.style(ui.Style { overlay: true, ..float_style(p, RADIUS_SHEET) }) }) { mut v =>
+                v.describe_dialog()
+                v.key(.Escape, ui.Mods {}, .ToggleShortcuts)
+                v.key(.Char { ch: '?' }, ui.Mods {}, .ToggleShortcuts)
+                v.key(.Char { ch: '?' }, ui.Mods { shift: true }, .ToggleShortcuts)
+                v.row("top", ui.Box { h: .Fixed { pt: 48.0 }, gap: SP_12, align: .Center, pad: ui.Insets { left: SP_24, top: 0.0, right: 10.0, bottom: 0.0 } }) { mut v =>
+                    heading(mut v, "title", g(s.locale, .CmdShortcuts), p)
+                    icon_btn(mut v, "close", .Cross, g(s.locale, .Close), false, p, .ToggleShortcuts)
+                }
+                hairline(mut v, "rule", p.line_subtle)
+                let col_w = (w - SP_24 * 2.0 - SP_48) * 0.5
+                v.row("body", ui.Box { gap: SP_48, align: .Start, pad: ui.Insets { left: SP_24, top: SP_12, right: SP_24, bottom: SP_24 } }) { mut v =>
+                    v.col("left", ui.Box { w: .Fixed { pt: col_w }, gap: SP_16 }) { mut v =>
+                        keys_group(mut v, "all", s, p, g(s.locale, .KeysEverywhere), [
+                            (.SearchTrigger, ["Ctrl", "K"]),
+                            (.KeySwitch, ["1-6"]),
+                            (.KeyScan, ["S"]),
+                            (.KeyMeasure, ["M"]),
+                            (.KeyClose, ["Esc"]),
+                            (.CmdShortcuts, ["?"]),
+                        ])
+                        keys_group(mut v, "plan", s, p, g(s.locale, .KeysPlan), [
+                            (.KeyAuthorize, [g(s.locale, .KeyCode)]),
+                            (.KeyApply, ["Ctrl", "Enter"]),
+                        ])
+                    }
+                    v.col("right", ui.Box { w: .Fixed { pt: col_w }, gap: SP_16 }) { mut v =>
+                        keys_group(mut v, "explorer", s, p, g(s.locale, .KeysExplorer), [
+                            (.KeyMove, ["Up", "Down"]),
+                            (.KeyOpen, ["Right"]),
+                            (.KeyParent, ["Left"]),
+                            (.KeyFilter, ["/"]),
+                            (.CmdDetails, ["I"]),
+                        ])
+                        keys_group(mut v, "cleanup", s, p, g(s.locale, .KeysCleanup), [
+                            (.KeyMove, ["Up", "Down"]),
+                            (.KeySelect, ["X"]),
+                            (.KeyWhy, ["Enter"]),
+                        ])
+                    }
+                }
+            }
+        }
+    }
+}
