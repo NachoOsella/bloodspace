@@ -187,6 +187,21 @@ priv fn app_state_roots(home: str) -> Vec<str> {
     ]
 }
 
+/// Globs are not evaluated. A protected root that contains one covers the
+/// whole literal directory above the first glob component: more than asked,
+/// never less.
+priv fn literal_prefix(path: str) -> str {
+    let cur = path.clone()
+    while cur.contains("*") || cur.contains("?") || cur.contains("[") {
+        let parent = parent_dir(cur)
+        if parent == cur {
+            break
+        }
+        cur = parent
+    }
+    cur
+}
+
 /// Evaluate the hard protection policy. The result can never be overridden by
 /// rules, profiles or flags. This is a pure lexical check: callers that mutate
 /// must additionally open paths with symlink resolution disabled.
@@ -270,7 +285,7 @@ pub fn check_hard_protection(path: str, user_protected_roots: [str], home_dir: s
         } else {
             raw_root.clone()
         }
-        let root: str = match normalize_abs_path(expanded) {
+        let root: str = match normalize_abs_path(literal_prefix(expanded)) {
             .Some(r) => r.clone(),
             .None => return verdict_protected(
                 "invalid_protected_root",

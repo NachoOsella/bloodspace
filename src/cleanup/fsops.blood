@@ -223,8 +223,8 @@ priv fn inspect_tree(
                 inspect_tree(rootfd, "${rel}/${name}", root_dev, depth + 1u64, allow_packaged_keys, protected, mut out)
             }
         } else {
-            let packaged_key = lower.ends_with(".pem") || lower.ends_with(".key")
-            if bloodspace.detect.is_credential_file_name(lower) && !(allow_packaged_keys && packaged_key) {
+            let packaged = allow_packaged_keys && bloodspace.detect.is_packaged_fixture_name(lower)
+            if bloodspace.detect.is_credential_file_name(lower) && !packaged {
                 out.problem = "contains credential or secret files"
             } else if ident_is_file(st) {
                 out.logical += st.size

@@ -313,6 +313,12 @@ priv fn entry_incomplete(e: bloodspace.core.InventoryEntry) -> bool {
     !complete || e.error_message.is_some()
 }
 
+/// Credential-looking names that published npm packages routinely ship. Only
+/// tolerated deep inside `node_modules`.
+pub fn is_packaged_fixture_name(lower: str) -> bool {
+    lower.ends_with(".pem") || lower.ends_with(".key") || lower == ".npmrc"
+}
+
 /// Sum regular files beneath `dir` and collect facts that make removal unsafe.
 /// `logical` must stay in step with the executor's live recomputation.
 priv fn summarize(
@@ -342,8 +348,7 @@ priv fn summarize(
             out.credential = true
         }
         if !(kind is .Dir) && is_credential_file_name(lower) {
-            let packaged_key = lower.ends_with(".pem") || lower.ends_with(".key")
-            if !(allow_packaged_keys && packaged_key) {
+            if !(allow_packaged_keys && is_packaged_fixture_name(lower)) {
                 out.credential = true
             }
         }
@@ -572,6 +577,9 @@ priv fn project_output_candidate(
     c.limitations = "generated output may contain local customizations"
     c.evidence.push(evidence("ecosystem", ecosystem))
     c.evidence.push(evidence("project", project))
+    if !home.is_empty() && project == home {
+        block(mut c, "home_is_not_a_project", "a manifest in the home directory does not make it a disposable project")
+    }
     if tree.hardlinked > 0u64 {
         c.limitations = "contains ${tree.hardlinked} hard-linked file(s); reclaimable space may be far lower than the apparent size"
         c.evidence.push(evidence("hardlinked_files", "${tree.hardlinked}"))

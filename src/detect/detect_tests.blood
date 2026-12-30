@@ -175,6 +175,11 @@ test "hard protections fail closed and respect user root boundaries" {
     assert code_of("relative/path", none, home) == "unverifiable_path"
     assert code_of("/home/u/p/../.ssh", none, home) == "unverifiable_path"
     assert code_of("/home//u/./.ssh", none, home) == "credential_store"
+    let globbed: Vec<str> = ["~/Projects/*/secret", "/data/keep[1]"]
+    assert code_of("/home/u/Projects/a/secret/blob.bin", globbed, home) == "user_protected"
+    assert code_of("/home/u/Projects/other.bin", globbed, home) == "user_protected"
+    assert code_of("/data/keep[1]/blob.bin", globbed, home) == "user_protected"
+    assert code_of("/home/u/elsewhere/blob.bin", globbed, home) == "allowed"
     let bad: Vec<str> = ["relative/root"]
     assert code_of("/home/u/p/blob.bin", bad, home) == "invalid_protected_root"
 }
@@ -257,6 +262,9 @@ test "node dependencies need a manifest, a clean repo, inactivity and a lockfile
         fixture_write("${home}/code/loose/node_modules/x/y.bin", "no manifest")?
         fixture_write("${home}/code/nolock/package.json", "{}\n")?
         fixture_write("${home}/code/nolock/node_modules/z.bin", "z")?
+        fixture_write("${home}/code/nolock/node_modules/pkg/.npmrc", "published by the package")?
+        fixture_write("${home}/package.json", "{}\n")?
+        fixture_write("${home}/node_modules/w.bin", "w")?
         fixture_write("${home}/code/vcs/package.json", "{}\n")?
         fixture_write("${home}/code/vcs/node_modules/fork/.git/HEAD", "ref: refs/heads/main\n")?
         fixture_commit_all(app)
@@ -285,6 +293,10 @@ test "node dependencies need a manifest, a clean repo, inactivity and a lockfile
             .None => assert false,
         }
         assert fixture_find(found, "node_dependencies", "${home}/code/loose/node_modules").is_none()
+        match fixture_find(found, "node_dependencies", "${home}/node_modules") {
+            .Some(c) => assert c.risk is .Protected,
+            .None => assert false,
+        }
         match fixture_find(found, "node_dependencies", "${home}/code/nolock/node_modules") {
             .Some(c) => assert c.risk is .HighRisk,
             .None => assert false,

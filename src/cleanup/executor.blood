@@ -594,7 +594,6 @@ priv fn journal_written(state_dir: str, op: bloodspace.core.OperationRecord) -> 
         save_operation(state_dir, op)?
         true
     } catch {
-        bloodspace.core.AppError.InvalidInput { .. } | bloodspace.core.AppError.Denied { .. } | bloodspace.core.AppError.Io { .. } => false,
         _ => false,
     }
 }
