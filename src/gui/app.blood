@@ -1,4 +1,7 @@
-/// The window: navigation, header, screen routing, details inspector, shortcuts and the entry point.
+/// The window: navigation, header, screen routing, details inspector, keyboard and the entry point.
+///
+/// The frame reads as an inverted L: a rail and a header in the quiet surface, and one raised pane
+/// that holds the work. Overlays (command bar, shortcut sheet, plan review) are drawn above it.
 namespace bloodspace.gui
 
 pub fn draw_app(s: GuiState, mut v: ui.View<GuiMsg>) {
@@ -8,21 +11,49 @@ pub fn draw_app(s: GuiState, mut v: ui.View<GuiMsg>) {
     let vh = v.height()
     let compact = vw <= COMPACT_MAX_W
     let p = Palette.resolve(s.theme_mode, s.system_dark)
-    v.stack("app", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(p.bg_canvas), ..ui.Style {} }) }) { mut v =>
-        shortcuts(s, mut v)
+    v.stack("app", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(p.bg_rail), ..ui.Style {} }) }) { mut v =>
+        window_keys(s, mut v)
         if compact {
             v.col("frame", ui.Box { h: .Fill }) { mut v =>
-                top_bar(s, p, mut v)
-                main_area(s, p, true, vw, mut v)
+                top_bar(s, p, vw, mut v)
+                hairline(mut v, "edge", p.line_subtle)
+                v.col("main", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(p.bg_pane), ..ui.Style {} }) }) { mut v => pane(s, p, true, vw, mut v) }
             }
         } else {
-            v.row("frame", ui.Box { h: .Fill }) { mut v =>
+            v.row("frame", ui.Box { h: .Fill, pad: ui.Insets { left: 0.0, top: PANE_GAP, right: PANE_GAP, bottom: PANE_GAP } }) { mut v =>
                 rail(s, p, mut v)
-                main_area(s, p, false, vw, mut v)
+                let st = v.style(ui.Style { radius: RADIUS_PANE, bg: .Some(p.bg_pane), border_w: 1.0, border: .Some(p.line_subtle), clip_children: true, ..ui.Style {} })
+                v.col("main", ui.Box { h: .Fill, style: st }) { mut v => pane(s, p, false, vw, mut v) }
             }
         }
-        if compact && inspector_visible(s) { inspector_sheet(s, p, vw, vh, mut v) }
+        if compact && inspector_visible(s) { inspector_sheet(s, p, vw, mut v) }
         draw_plan_review(s, p, compact, mut v)
+        draw_shortcuts(s, p, mut v)
+        draw_palette(s, p, mut v)
+    }
+}
+
+/// Everything below the window frame: header, one-line status, then the screen.
+priv fn pane(s: GuiState, p: Palette, compact: bool, vw: f32, mut v: ui.View<GuiMsg>) {
+    header(s, p, compact, vw, mut v)
+    if s.status_banner is .Some(b) { banner_row(s, p, b, compact, vw, mut v) }
+    v.row("body", ui.Box { h: .Fill }) { mut v =>
+        v.col("work", ui.Box { h: .Fill }) { mut v =>
+            match s.screen {
+                .Overview => draw_overview(s, p, compact, mut v),
+                .Explorer => draw_explorer(s, p, compact, mut v),
+                .Cleanup => draw_cleanup(s, p, compact, mut v),
+                .Duplicates => draw_duplicates(s, p, compact, mut v),
+                .History => draw_history(s, p, compact, mut v),
+                .Settings => draw_settings(s, p, compact, mut v),
+            }
+        }
+        if !compact && inspector_visible(s) {
+            v.row("docked", ui.Box { w: .Fixed { pt: INSPECTOR_W }, h: .Fill, style: v.style(ui.Style { fade_enter: !s.reduced_motion, transition: motion_or_snap(MOTION_PANEL, s.reduced_motion), ..ui.Style {} }) }) { mut v =>
+                vline(mut v, "edge", p.line_subtle)
+                v.col("facts", ui.Box { h: .Fill }) { mut v => inspector(s, p, INSPECTOR_W - 1.0, mut v) }
+            }
+        }
     }
 }
 
@@ -30,7 +61,36 @@ priv fn inspector_visible(s: GuiState) -> bool {
     s.inspector_open && s.screen is .Explorer && s.data.root is .Some(_)
 }
 
-priv const NAV: [(Screen, Icon, bloodspace.i18n.MsgKey); 6] = [
+/// Width left for a screen once the rail and a docked inspector have taken theirs.
+pub fn workspace_width(s: GuiState, compact: bool, vp_w: f32) -> f32 {
+    if compact { return vp_w }
+    let docked = if inspector_visible(s) { INSPECTOR_W } else { 0.0 }
+    std.num.max<f32>(vp_w - RAIL_W - PANE_GAP - docked, 0.0)
+}
+
+pub fn workspace_height(s: GuiState, compact: bool, vp_h: f32) -> f32 {
+    let bars = HEADER_H + (if compact { TOPBAR_H + 1.0 } else { PANE_GAP * 2.0 }) + (if s.status_banner is .Some(_) { BANNER_H } else { 0.0 })
+    std.num.max<f32>(vp_h - bars, 0.0)
+}
+
+/// Space between a page and the edge of the pane.
+pub fn gutter(compact: bool) -> f32 {
+    if compact { SP_24 } else { SP_32 }
+}
+
+/// A scrolling page with one centered column of at most `max_w`. `body` receives its real width.
+/// With `bleed` the column reaches that much further on both sides, for rows whose hover fill needs
+/// padding while their text stays in line with the headline; everything else insets itself by it.
+pub fn page(mut v: ui.View<GuiMsg>, key: str, s: GuiState, compact: bool, max_w: f32, gap: f32, bleed: f32, body: |mut ui.View<GuiMsg>, f32| -> ()) {
+    let room = workspace_width(s, compact, v.vp().w)
+    let w = std.num.min<f32>(room - gutter(compact) * 2.0, max_w)
+    let side = ((room - w) * 0.5).floor() - bleed
+    v.scroll(key, ui.Box { h: .Fill, pad: ui.Insets { left: side, top: SP_32, right: side, bottom: SP_48 } }) { mut v =>
+        v.col("column", ui.Box { w: .Fixed { pt: w + bleed * 2.0 }, gap }) { mut v => body(mut v, w) }
+    }
+}
+
+pub const NAV: [(Screen, Icon, bloodspace.i18n.MsgKey); 6] = [
     (.Overview, .Overview, .NavOverview),
     (.Explorer, .Explorer, .NavExplorer),
     (.Cleanup, .Cleanup, .NavCleanup),
@@ -39,93 +99,95 @@ priv const NAV: [(Screen, Icon, bloodspace.i18n.MsgKey); 6] = [
     (.Settings, .Settings, .NavSettings),
 ]
 
-/// Window shortcuts. A focused text field keeps its own typing, so digits never leave a field.
-/// Enter is bound to the focused row instead of the window, so it never overrides a focused button.
-priv fn shortcuts(s: GuiState, mut v: ui.View<GuiMsg>) {
+/// Window shortcuts. A focused text field keeps its own typing, so letters never leave a field, and
+/// an open overlay hides all of these. Enter is bound to focused rows instead of the window, so it
+/// never overrides a focused button.
+priv fn window_keys(s: GuiState, mut v: ui.View<GuiMsg>) {
     let first: u32 = '1'
-    for i in 0u64..NAV.len() {
-        v.key(.Char { ch: first + i.to_u32() }, ui.Mods {}, .Navigate { screen: NAV[i].0 })
-    }
+    for i in 0u64..NAV.len() { v.key(.Char { ch: first + i.to_u32() }, ui.Mods {}, .Navigate { screen: NAV[i].0 }) }
+    v.key(.Char { ch: 'k' }, ui.Mods { cmd: true }, .TogglePalette)
+    // Layouts that need Shift for a question mark report it either way.
+    v.key(.Char { ch: '?' }, ui.Mods {}, .ToggleShortcuts)
+    v.key(.Char { ch: '?' }, ui.Mods { shift: true }, .ToggleShortcuts)
+    v.key(.Char { ch: 's' }, ui.Mods {}, .Rescan)
+    v.key(.Char { ch: 'm' }, ui.Mods {}, .ToggleMeasure)
     v.key(.Escape, ui.Mods {}, .Escape)
-    if s.screen is .Explorer | .Duplicates {
+    if s.screen is .Cleanup | .Duplicates {
         v.key(.Down, ui.Mods {}, .MoveSelection { delta: 1i64 })
         v.key(.Up, ui.Mods {}, .MoveSelection { delta: -1i64 })
     }
+    if s.screen is .Cleanup { v.key(.Char { ch: 'x' }, ui.Mods {}, .ToggleAtCursor) }
     if s.screen is .Explorer {
-        let details: u32 = 'i'
-        v.key(.PageDown, ui.Mods {}, .MoveSelection { delta: s.list_page.to_i64() })
-        v.key(.PageUp, ui.Mods {}, .MoveSelection { delta: 0i64 - s.list_page.to_i64() })
-        v.key(.Char { ch: details }, ui.Mods {}, .ToggleInspector)
+        v.key(.Char { ch: '/' }, ui.Mods {}, .FocusFilter)
+        v.key(.Char { ch: 'i' }, ui.Mods {}, .ToggleInspector)
+        v.key(.Left, ui.Mods {}, .ZoomOut)
+        v.key(.Backspace, ui.Mods {}, .ZoomOut)
     }
+}
+
+// Navigation.
+
+priv fn nav_style(s: GuiState, p: Palette, on: bool) -> ui.Style {
+    // Where you are is a change of tone, not of color; the accent stays free for actions.
+    ui.Style { pad: ui.Insets.xy(SP_8, 0.0), ..row_style(p, on, s.reduced_motion) }
 }
 
 priv fn rail(s: GuiState, p: Palette, mut v: ui.View<GuiMsg>) {
-    v.col("rail", ui.Box { w: .Fixed { pt: RAIL_W }, h: .Fill, gap: 2.0, style: v.style(ui.Style { bg: .Some(p.bg_rail), pad: ui.Insets.xy(SP_12, SP_12), ..ui.Style {} }) }) { mut v =>
+    v.col("rail", ui.Box { w: .Fixed { pt: RAIL_W }, h: .Fill, pad: ui.Insets { left: SP_12, top: SP_4, right: SP_12, bottom: SP_4 } }) { mut v =>
         v.describe_pane_title(bloodspace.i18n.t(s.locale, .AppTitle))
-        for i in 0u64..NAV.len() {
-            let (screen, icon, key) = NAV[i]
-            let on = s.screen == screen
-            v.row_ix(i, ui.Box { h: .Fixed { pt: CONTROL_H }, gap: SP_12, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(SP_8, 0.0), ..nav_style(s, p, on) }) }) { mut v =>
-                v.on_click(.Navigate { screen })
-                v.describe(if on { ui.SELECTED } else { 0u8 }, "")
-                draw_icon(mut v, "icon", icon, 16.0, if on { p.text_primary } else { p.text_muted })
-                para(mut v, "label", bloodspace.i18n.t(s.locale, key), ink(if on { font_body_strong() } else { font_body() }, if on { p.text_primary } else { p.text_secondary }))
-            }
-        }
-    }
-}
-
-/// Where you are is a change of tone, not of color; the accent stays free for actions and selection.
-priv fn nav_style(s: GuiState, p: Palette, on: bool) -> ui.Style {
-    let mark = ui.Color.over_srgb(p.bg_rail, p.text_primary, 0.09)
-    ui.Style {
-        radius: RADIUS_CONTROL,
-        bg: .Some(if on { mark } else { ui.Color.clear() }),
-        hover_bg: .Some(if on { mark } else { ui.Color.over_srgb(p.bg_rail, p.text_primary, 0.05) }),
-        pressed_bg: .Some(mark),
-        transition: motion_or_snap(MOTION_QUICK, s.reduced_motion),
-        ..ui.Style {}
-    }
-}
-
-priv fn top_bar(s: GuiState, p: Palette, mut v: ui.View<GuiMsg>) {
-    v.row("topbar", ui.Box { h: .Fixed { pt: TOPBAR_H }, gap: SP_4, align: .Center, style: v.style(ui.Style { bg: .Some(p.bg_rail), pad: ui.Insets.xy(SP_12, 0.0), ..ui.Style {} }) }) { mut v =>
-        for i in 0u64..NAV.len() {
-            let (screen, _, key) = NAV[i]
-            let on = s.screen == screen
-            v.row_ix(i, ui.Box { w: .Hug, h: .Fixed { pt: CONTROL_H }, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(SP_12, 0.0), ..nav_style(s, p, on) }) }) { mut v =>
-                v.on_click(.Navigate { screen })
-                v.describe(if on { ui.SELECTED } else { 0u8 }, "")
-                txt(mut v, "label", bloodspace.i18n.t(s.locale, key), ink(if on { font_body_strong() } else { font_body() }, if on { p.text_primary } else { p.text_secondary }))
-            }
-        }
-    }
-}
-
-priv fn main_area(s: GuiState, p: Palette, compact: bool, vw: f32, mut v: ui.View<GuiMsg>) {
-    v.col("main", ui.Box { h: .Fill }) { mut v =>
-        header(s, p, compact, mut v)
-        if s.status_banner is .Some(b) { banner_row(s, p, b, compact, vw, mut v) }
-        v.row("body", ui.Box { h: .Fill }) { mut v =>
-            v.col("work", ui.Box { h: .Fill }) { mut v =>
-                match s.screen {
-                    .Overview => draw_overview(s, p, compact, mut v),
-                    .Explorer => draw_explorer(s, p, compact, vw, mut v),
-                    .Cleanup => draw_cleanup(s, p, compact, mut v),
-                    .Duplicates => draw_duplicates(s, p, compact, mut v),
-                    .History => draw_history(s, p, compact, mut v),
-                    .Settings => draw_settings(s, p, compact, mut v),
+        v.row("name", ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, pad: ui.Insets.xy(SP_8, 0.0) }) { mut v => line(mut v, "word", bloodspace.i18n.t(s.locale, .AppTitle), ink(font_heading(), p.text_primary)) }
+        v.col("places", ui.Box { gap: SP_2, pad: ui.Insets { left: 0.0, top: SP_4, right: 0.0, bottom: SP_20 } }) { mut v =>
+            for i in 0u64..NAV.len() {
+                let (screen, icon, key) = NAV[i]
+                let on = s.screen == screen
+                v.row_ix(i, ui.Box { h: .Fixed { pt: ROW_H }, gap: 10.0, align: .Center, style: v.style(nav_style(s, p, on)) }) { mut v =>
+                    v.on_click(.Navigate { screen })
+                    v.describe(if on { ui.SELECTED } else { 0u8 }, "")
+                    draw_icon(mut v, "icon", icon, ICON, if on { p.text_primary } else { p.text_muted })
+                    line(mut v, "label", bloodspace.i18n.t(s.locale, key), ink(font_strong(), if on { p.text_primary } else { p.text_secondary }))
+                    txt(mut v, "key", "${i + 1u64}", ink(figures(font_caption()), p.text_muted))
+                    v.decorative()
                 }
             }
-            if !compact && inspector_visible(s) {
-                v.col("inspector", ui.Box { w: .Fixed { pt: INSPECTOR_W }, h: .Fill, style: v.style(ui.Style { bg: .Some(p.bg_rail), fade_enter: !s.reduced_motion, transition: motion_or_snap(MOTION_PANEL, s.reduced_motion), ..ui.Style {} }) }) { mut v => inspector(s, p, INSPECTOR_W, mut v) }
+        }
+        rail_volumes(s, p, mut v)
+        v.space()
+        freshness(s, p, RAIL_W - SP_24 - SP_16, mut v)
+    }
+}
+
+/// Volumes offered in the rail. Every volume stays reachable from the command bar.
+priv const RAIL_VOLUMES: u64 = 4u64
+
+/// The disks the figures can refer to, each with how full it is. Picking one is the volume switch.
+priv fn rail_volumes(s: GuiState, p: Palette, mut v: ui.View<GuiMsg>) {
+    if s.data.volumes.is_empty() { return }
+    v.col("volumes", ui.Box { gap: SP_2 }) { mut v =>
+        v.row("title", ui.Box { h: .Fixed { pt: 24.0 }, align: .Center, pad: ui.Insets.xy(SP_8, 0.0) }) { mut v => eyebrow(mut v, "word", g(s.locale, .Disks), p) }
+        for i in 0u64..s.data.volumes.len() {
+            let vol = s.data.volumes[i]
+            let on = i == s.data.active_volume
+            if !on && i >= RAIL_VOLUMES { continue }
+            v.col_ix(i, ui.Box { h: .Fixed { pt: 42.0 }, gap: SP_4, justify: .Center, style: v.style(nav_style(s, p, on && s.data.volumes.len() > 1u64)) }) { mut v =>
+                v.on_click(.SelectVolume { index: i })
+                v.describe_radio(on)
+                let free = free_short(s.locale, bytes_text(s, vol.available_bytes))
+                let inner = RAIL_W - SP_24 - SP_16
+                let free_w = v.measure_text(free, font_caption()) + SP_2
+                v.row("line", ui.Box { gap: SP_8, align: .Center }) { mut v =>
+                    let name = fit(mut v, vol.mount_point, font_strong(), inner - free_w - SP_8, true)
+                    line(mut v, "name", name, ink(font_strong(), if on { p.text_primary } else { p.text_secondary }))
+                    num(mut v, "free", free, free_w, ink(figures(font_caption()), p.text_muted))
+                }
+                let share = if vol.total_bytes > 0u64 { (vol.used_bytes.to_f64() / vol.total_bytes.to_f64()).to_f32() } else { 0.0 }
+                share_bar(mut v, "meter", share, inner, 3.0, if on { p.text_secondary } else { p.measure }, p)
             }
         }
     }
 }
 
-/// What the figures below refer to, in one sentence. A finished scan needs no badge; anything that
-/// makes the figures less reliable is named, with a symbol.
+/// How old the figures are, in one sentence. A finished scan needs no color; anything that makes the
+/// figures less reliable is named, with a symbol.
 priv fn scope_status(s: GuiState) -> (bool, str) {
     match s.load_state {
         .Scanning { .. } => return (false, g(s.locale, .StatusScanning)),
@@ -134,76 +196,156 @@ priv fn scope_status(s: GuiState) -> (bool, str) {
         .Ready => {}
     }
     let .Some(snap) = s.data.snapshot else { return (false, g(s.locale, .NotScannedYet)) }
-    let text = scanned_text(s.locale, age_text(s.locale, s.data.now_ns, snap.completed_at_ns ?? snap.started_at_ns))
     let doubt: Option<GuiText> = if snap.stale || snap.status is .Invalidated { .Some(.StatusStale) }
         else if snap.stats.partial || snap.status is .Partial { .Some(.StatusPartial) }
         else if snap.status is .Cancelled { .Some(.StatusCancelled) }
         else { .None }
+    let age = age_text(s.locale, s.data.now_ns, snap.completed_at_ns ?? snap.started_at_ns)
     match doubt {
-        .Some(word) => (true, "${text}, ${g(s.locale, word)}"),
-        .None => (false, text),
+        .Some(word) => (true, "${g(s.locale, word)}, ${age}"),
+        .None => (false, scanned_text(s.locale, age)),
     }
 }
 
-/// Which volume and which scan every figure below refers to, and the action that refreshes them.
-priv fn header(s: GuiState, p: Palette, compact: bool, mut v: ui.View<GuiMsg>) {
-    v.row("header", ui.Box { h: .Fixed { pt: HEADER_H }, gap: SP_12, align: .Center, pad: ui.Insets.xy(gutter(compact), 0.0) }) { mut v =>
-        for i in 0u64..s.data.volumes.len() {
-            // The scope stays visible on every screen. Other volumes appear beside it to switch.
-            let vol = s.data.volumes[i]
-            let on = i == s.data.active_volume
-            if !on && i > 3u64 { continue }
-            let name = fit(mut v, vol.mount_point, font_body_strong(), 180.0, true)
-            v.row_at("volume", i, ui.Box { w: .Hug }) { mut v =>
-                if on { txt(mut v, "name", name, ink(font_body_strong(), p.text_primary)) }
-                else { btn(mut v, "pick", name, .Quiet, p, .SelectVolume { index: i }) }
+priv fn freshness(s: GuiState, p: Palette, w: f32, mut v: ui.View<GuiMsg>) {
+    let (doubt, words) = scope_status(s)
+    v.row("freshness", ui.Box { w: .Hug, h: .Fixed { pt: ROW_H }, gap: SP_8, align: .Center, pad: ui.Insets.xy(SP_8, 0.0) }) { mut v =>
+        if doubt { draw_icon(mut v, "mark", .Alert, 14.0, p.warning) }
+        else {
+            v.row("slot", ui.Box { w: .Fixed { pt: 14.0 }, align: .Center, justify: .Center }) { mut v =>
+                dot_mark(mut v, "dot", if s.load_state is .Scanning { .. } { p.accent } else if s.data.snapshot is .Some(_) { p.success } else { p.faint })
             }
         }
-        let (doubt, status) = scope_status(s)
-        if doubt { tag(mut v, "status", .Alert, status, p.warning) } else { txt(mut v, "status", status, ink(font_tabular_caption(), p.text_secondary)) }
+        let shown = fit(mut v, words, font_caption(), w - 22.0, false)
+        txt(mut v, "words", shown, ink(figures(font_caption()), if doubt { p.warning } else { p.text_muted }))
         v.describe_live_polite()
+    }
+}
+
+/// The rail folded into one bar, with the same names and the same order.
+priv fn top_bar(s: GuiState, p: Palette, vw: f32, mut v: ui.View<GuiMsg>) {
+    v.row("topbar", ui.Box { h: .Fixed { pt: TOPBAR_H }, gap: SP_2, align: .Center, pad: ui.Insets.xy(SP_16, 0.0) }) { mut v =>
+        let used: f32 = SP_32
+        for i in 0u64..NAV.len() {
+            let (screen, icon, key) = NAV[i]
+            let on = s.screen == screen
+            let label = bloodspace.i18n.t(s.locale, key)
+            used += v.measure_text(label, font_strong()) + 46.0
+            v.row_ix(i, ui.Box { w: .Hug, h: .Fixed { pt: ROW_H }, gap: SP_8, align: .Center, style: v.style(nav_style(s, p, on)) }) { mut v =>
+                v.on_click(.Navigate { screen })
+                v.describe(if on { ui.SELECTED } else { 0u8 }, "")
+                draw_icon(mut v, "icon", icon, ICON, if on { p.text_primary } else { p.text_muted })
+                txt(mut v, "label", label, ink(font_strong(), if on { p.text_primary } else { p.text_secondary }))
+            }
+        }
         v.space()
-        if s.screen is .Settings {
-            if s.config_dirty { btn(mut v, "save", g(s.locale, .SaveChanges), .Primary, p, .SaveConfig) }
-            return
+        if vw - used > 90.0 { freshness(s, p, vw - used - SP_16, mut v) }
+    }
+}
+
+// Header.
+
+/// Where you are on the left. The command bar, the one action and the details switch on the right.
+priv fn header(s: GuiState, p: Palette, compact: bool, vw: f32, mut v: ui.View<GuiMsg>) {
+    let trigger_w: f32 = if compact { 200.0 } else { 232.0 }
+    let explorer = s.screen is .Explorer && s.data.root is .Some(_)
+    v.row("header", ui.Box { h: .Fixed { pt: HEADER_H - 1.0 }, gap: SP_8, align: .Center, pad: ui.Insets { left: if explorer && s.treemap_zoom_stack.len() > 0u64 { SP_12 } else { SP_16 }, top: 0.0, right: SP_8, bottom: 0.0 } }) { mut v =>
+        let room = vw - (if compact { 0.0 } else { RAIL_W + PANE_GAP }) - trigger_w - 200.0
+        if explorer { breadcrumbs(s, p, room, mut v) }
+        else {
+            let title = for n in NAV { if n.0 == s.screen { break bloodspace.i18n.t(s.locale, n.2) } } else { "" }
+            txt(mut v, "title", title, ink(font_strong(), p.text_primary))
         }
-        if s.load_state is .Scanning { .. } {
-            // Overview already carries this button beside the live progress.
-            if !(s.screen is .Overview) { btn(mut v, "cancel", bloodspace.i18n.t(s.locale, .ActionCancel), .Secondary, p, .CancelScan) }
+        v.space()
+        search_trigger(s, p, trigger_w, mut v)
+        if s.screen is .Settings && s.config_dirty {
+            if !compact { txt(mut v, "unsaved", g(s.locale, .SaveNote), ink(font_caption(), p.text_muted)) }
+            btn(mut v, "save", g(s.locale, .SaveChanges), .Primary, p, .SaveConfig)
+        } else if s.load_state is .Scanning { .. } {
+            btn(mut v, "cancel", bloodspace.i18n.t(s.locale, .ActionCancel), .Secondary, p, .CancelScan)
         } else if s.data.snapshot is .Some(_) {
-            btn(mut v, "rescan", bloodspace.i18n.t(s.locale, .ActionRefresh), .Quiet, p, .Rescan)
+            btn(mut v, "rescan", bloodspace.i18n.t(s.locale, .ActionRefresh), .Secondary, p, .Rescan)
         }
-        if s.screen is .Explorer && s.data.root is .Some(_) {
-            btn(mut v, "details", g(s.locale, if s.inspector_open { .HideInspector } else { .ShowInspector }), .Secondary, p, .ToggleInspector)
-        }
+        if explorer { icon_btn(mut v, "details", .Panel, g(s.locale, if s.inspector_open { .HideInspector } else { .ShowInspector }), s.inspector_open, p, .ToggleInspector) }
+    }
+    hairline(mut v, "header-edge", p.line_subtle)
+}
+
+/// Looks like the field it opens, and names the shortcut that opens it from anywhere.
+priv fn search_trigger(s: GuiState, p: Palette, w: f32, mut v: ui.View<GuiMsg>) {
+    let st = v.style(ui.Style {
+        pad: ui.Insets { left: SP_8, top: 0.0, right: 5.0, bottom: 0.0 },
+        radius: RADIUS_ROW,
+        bg: .Some(if p.is_dark { p.bg_well } else { p.bg_rail }),
+        hover_bg: .Some(p.bg_hover),
+        pressed_bg: .Some(p.bg_hover),
+        border_w: 1.0,
+        border: .Some(p.line),
+        hover_border: .Some(p.line_strong),
+        ..ui.Style {}
+    })
+    v.row("search", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: CONTROL_H }, gap: SP_8, align: .Center, style: st }) { mut v =>
+        v.on_click(.TogglePalette)
+        draw_icon(mut v, "icon", .Search, 14.0, p.text_muted)
+        line(mut v, "words", g(s.locale, .SearchTrigger), ink(font_body(), p.text_muted))
+        keycaps(mut v, "keys", ["Ctrl", "K"], p)
     }
 }
 
 priv fn banner_row(s: GuiState, p: Palette, b: StatusBanner, compact: bool, vw: f32, mut v: ui.View<GuiMsg>) {
-    v.row("banner", ui.Box { h: .Fixed { pt: BANNER_H }, gap: SP_8, align: .Center, style: v.style(ui.Style { bg: .Some(p.bg_surface), pad: ui.Insets.xy(gutter(compact), 0.0), ..ui.Style {} }) }) { mut v =>
+    v.row("banner", ui.Box { h: .Fixed { pt: BANNER_H }, gap: SP_8, align: .Center, style: v.style(ui.Style { bg: .Some(p.bg_well), pad: ui.Insets { left: SP_16, top: 0.0, right: SP_8, bottom: 0.0 }, ..ui.Style {} }) }) { mut v =>
         v.describe_live_polite()
-        if b.tone is .Warning | .Protected { draw_icon(mut v, "icon", if b.tone is .Protected { .Lock } else { .Alert }, 16.0, p.tone(b.tone)) }
+        draw_icon(mut v, "icon", tone_icon(b.tone), ICON, p.tone(b.tone))
         let text = g(s.locale, b.key)
         if !b.detail.is_empty() { text.push(": ${b.detail}") }
-        let room = vw - (if compact { 0.0 } else { RAIL_W }) - gutter(compact) * 2.0 - 136.0
+        let room = vw - (if compact { 0.0 } else { RAIL_W + PANE_GAP }) - 88.0
         let shown = fit(mut v, text, font_body(), room, true)
-        para(mut v, "text", shown, ink(font_body(), p.text_primary))
-        btn(mut v, "dismiss", g(s.locale, .Dismiss), .Quiet, p, .DismissBanner)
+        line(mut v, "text", shown, ink(font_body(), p.text_primary))
+        icon_btn(mut v, "dismiss", .Cross, g(s.locale, .Dismiss), false, p, .DismissBanner)
+    }
+}
+
+/// Root, then every folder opened below it. Middle levels collapse first when the trail is long.
+priv fn breadcrumbs(s: GuiState, p: Palette, w: f32, mut v: ui.View<GuiMsg>) {
+    let depth = s.treemap_zoom_stack.len()
+    v.row("crumbs", ui.Box { w: .Hug, h: .Fixed { pt: CONTROL_H }, gap: SP_2, align: .Center }) { mut v =>
+        let root_label = match s.data.root { .Some(root) => root.path.clone(), .None => "" }
+        let from: u64 = if depth > 3u64 { depth - 3u64 } else { 0u64 }
+        let cap = w / ((depth - from).to_f32() + 1.0) - SP_24
+        crumb(mut v, 0u64, root_label, 0u64, depth == 0u64, cap, p)
+        if from > 0u64 { txt(mut v, "gap", "/ …", ink(font_body(), p.text_muted)) }
+        for i in from..depth {
+            v.row_at("sep", i, ui.Box { w: .Hug, align: .Center }) { mut v => draw_icon(mut v, "mark", .ChevronRight, 12.0, p.faint) }
+            crumb(mut v, i + 1u64, s.treemap_zoom_stack[i].name, i + 1u64, i + 1u64 == depth, cap, p)
+        }
+    }
+}
+
+priv fn crumb(mut v: ui.View<GuiMsg>, ix: u64, label: str, depth: u64, current: bool, cap: f32, p: Palette) {
+    let shown = fit(mut v, label, font_strong(), cap, true)
+    // The first crumb reaches back by its own padding, so its text starts where every title starts.
+    v.row_at("crumb", ix, ui.Box { w: .Hug }) { mut v =>
+        if current {
+            txt(mut v, "here", shown, ui.Style { pad: ui.Insets { left: if ix == 0u64 { 0.0 } else { SP_4 }, top: 0.0, right: 0.0, bottom: 0.0 }, ..ink(font_strong(), p.text_primary) })
+        } else {
+            v.button_box("go", shown, .Hug, .Fixed { pt: 24.0 }, v.style(ui.Style { pad: ui.Insets.xy(SP_4, SP_2), font: font_body(), ..button_style(p, .Quiet) }), .ZoomToDepth { depth })
+        }
     }
 }
 
 // Inspector.
 
-priv fn inspector_sheet(s: GuiState, p: Palette, vw: f32, _vh: f32, mut v: ui.View<GuiMsg>) {
+priv fn inspector_sheet(s: GuiState, p: Palette, vw: f32, mut v: ui.View<GuiMsg>) {
     let w = std.num.min<f32>(INSPECTOR_W + SP_24, vw - SP_48)
     v.stack("sheet", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, bg: .Some(p.scrim), fade_enter: !s.reduced_motion, ..ui.Style {} }) }) { mut v =>
         v.rect("backdrop", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()), ..ui.Style {} }) })
         v.on_click(.CloseInspector)
         v.describe_click_label(g(s.locale, .Close))
-        v.row("anchor", ui.Box { h: .Fill, justify: .End }) { mut v =>
-            v.col("panel", ui.Box { w: .Fixed { pt: w }, h: .Fill, style: v.style(ui.Style { overlay: true, bg: .Some(p.bg_canvas), shadow_blur: SP_24, shadow_alpha: 0.2, ..ui.Style {} }) }) { mut v =>
+        v.row("anchor", ui.Box { h: .Fill, justify: .End, pad: ui.Insets.all(PANE_GAP) }) { mut v =>
+            v.col("panel", ui.Box { w: .Fixed { pt: w }, h: .Fill, style: v.style(ui.Style { overlay: true, clip_children: true, ..float_style(p, RADIUS_SHEET) }) }) { mut v =>
                 v.describe_dialog()
                 v.key(.Escape, ui.Mods {}, .CloseInspector)
+                v.key(.Char { ch: 'i' }, ui.Mods {}, .CloseInspector)
                 inspector(s, p, w, mut v)
             }
         }
@@ -213,7 +355,7 @@ priv fn inspector_sheet(s: GuiState, p: Palette, vw: f32, _vh: f32, mut v: ui.Vi
 /// Full facts about the selection, or about the folder in view when nothing is selected. The path
 /// is always complete here and wraps instead of being shortened.
 priv fn inspector(s: GuiState, p: Palette, w: f32, mut v: ui.View<GuiMsg>) {
-    v.scroll("facts", ui.Box { h: .Fill, gap: SP_16, pad: ui.Insets { left: SP_16, top: SP_8, right: SP_16, bottom: SP_24 } }) { mut v =>
+    v.scroll("facts", ui.Box { h: .Fill, gap: SP_20, pad: ui.Insets { left: SP_16, top: SP_8, right: SP_16, bottom: SP_24 } }) { mut v =>
         if s.other_selected {
             inspect_other(s, p, w - SP_32, mut v)
             return
@@ -221,7 +363,7 @@ priv fn inspector(s: GuiState, p: Palette, w: f32, mut v: ui.View<GuiMsg>) {
         let id = match s.selected_node_id { .Some(id) => Option.Some(id), .None => current_dir_id(s) }
         let node = match id { .Some(x) => find_node(s.data, x), .None => Option<bloodspace.core.TreeNode>.None }
         match node {
-            .Some(n) => inspect_node(s, p, n, mut v),
+            .Some(n) => inspect_node(s, p, n, w - SP_32, mut v),
             .None => para(mut v, "none", g(s.locale, .NothingSelected), ink(font_body(), p.text_secondary)),
         }
     }
@@ -229,47 +371,82 @@ priv fn inspector(s: GuiState, p: Palette, w: f32, mut v: ui.View<GuiMsg>) {
 
 priv fn inspector_title(s: GuiState, p: Palette, name: str, mut v: ui.View<GuiMsg>) {
     v.row("title", ui.Box { gap: SP_8, align: .Start }) { mut v =>
-        para(mut v, "name", name, ui.Style { pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 }, ..ink(font_heading(), p.text_primary) })
+        para(mut v, "name", name, ui.Style { pad: ui.Insets { left: 0.0, top: 5.0, right: 0.0, bottom: 0.0 }, ..ink(font_heading(), p.text_primary) })
         v.describe_heading()
-        icon_btn(mut v, "close", .Cross, g(s.locale, .Close), p, .CloseInspector)
+        icon_btn(mut v, "close", .Cross, g(s.locale, .Close), false, p, .CloseInspector)
     }
 }
 
-priv fn inspect_node(s: GuiState, p: Palette, n: bloodspace.core.TreeNode, mut v: ui.View<GuiMsg>) {
+/// One group of facts under a quiet label.
+priv fn facts_group(mut v: ui.View<GuiMsg>, key: str, title: str, p: Palette, body: |mut ui.View<GuiMsg>| -> ()) {
+    v.col(key, ui.Box { gap: SP_8 }) { mut v =>
+        eyebrow(mut v, "title", title, p)
+        body(mut v)
+    }
+}
+
+priv const FACT_W: f32 = 80.0
+
+priv fn inspect_node(s: GuiState, p: Palette, n: bloodspace.core.TreeNode, w: f32, mut v: ui.View<GuiMsg>) {
+    let plain = ink(figures(font_body()), p.text_primary)
     inspector_title(s, p, n.name, mut v)
-    let lab: f32 = 88.0
-    para(mut v, "path", n.path, ink(font_mono(), p.text_secondary))
-    v.row("copy", ui.Box {}) { mut v => btn(mut v, "button", bloodspace.i18n.t(s.locale, .ActionCopyPath), .Secondary, p, .CopyPath { path: n.path.clone() }) }
-    v.col("size", ui.Box { gap: SP_8 }) { mut v =>
-        fact(mut v, "allocated", g(s.locale, .OnDiskShort), bytes_text(s, n.allocated_bytes), font_tabular_strong(), lab, p)
-        fact(mut v, "logical", g(s.locale, .FileSizeShort), bytes_text(s, n.logical_bytes), font_tabular(), lab, p)
-        if n.allocation_uncertain { para(mut v, "uncertain", bloodspace.i18n.t(s.locale, .AllocationUncertain), ink(font_caption(), p.text_secondary)) }
+    v.col("path", ui.Box { gap: SP_12 }) { mut v =>
+        para(mut v, "full", n.path, ink(font_mono(), p.text_secondary))
+        v.row("copy", ui.Box {}) { mut v => btn(mut v, "button", g(s.locale, .CopyShort), .Secondary, p, .CopyPath { path: n.path.clone() }) }
     }
-    v.col("facts", ui.Box { gap: SP_8 }) { mut v =>
-        fact(mut v, "kind", g(s.locale, .Kind), kind_text(s.locale, n.kind), font_body(), lab, p)
-        if n.kind is .Dir { fact(mut v, "items", g(s.locale, .Items), "${count_text(s.locale, n.item_count)} ${g(s.locale, .ItemsWord)}", font_tabular(), lab, p) }
-        fact(mut v, "modified", g(s.locale, .Modified), "${age_text(s.locale, s.data.now_ns, n.mtime_ns)}\n${moment_text(n.mtime_ns)}", font_tabular(), lab, p)
-        fact(mut v, "coverage", g(s.locale, .Coverage), coverage_text(s.locale, n.coverage), if n.coverage is .Complete { font_body() } else { font_body_strong() }, lab, p)
-        if active_volume(s.data) is .Some(vol) { fact(mut v, "filesystem", g(s.locale, .Filesystem), "${vol.mount_point}, ${vol.fs_type}", font_body(), lab, p) }
+    facts_group(mut v, "size", g(s.locale, .SizeWord), p) { mut v =>
+        // Both measures against the larger one: the gap between them is sparse or shared data.
+        let most = std.num.max<u64>(std.num.max<u64>(n.allocated_bytes, n.logical_bytes), 1u64).to_f64()
+        measure_row(mut v, "allocated", g(s.locale, .OnDiskShort), bytes_text(s, n.allocated_bytes), (n.allocated_bytes.to_f64() / most).to_f32(), s.use_allocated_size, w, p)
+        measure_row(mut v, "logical", g(s.locale, .FileSizeShort), bytes_text(s, n.logical_bytes), (n.logical_bytes.to_f64() / most).to_f32(), !s.use_allocated_size, w, p)
+        if n.allocation_uncertain {
+            v.row("uncertain", ui.Box { gap: SP_8, align: .Start }) { mut v =>
+                draw_icon(mut v, "mark", .Shared, 14.0, p.warning)
+                para(mut v, "why", bloodspace.i18n.t(s.locale, .AllocationUncertain), ink(font_caption(), p.text_secondary))
+            }
+        }
     }
-    v.col("related", ui.Box { gap: SP_4, pad: ui.Insets { left: 0.0, top: SP_8, right: 0.0, bottom: 0.0 } }) { mut v =>
-        heading(mut v, "title", g(s.locale, .RelatedCandidates), p)
+    facts_group(mut v, "facts", g(s.locale, .Metadata), p) { mut v =>
+        fact(mut v, "kind", g(s.locale, .Kind), kind_text(s.locale, n.kind), plain, FACT_W, p)
+        if n.kind is .Dir { fact(mut v, "items", g(s.locale, .Items), "${count_text(s.locale, n.item_count)} ${g(s.locale, .ItemsWord)}", plain, FACT_W, p) }
+        fact(mut v, "modified", g(s.locale, .Modified), moment_text(n.mtime_ns), plain, FACT_W, p)
+        if active_volume(s.data) is .Some(vol) { fact(mut v, "filesystem", g(s.locale, .Filesystem), "${vol.mount_point}, ${vol.fs_type}", plain, FACT_W, p) }
+        fact(mut v, "access", g(s.locale, .Access), coverage_text(s.locale, n.coverage), if n.coverage is .Complete { plain } else { ink(font_strong(), p.warning) }, FACT_W, p)
+        fact(mut v, "protection", g(s.locale, .Protection), g(s.locale, if node_protected(s.data, n.path) { .ProtectedYes } else { .ProtectedNo }), plain, FACT_W, p)
+    }
+    facts_group(mut v, "related", g(s.locale, .RelatedCandidates), p) { mut v =>
         let any = false
-        for c in s.data.candidates {
+        for i in 0u64..s.data.candidates.len() {
+            let c = s.data.candidates[i]
             if !path_related(c.path, n.path) { continue }
             any = true
-            v.row_bytes(std.bytes.of_str(c.id), ui.Box { gap: SP_8, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(0.0, SP_8), ..row_style(p, false, s.reduced_motion) }) }) { mut v =>
+            v.col_ix(i, ui.Box { gap: SP_4, style: v.style(ui.Style { border_w: 1.0, border: .Some(p.line), pad: ui.Insets.xy(SP_12, SP_8), ..row_style(p, false, s.reduced_motion) }) }) { mut v =>
                 v.on_click(.ReviewCandidate { id: c.id.clone() })
-                v.col("what", ui.Box { gap: 2.0 }) { mut v =>
-                    para(mut v, "reason", c.reason, ink(font_body(), p.text_primary))
-                    para(mut v, "effect", "${effect_text(s.locale, c)}. ${risk_label(s.locale, c.risk)}", ink(font_caption(), p.text_muted))
-                }
-                num_cell(mut v, "bytes", "≈ ${bytes_text(s, c.allocated_bytes)}", 88.0, ink(font_tabular(), p.text_secondary))
+                para(mut v, "reason", c.reason, ink(font_body(), p.text_primary))
+                para(mut v, "effect", "${effect_text(s.locale, c)}, ${estimate_text(bytes_text(s, c.allocated_bytes))}", ink(figures(font_caption()), p.text_muted))
             }
         }
         if !any { para(mut v, "none", g(s.locale, .NoRelated), ink(font_body(), p.text_secondary)) }
         para(mut v, "note", g(s.locale, .NotACandidate), ink(font_caption(), p.text_muted))
     }
+}
+
+priv fn measure_row(mut v: ui.View<GuiMsg>, key: str, label: str, size: str, share: f32, in_use: bool, w: f32, p: Palette) {
+    v.col(key, ui.Box { gap: SP_8, pad: ui.Insets { left: 0.0, top: SP_2, right: 0.0, bottom: SP_2 } }) { mut v =>
+        v.row("line", ui.Box { gap: SP_12, align: .Center }) { mut v =>
+            line(mut v, "label", label, ink(font_body(), p.text_muted))
+            txt(mut v, "size", size, ink(figures(font_strong()), if in_use { p.text_primary } else { p.text_secondary }))
+        }
+        share_bar(mut v, "bar", share, w, 3.0, if in_use { p.text_secondary } else { p.measure }, p)
+    }
+}
+
+/// On the user's protected list, or inside something that is. The engine's own hard policy protects
+/// more than this and is applied again whenever a plan is made.
+pub fn node_protected(d: UiData, path: str) -> bool {
+    for x in d.config.protected.paths { if x == path || path.starts_with("${x}/") { return true } }
+    for c in d.candidates { if c.risk is .Protected && (c.path == path || path.starts_with("${c.path}/")) { return true } }
+    false
 }
 
 /// True when one path is the other or contains it, compared by whole components.
@@ -288,32 +465,38 @@ priv fn inspect_other(s: GuiState, p: Palette, w: f32, mut v: ui.View<GuiMsg>) {
     v.col("members", ui.Box {}) { mut v =>
         for i in 0u64..std.num.min<u64>(split.tail.len(), OTHER_PREVIEW_ROWS) {
             let n = s.level[split.tail[i]]
-            v.row_ix(n.id, ui.Box { h: .Fixed { pt: ROW_H }, gap: SP_8, align: .Center, style: v.style(row_style(p, false, s.reduced_motion)) }) { mut v =>
+            v.row_ix(n.id, ui.Box { h: .Fixed { pt: ROW_H }, gap: SP_8, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(SP_8, 0.0), ..row_style(p, false, s.reduced_motion) }) }) { mut v =>
                 v.on_click(.SelectNode { node_id: n.id })
-                let name = fit(mut v, n.name, font_body(), w - 120.0, true)
-                para(mut v, "name", name, ink(font_body(), p.text_primary))
-                txt(mut v, "bytes", bytes_text(s, node_bytes(n, s.use_allocated_size)), ink(font_tabular(), p.text_secondary))
+                let size = bytes_text(s, node_bytes(n, s.use_allocated_size))
+                let name = fit(mut v, n.name, font_body(), w - SP_24 - v.measure_text(size, font_body()) - SP_4, true)
+                line(mut v, "name", name, ink(font_body(), p.text_primary))
+                txt(mut v, "bytes", size, ink(figures(font_body()), p.text_secondary))
             }
         }
-        if split.tail.len() > OTHER_PREVIEW_ROWS { txt(mut v, "more", "+${count_text(s.locale, split.tail.len() - OTHER_PREVIEW_ROWS)}", ui.Style { pad: ui.Insets.all(SP_8), ..ink(font_tabular(), p.text_secondary) }) }
+        if split.tail.len() > OTHER_PREVIEW_ROWS { txt(mut v, "more", more_text(s.locale, count_text(s.locale, split.tail.len() - OTHER_PREVIEW_ROWS)), ui.Style { pad: ui.Insets.all(SP_8), ..ink(figures(font_body()), p.text_muted) }) }
     }
 }
 
 // Entry point.
 
-/// Path of the Explorer's list inside the window, for focusing a row from a command.
-pub fn explorer_list_id() -> ui.Id {
-    ui.key("app").child("frame").child("main").child("body").child("work").child("explorer").child("body").child("list-side").child("sheet").child("frame")
-}
+/// Container of the current screen, for reaching one of its controls by path.
+priv fn work_id() -> ui.Id { ui.key("app").child("frame").child("main").child("body").child("work") }
 
-/// Applies `msg`, then queues the only two commands the GUI ever needs: focus for a row reached by
+/// Applies `msg`, then queues the only two commands the GUI ever needs: focus for a place reached by
 /// keyboard, and one more frame while the treemap is still moving. Nothing is queued once it
 /// settles, so an idle window does no work.
 pub fn on_msg(mut s: GuiState, move msg: GuiMsg, mut cmds: ui.Cmds<GuiMsg>) {
     reduce(mut s, move msg)
-    if s.focus_row_requested {
-        s.focus_row_requested = false
-        cmds.focus(explorer_row_id(explorer_list_id(), s.focused_row))
+    let want = s.focus_request
+    s.focus_request = .None
+    match want {
+        .None => {}
+        .Row => cmds.focus(explorer_row_id(work_id().child("explorer"), s.focused_row)),
+        .Filter => cmds.focus(explorer_filter_id(work_id().child("explorer"))),
+        .PaletteField => cmds.focus(palette_field_id()),
+        .PlanCode => cmds.focus(plan_code_field_id()),
+        .Candidate => { if s.cleanup_cursor is .Some(id) && candidate_row_id(work_id().child("cleanup"), s.data, id) is .Some(row) { cmds.focus(row) } }
+        .Release => cmds.focus(ui.NO_KEY),
     }
     if motion.moving(s.zoom_value) && !s.motion_tick_armed {
         s.motion_tick_armed = true
