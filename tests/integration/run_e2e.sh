@@ -503,7 +503,7 @@ check_json contains "$OUT/rules-explain.out" "node_dependencies"
 
 echo "[4/10] Read-only safety scan"
 FP_BEFORE="$(fingerprint)"
-run_ok scan-safety scan --root "$FIXTURE" --json
+run_expect_code 3 scan-safety scan --root "$FIXTURE" --json
 check_json schema "$OUT/scan-safety.out"
 check_json scan "$OUT/scan-safety.out" "$MANIFEST"
 [[ "$(fingerprint)" == "$FP_BEFORE" ]]
@@ -546,7 +546,7 @@ with open(sys.argv[1], "wb") as handle:
     handle.write(b"G" * 262144)
 PY
 FP_AFTER_GROWTH="$(fingerprint)"
-run_ok scan-growth scan --root "$FIXTURE" --json
+run_expect_code 3 scan-growth scan --root "$FIXTURE" --json
 check_json schema "$OUT/scan-growth.out"
 run_ok growth growth --since 1h --json
 check_json valid-json "$OUT/growth.out"
