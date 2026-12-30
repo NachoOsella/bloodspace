@@ -1,0 +1,123 @@
+namespace bloodspace.scan
+
+test "overlapping roots use component boundaries regardless of order" {
+    let roots: Vec<str> = ["/data/sub", "/database", "/data/", "/data"]
+    let unique = deduplicate_roots(roots)
+    assert unique.len() == 2 && unique.contains("/data") && unique.contains("/database")
+}
+
+test "inventory preserves raw names and accounts for sparse and linked files once" {
+    provide { std.sys.Host, std.os.Libc, bloodspace.platform.linux.LinuxSys } {
+        let t = std.r#test.TempDir.new_in(std.sys.Fs.resolve(".")?, "inventory")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.os.DirFd.open_dir(t.path())?
+        defer std.os.DirFd.close_quiet(move dir)
+        std.sys.write_text(t.join("file")?, "payload")?
+        dir.link_at_bytes("file", dir, "alias", 0)?
+        let sparse = std.sys.Fs.open(t.join("sparse")?, .CreateNew)?
+        defer std.sys.Fs.close_quiet(move sparse)
+        std.sys.Fs.truncate(sparse, 1048576)?
+        let odd: [u8; 3] = [255, 10, 97]
+        let fd = dir.open_at_bytes(odd, std.os.O_CREAT | std.os.O_EXCL | std.os.O_WRONLY, 0o600)?
+        defer std.os.close_quiet(move fd)
+        let opts = bloodspace.core.ScanOptions { roots: [t.path()], max_open_fds: 3 }
+        let result = scan_tree(opts, 42, std.sync.Atomic.new(false))?
+        assert result.stats.files_scanned == 4 && result.stats.dirs_scanned == 1
+        assert !result.stats.partial && result.stats.hardlink_aliases == 1 && result.stats.sparse_files == 1
+        let st = bloodspace.platform.linux.stat_path_full(t.join("file")?)?
+        assert result.stats.total_allocated_bytes == st.allocated_bytes
+        let found = false
+        for e in result.entries {
+            assert e.scan_generation == 42
+            if e.is_hardlink_alias {
+                assert e.allocation_uncertain && e.attributed_allocated_bytes == 0 && e.ino == st.ino
+            } else if e.ino == st.ino {
+                assert e.attributed_allocated_bytes == st.allocated_bytes
+            }
+            if e.name == "sparse" { assert e.is_sparse && e.logical_bytes == 1048576 }
+            if e.name == "\\xff\\x0aa" {
+                assert e.display_path.ends_with("/\\xff\\x0aa")
+                assert std.bytes.eq(e.raw_path.view_of()[t.path().len() + 1..e.raw_path.len()], odd)
+                found = true
+            }
+        }
+        assert found
+    }
+}
+
+test "scan confines descent, honors depth and exclusions, and reports cancellation" {
+    provide { std.sys.Host, std.os.Libc, bloodspace.platform.linux.LinuxSys } {
+        let t = std.r#test.TempDir.new_in(std.sys.Fs.resolve(".")?, "depth")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.join("root")?
+        let sub = t.join("root/sub")?
+        std.sys.Fs.make_dir_all(sub)?
+        std.sys.write_text("${sub}/data", "read only")?
+        std.sys.write_text("${root}/skip", "ignored")?
+        std.sys.write_text(t.join("outside")?, "outside")?
+        std.sys.Fs.symlink(t.path(), "${root}/escape")?
+        let opts = bloodspace.core.ScanOptions { roots: [sub.clone(), root.clone()], exclude_paths: ["${root}/skip"] }
+        let cancel = std.sync.Atomic.new(false)
+        let result = scan_tree(opts, 1, cancel)?
+        assert result.root_canonical == root && result.entries.len() == 4
+        assert result.stats.files_scanned == 1 && result.stats.symlinks_seen == 1
+        assert result.stats.dirs_scanned == 2
+        let dir = std.os.DirFd.open_dir(root)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let escape = bloodspace.platform.linux.LinuxSys.openat2(dir.raw_fd(), "escape/outside", bloodspace.platform.linux.O_PATH_U64, resolve_flags(false)) ?? -1
+        if escape >= 0 { let _ = bloodspace.platform.linux.LinuxSys.close_fd(escape) }
+        assert escape < 0
+        opts.max_depth = 1
+        let limited = scan_tree(opts, 2, cancel)?
+        assert limited.stats.files_scanned == 0 && limited.entries.len() == 3
+        cancel.store(true, .Release)
+        let stopped = scan_tree(opts, 3, cancel)?
+        assert stopped.stats.cancelled && stopped.stats.partial && stopped.entries.is_empty()
+        assert std.sys.Fs.read_text("${sub}/data")? == "read only"
+    }
+}
+
+test "unreadable directory has denied coverage and siblings still scan" {
+    provide { std.sys.Host, std.os.Libc, bloodspace.platform.linux.LinuxSys } {
+        let t = std.r#test.TempDir.new_in(std.sys.Fs.resolve(".")?, "denied")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = t.join("closed")?
+        std.sys.Fs.create_dir(path)?
+        let dir = std.os.DirFd.open_dir(path)?
+        defer std.os.DirFd.close_quiet(move dir)
+        std.sys.write_text(t.join("open")?, "visible")?
+        std.os.fchmod(dir.raw_fd(), 0)?
+        defer std.os.fchmod(dir.raw_fd(), 0o700)?
+        let result = scan_tree(bloodspace.core.ScanOptions { roots: [t.path()] }, 1, std.sync.Atomic.new(false))?
+        assert result.stats.partial && result.stats.denied_entries == 1 && result.stats.files_scanned == 1
+        for e in result.entries {
+            if e.name == "closed" { assert e.coverage == .Denied }
+        }
+    }
+}
+
+test "special files are never read and pseudo mounts are classified by descriptor" {
+    provide { std.sys.Host, std.os.Libc, bloodspace.platform.linux.LinuxSys } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.os.DirFd.open_dir(t.path())?
+        defer std.os.DirFd.close_quiet(move dir)
+        let magic: u64 = 0
+        let _ = bloodspace.platform.linux.LinuxSys.fstatfs_magic(dir.raw_fd(), mut magic)?
+        let opts = bloodspace.core.ScanOptions { roots: [t.path()] }
+        let result = scan_tree(opts, 1, std.sync.Atomic.new(false))?
+        if bloodspace.platform.linux.is_pseudo_fs_magic(magic) {
+            assert result.entries[0].coverage == .SkippedPseudoFs && result.stats.skipped_pseudo_fs == 1
+        } else {
+            assert result.stats.dirs_scanned == 1
+        }
+
+        let base = std.sys.Fs.resolve(".")?
+        let local = std.r#test.TempDir.new_in(base, "special")?
+        defer std.r#test.TempDir.close_quiet(move local)
+        let socket = std.os.unix_listen(std.path.relative(base, local.join("socket")?), 1)?
+        defer std.os.close_quiet(move socket)
+        let scan = scan_tree(bloodspace.core.ScanOptions { roots: [local.path()] }, 1, std.sync.Atomic.new(false))?
+        assert scan.stats.special_skipped == 1 && scan.entries[1].coverage == .SkippedSpecial
+    }
+}

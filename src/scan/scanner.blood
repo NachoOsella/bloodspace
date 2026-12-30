@@ -1,0 +1,239 @@
+namespace bloodspace.scan
+
+pub struct ScanResult {
+    pub entries: Vec<bloodspace.core.InventoryEntry>,
+    pub stats: bloodspace.core.ScanStats,
+    pub root_canonical: str,
+}
+
+priv fn beneath(path: [u8], parent: [u8]) -> bool {
+    if !std.bytes.starts_with(path, parent) { return false }
+    path.len() == parent.len() || std.bytes.eq(parent, "/") || path[parent.len()] == 47
+}
+
+pub fn deduplicate_roots(roots: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for root in roots {
+        if root.is_empty() { continue }
+        let path = std.path.normalize(root)
+        if excluded(path, out) { continue }
+        out.retain { existing => !beneath(existing, path) }
+        out.push(move path)
+    }
+    out
+}
+
+priv fn absolute_paths(paths: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { bloodspace.core.AppError } {
+    let resolved: Vec<str> = []
+    for path in paths {
+        if path.is_empty() || path.contains("\0") || path.split("/").contains("..") {
+            fail .InvalidInput { message: "Empty paths, NUL and parent traversal are unsupported" }
+        }
+        if path.starts_with("/") {
+            resolved.push(path.clone())
+        } else {
+            let cwd = std.sys.Fs.resolve(".") ?? fail .Io { message: "Cannot resolve working directory" }
+            resolved.push(std.path.join(cwd, path))
+        }
+    }
+    deduplicate_roots(resolved)
+}
+
+priv fn excluded(raw: [u8], paths: Vec<str>) -> bool {
+    for path in paths {
+        if beneath(raw, path) { return true }
+    }
+    false
+}
+
+priv const NO_LINKS: u64 = bloodspace.platform.linux.RESOLVE_NO_SYMLINKS | bloodspace.platform.linux.RESOLVE_NO_MAGICLINKS
+
+priv fn resolve_flags(cross: bool) -> u64 {
+    let flags = NO_LINKS | bloodspace.platform.linux.RESOLVE_BENEATH
+    if cross { flags } else { flags | bloodspace.platform.linux.RESOLVE_NO_XDEV }
+}
+
+priv fn record_issue(mut entry: bloodspace.core.InventoryEntry, mut stats: bloodspace.core.ScanStats, code: i32) {
+    if code != std.os.EXDEV { stats.partial = true }
+    if code == std.os.EACCES || code == std.os.EPERM {
+        entry.coverage = .Denied
+        stats.denied_entries += 1
+    } else if code == std.os.EXDEV {
+        entry.coverage = .SkippedMount
+        stats.skipped_mounts += 1
+    } else {
+        entry.coverage = .Error
+        entry.error_message = .Some("Cannot inspect entry (errno ${code})")
+        stats.error_entries += 1
+    }
+}
+
+priv fn describe(mut e: bloodspace.core.InventoryEntry, st: bloodspace.platform.linux.RawStatInfo) {
+    e.dev = st.dev
+    e.ino = st.ino
+    e.mode = st.mode.to_u32()
+    e.uid = st.uid.to_u32()
+    e.gid = st.gid.to_u32()
+    e.nlink = st.nlink
+    e.mtime_ns = st.mtime_ns
+    e.ctime_ns = st.ctime_ns
+    e.kind = match st.mode & 0xf000 {
+        0x8000 => .File,
+        0x4000 => .Dir,
+        0xa000 => .Symlink,
+        _ => .Special,
+    }
+    e.logical_bytes = st.size
+    e.allocated_bytes = .Some(st.allocated_bytes)
+}
+
+priv fn inspect(fd: i32, mut e: bloodspace.core.InventoryEntry, mut stats: bloodspace.core.ScanStats, mut seen: std.SecureMap<str, ()>)
+    needs { bloodspace.platform.linux.LinuxSys } fails { std.os.Errno } {
+    let st = bloodspace.platform.linux.fstat_full_info(fd)?
+    describe(mut e, st)
+    let magic: u64 = 0
+    let _ = bloodspace.platform.linux.LinuxSys.fstatfs_magic(fd, mut magic)?
+    if bloodspace.platform.linux.is_pseudo_fs_magic(magic) {
+        e.coverage = .SkippedPseudoFs
+        stats.skipped_pseudo_fs += 1
+        return
+    }
+    let key = "${st.dev}:${st.ino}"
+    match e.kind {
+        .Dir => {
+            if seen.contains(key) {
+                e.coverage = .SkippedMount
+                stats.skipped_mounts += 1
+            } else {
+                seen.insert(move key, ())
+            }
+        },
+        .Symlink => {
+            e.coverage = .SkippedSymlink
+            stats.symlinks_seen += 1
+        },
+        .Special => {
+            e.coverage = .SkippedSpecial
+            stats.special_skipped += 1
+        },
+        .File => {
+            stats.files_scanned += 1
+            e.is_sparse = st.size > 0 && st.allocated_bytes < st.size
+            if e.is_sparse { stats.sparse_files += 1 }
+            if seen.contains(key) {
+                e.is_hardlink_alias = true
+                e.allocation_uncertain = true
+                stats.hardlink_aliases += 1
+            } else {
+                seen.insert(move key, ())
+                e.attributed_allocated_bytes = st.allocated_bytes
+                stats.total_allocated_bytes = stats.total_allocated_bytes.saturating_add(st.allocated_bytes)
+            }
+            stats.total_logical_bytes = stats.total_logical_bytes.saturating_add(st.size)
+        },
+    }
+}
+
+priv fn child(dir: std.os.DirFd, name: [u8], resolve: u64, mut e: bloodspace.core.InventoryEntry, mut stats: bloodspace.core.ScanStats, mut seen: std.SecureMap<str, ()>)
+    needs { bloodspace.platform.linux.LinuxSys } fails { std.os.Errno } {
+    // O_PATH + O_NOFOLLOW pins even a symlink itself. Never open devices for IO.
+    let flags = bloodspace.platform.linux.O_PATH_U64 | bloodspace.platform.linux.O_NOFOLLOW_U64
+    let raw = bloodspace.platform.linux.LinuxSys.openat2(dir.raw_fd(), name, flags, resolve)?
+    defer bloodspace.platform.linux.LinuxSys.close_fd(raw)
+    inspect(raw, mut e, mut stats, mut seen)?
+}
+
+priv fn enumerate(root: i32, root_len: u64, index: u64, resolve: u64, excludes: Vec<str>, cancel: std.sync.Atomic<bool>,
+    mut result: ScanResult, mut seen: std.SecureMap<str, ()>, mut buf: std.bytes.Bytes)
+    needs { std.os.Libc, bloodspace.platform.linux.LinuxSys } fails { std.os.Errno } {
+    let parent = result.entries[index].clone()
+    let raw = parent.raw_path.view_of()
+    let start = if root_len == 1 { 1u64 } else { root_len + 1 }
+    let rel: [u8] = if raw.len() == root_len { b"." } else { raw[start..raw.len()] }
+    let fd = bloodspace.platform.linux.LinuxSys.openat2(root, rel, bloodspace.platform.linux.O_DIRECTORY_U64, resolve)?
+    let dir = std.os.DirFd.from_raw(fd)
+    defer std.os.DirFd.close_quiet(move dir)
+    let st = bloodspace.platform.linux.fstat_full_info(fd)?
+    if st.dev != parent.dev || st.ino != parent.ino { fail std.os.Errno { code: std.os.EIO } }
+    result.stats.dirs_scanned += 1
+    let cur = std.os.DirCursor.new()
+    while !cancel.load(.Acquire) {
+        let .Some(d) = cur.next(dir, mut buf, 65536)? else { break }
+        let name = buf.view_of()[d.name_off..d.name_off + d.name_len]
+        let path = std.bytes.Bytes.with_capacity(raw.len() + name.len() + 1)
+        path.push_bytes(raw)
+        if raw.len() > 1 { path.push_byte(47) }
+        path.push_bytes(name)
+        if excluded(path, excludes) { continue }
+        let e = bloodspace.core.InventoryEntry {
+            id: result.entries.len() + 1, parent_id: .Some(parent.id), scan_generation: parent.scan_generation,
+            name: bloodspace.core.escape_path_bytes(name), display_path: bloodspace.core.escape_path_bytes(path),
+            raw_path: std.bytes.Bytes.into_vec(move path), kind: .Special,
+        }
+        child(dir, name, resolve, mut e, mut result.stats, mut seen) catch {
+            std.os.Errno { code } => record_issue(mut e, mut result.stats, code),
+        }
+        result.entries.push(move e)
+    }
+}
+
+priv fn walk(root_path: str, generation: u64, opts: bloodspace.core.ScanOptions, excludes: Vec<str>, cancel: std.sync.Atomic<bool>,
+    mut result: ScanResult, mut seen: std.SecureMap<str, ()>) needs { std.os.Libc, bloodspace.platform.linux.LinuxSys } {
+    let index = result.entries.len()
+    let e = bloodspace.core.InventoryEntry {
+        id: index + 1, name: std.path.file_name(root_path) ?? "/", kind: .Dir,
+        display_path: bloodspace.core.escape_path_bytes(root_path), raw_path: std.bytes.of_str(root_path), scan_generation: generation,
+    }
+    let flags = bloodspace.platform.linux.O_PATH_U64 | bloodspace.platform.linux.O_NOFOLLOW_U64
+    let root = bloodspace.platform.linux.LinuxSys.openat2(std.os.AT_FDCWD, root_path, flags, NO_LINKS) catch {
+        std.os.Errno { code } => {
+            record_issue(mut e, mut result.stats, code)
+            result.entries.push(move e)
+            return
+        },
+    }
+    defer bloodspace.platform.linux.LinuxSys.close_fd(root)
+    inspect(root, mut e, mut result.stats, mut seen) catch {
+        std.os.Errno { code } => record_issue(mut e, mut result.stats, code),
+    }
+    result.entries.push(move e)
+    // Breadth-first, using the required output itself as the queue. Only the
+    // root, current directory and one O_PATH child are live at any depth.
+    let first = index
+    let buf = std.bytes.Bytes.new()
+    let depth: u64 = 0
+    while first < result.entries.len() && depth < opts.max_depth {
+        let end = result.entries.len()
+        for i in first..end {
+            if cancel.load(.Acquire) { return }
+            if result.entries[i].kind != .Dir || result.entries[i].coverage != .Complete { continue }
+            enumerate(root, root_path.len(), i, resolve_flags(opts.cross_mounts), excludes, cancel, mut result, mut seen, mut buf) catch {
+                std.os.Errno { code } => record_issue(mut result.entries[i], mut result.stats, code),
+            }
+        }
+        first = end
+        depth += 1
+    }
+}
+
+pub fn scan_tree(opts: bloodspace.core.ScanOptions, generation: u64, cancel: std.sync.Atomic<bool>) -> ScanResult
+    needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random, bloodspace.platform.linux.LinuxSys } fails { bloodspace.core.AppError } {
+    bloodspace.platform.linux.ensure_not_root()?
+    let start = std.sys.Clock.now()
+    if opts.follow_symlinks { fail .Unsupported { message: "Following symlinks is unsupported" } }
+    if opts.max_open_fds < 3 || opts.max_workers == 0 { fail .InvalidInput { message: "Scanning requires one worker and three descriptors" } }
+    let roots = absolute_paths(opts.roots)?
+    if roots.is_empty() { fail .InvalidInput { message: "Select at least one root" } }
+    let excludes = absolute_paths(opts.exclude_paths)?
+    let result = ScanResult { entries: [], stats: bloodspace.core.ScanStats {}, root_canonical: roots[0].clone() }
+    let seen: std.SecureMap<str, ()> = std.SecureMap.new() ?? fail .Io { message: "Cannot seed identity map" }
+    for root in roots {
+        if cancel.load(.Acquire) { break }
+        if !excluded(root, excludes) { walk(root, generation, opts, excludes, cancel, mut result, mut seen) }
+    }
+    result.stats.entries_scanned = result.entries.len()
+    result.stats.cancelled = cancel.load(.Acquire)
+    result.stats.partial = result.stats.partial || result.stats.cancelled
+    result.stats.elapsed_ms = (std.sys.Clock.now() - start) / 1000000
+    result
+}
