@@ -185,6 +185,21 @@ test "a non-ready plan is rejected even with an otherwise valid approval" {
     }
 }
 
+test "authorization state refuses insecure directories" {
+    provide { std.sys.Host, std.os.Libc, bloodspace.platform.linux.LinuxSys } {
+        let tmp = std.test.TempDir.with_prefix("bs-keydir-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let state = "${tmp.path()}/state"
+        std.sys.Fs.make_dir_all(state)?
+        let dir = std.os.DirFd.open_dir(state)?
+        defer std.os.DirFd.close_quiet(move dir)
+        std.os.fchmod(dir.raw_fd(), 0o755)?
+        let refused = try load_or_create_auth_secret(state)
+        assert refused.is_err()
+        assert !exists("${state}/auth.key")
+    }
+}
+
 test "authorization key is private and stable" {
     provide { std.sys.Host } {
         let tmp = std.test.TempDir.with_prefix("bs-key-")?
@@ -197,6 +212,32 @@ test "authorization key is private and stable" {
         }
         let st = std.sys.Fs.lstat("${state}/auth.key")?
         assert (st.mode & 511u16) == 384u16
+    }
+}
+
+test "apply refuses an insecure Trash directory without creating files or moving targets" {
+    provide { std.sys.Host, std.os.Libc, bloodspace.platform.linux.LinuxSys } {
+        let tmp = std.test.TempDir.with_prefix("bs-trash-mode-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let home = "${tmp.path()}/home"
+        let target = "${home}/work/payload.bin"
+        bloodspace.detect.fixture_write(target, "payload")?
+        let ctx = context(home)
+        let t0 = now()
+        let cands: Vec<bloodspace.core.Candidate> = [candidate(target, "${home}/work")?]
+        let plan = plan_of(cands, "conservative", ctx, t0)?
+        let token = approve(plan, ctx, t0)?
+
+        std.sys.Fs.make_dir_all(ctx.trash_dir)?
+        let dir = std.os.DirFd.open_dir(ctx.trash_dir)?
+        defer std.os.DirFd.close_quiet(move dir)
+        std.os.fchmod(dir.raw_fd(), 0o755)?
+
+        let op = apply_plan(plan, .Some(token), ctx, t0)?
+        assert op.status == "failed"
+        assert op.items_failed == 1u64
+        assert read(target) == "payload"
+        assert !exists("${ctx.trash_dir}/files")
     }
 }
 

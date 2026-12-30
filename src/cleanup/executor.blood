@@ -317,9 +317,6 @@ priv fn make_private_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError
 priv fn prepare_trash(trash_dir: str) -> Option<str> needs { std.sys.Fs, std.os.Libc, bloodspace.platform.linux.LinuxSys } {
     try {
         std.sys.Fs.make_dir_all(bloodspace.detect.parent_dir(trash_dir))?
-        make_private_dir(trash_dir)?
-        make_private_dir("${trash_dir}/files")?
-        make_private_dir("${trash_dir}/info")?
     } catch {
         std.sys.IoError { .. } => return .Some("Trash directory cannot be created"),
     }
@@ -327,10 +324,16 @@ priv fn prepare_trash(trash_dir: str) -> Option<str> needs { std.sys.Fs, std.os.
     let parts: Vec<str> = [trash_dir.clone(), "${trash_dir}/files", "${trash_dir}/info"]
     for dir in parts {
         try {
+            make_private_dir(dir)?
+        } catch {
+            std.sys.IoError { .. } => return .Some("Trash directory cannot be created"),
+        }
+        try {
             let fd = open_dir_strict(dir, false)?
             defer close_raw(fd)
-            if stat_open(fd)?.uid != euid {
-                return .Some("Trash directory is owned by another user")
+            let st = stat_open(fd)?
+            if st.uid != euid || (st.mode & 0o7777u64) != 0o700u64 {
+                return .Some("Trash directory must be private and owned by this user")
             }
         } catch {
             std.os.Errno { .. } => return .Some("Trash path is unavailable or traverses a symlink"),
