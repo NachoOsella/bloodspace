@@ -1,0 +1,241 @@
+/// Deterministic squarified treemap layout (Bruls, Huizing and van Wijk) with an aggregated tail.
+///
+/// The same nodes and bounds always give the same tiles, and a tile's color depends only on its
+/// path, so a rescan never reshuffles colors.
+namespace bloodspace.gui
+
+/// A rectangle in logical points, or in fractions of a map when used as a zoom frame.
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+}
+
+pub fn Rect.unit() -> Rect { Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 } }
+
+pub fn Rect.area(r: Rect) -> f32 { r.w * r.h }
+
+/// Moves from `a` to `b`; `t` is clamped so an unfinished spring never leaves the segment.
+pub fn Rect.lerp(a: Rect, b: Rect, t: f32) -> Rect {
+    let u: f32 = std.num.clamp<f32>(t, 0.0, 1.0)
+    Rect {
+        x: a.x + (b.x - a.x) * u,
+        y: a.y + (b.y - a.y) * u,
+        w: a.w + (b.w - a.w) * u,
+        h: a.h + (b.h - a.h) * u,
+    }
+}
+
+/// One laid-out treemap cell.
+@derive(Eq, Show)
+pub struct TreemapTile {
+    pub node_id: u64 = 0u64
+    pub path: str = ""
+    pub label: str = ""
+    pub bytes: u64 = 0u64
+    pub share_pct: f32 = 0.0
+    pub rect: Rect = Rect {}
+    pub color_slot: u8 = 0u8
+    pub is_dir: bool = false
+    pub is_other: bool = false
+    pub allocation_uncertain: bool = false
+    /// How many nodes this tile stands for; more than one only on the "Other" tile.
+    pub node_count: u64 = 1u64
+}
+
+/// Nodes below this share of the map are folded into "Other".
+pub const MIN_TILE_SHARE: f64 = 0.012
+/// Upper bound on tiles the Explorer asks for.
+pub const EXPLORER_MAX_TILES: u64 = 40u64
+/// `node_id` of an aggregated "Other" tile, which has no inventory row of its own.
+pub const OTHER_NODE_ID: u64 = 18446744073709551615u64
+
+/// Size of `n` under the selected measure.
+pub fn node_bytes(n: bloodspace.core.TreeNode, use_allocated: bool) -> u64 {
+    if use_allocated { n.allocated_bytes } else { n.logical_bytes }
+}
+
+/// Stable category color for a path: 64-bit FNV-1a over its bytes.
+pub fn color_slot_for(path: str) -> u8 {
+    let h = fnv1a(path)
+    ((h ^ (h >> 32u64)) % CATEGORY_COUNT).to_u8()
+}
+
+@overflow(wrap)
+priv fn fnv1a(bytes: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for b in bytes {
+        h = (h ^ b.to_u64()) * 1099511628211u64
+    }
+    h
+}
+
+/// How a level splits into individual tiles and the aggregated tail. Holds indices into the input,
+/// largest first with ties broken by path; zero-byte nodes appear in neither list.
+pub struct TileSplit {
+    pub shown: Vec<u64>
+    pub tail: Vec<u64>
+    pub total: f64
+}
+
+pub fn split_tiles(nodes: [bloodspace.core.TreeNode], use_allocated: bool, max_tiles: u64) -> TileSplit {
+    let order: Vec<u64> = []
+    let total: f64 = 0.0
+    for i in 0u64..nodes.len() {
+        let b = node_bytes(nodes[i], use_allocated)
+        if b > 0u64 {
+            order.push(i)
+            total += b.to_f64()
+        }
+    }
+    order.sort_by(|a: u64, b: u64| -> std.Ordering {
+        let sa = node_bytes(nodes[a], use_allocated)
+        let sb = node_bytes(nodes[b], use_allocated)
+        if sa > sb { std.Ordering.Less }
+        else if sa < sb { std.Ordering.Greater }
+        else { nodes[a].path.cmp(nodes[b].path) }
+    })
+    let cap = std.num.max<u64>(max_tiles, 1u64)
+    let shown: Vec<u64> = []
+    let tail: Vec<u64> = []
+    for rank in 0u64..order.len() {
+        let ix = order[rank]
+        // Leave one of the `cap` tiles for "Other" when not everything fits.
+        let has_room = order.len() <= cap || rank + 1u64 < cap
+        let big_enough = node_bytes(nodes[ix], use_allocated).to_f64() / total >= MIN_TILE_SHARE
+        if tail.is_empty() && has_room && big_enough { shown.push(ix) } else { tail.push(ix) }
+    }
+    // Adding a tail tile must not push the count past the cap.
+    if !tail.is_empty() && shown.len() >= cap {
+        let last = shown[cap - 1u64]
+        shown.truncate(cap - 1u64)
+        tail.push(last)
+    }
+    TileSplit { shown: move shown, tail: move tail, total }
+}
+
+/// Lays `nodes` out inside `bounds`, at most `max_tiles` tiles, largest first and "Other" last.
+/// Returns no tiles for empty input, a total of zero bytes, or bounds without area.
+pub fn compute_treemap(nodes: [bloodspace.core.TreeNode], bounds: Rect, use_allocated: bool, max_tiles: u64) -> Vec<TreemapTile> {
+    let out: Vec<TreemapTile> = []
+    if !usable(bounds) { return out }
+    let split = split_tiles(nodes, use_allocated, max_tiles)
+    if !(split.total > 0.0) { return out }
+    let weights: Vec<f64> = []
+    for ix in split.shown {
+        let n = nodes[ix]
+        let b = node_bytes(n, use_allocated)
+        weights.push(b.to_f64())
+        out.push(TreemapTile {
+            node_id: n.id,
+            path: n.path.clone(),
+            label: n.name.clone(),
+            bytes: b,
+            share_pct: (b.to_f64() / split.total * 100.0).to_f32(),
+            color_slot: color_slot_for(n.path),
+            is_dir: n.kind is .Dir,
+            is_other: n.is_other_bucket,
+            allocation_uncertain: n.allocation_uncertain,
+            ..TreemapTile {}
+        })
+    }
+    if !split.tail.is_empty() {
+        let bytes: u64 = 0u64
+        let uncertain = false
+        for ix in split.tail {
+            let b = node_bytes(nodes[ix], use_allocated)
+            bytes = if bytes > std.u64.MAX - b { std.u64.MAX } else { bytes + b }
+            uncertain = uncertain || nodes[ix].allocation_uncertain
+        }
+        weights.push(bytes.to_f64())
+        out.push(TreemapTile {
+            node_id: OTHER_NODE_ID,
+            label: "Other",
+            bytes,
+            share_pct: (bytes.to_f64() / split.total * 100.0).to_f32(),
+            is_other: true,
+            allocation_uncertain: uncertain,
+            node_count: split.tail.len(),
+            ..TreemapTile {}
+        })
+    }
+    let rects = squarify(weights, bounds)
+    for i in 0u64..out.len() { out[i].rect = rects[i] }
+    out
+}
+
+priv fn usable(r: Rect) -> bool {
+    std.f32.is_finite(r.x) && std.f32.is_finite(r.y)
+        && std.f32.is_finite(r.w) && std.f32.is_finite(r.h)
+        && r.w > 0.0 && r.h > 0.0
+}
+
+/// Largest aspect ratio in a strip of areas along a side of length `side`.
+priv fn worst_aspect(sum: f64, lo: f64, hi: f64, side: f64) -> f64 {
+    let s2 = sum * sum
+    let w2 = side * side
+    std.num.max<f64>(w2 * hi / s2, s2 / (w2 * lo))
+}
+
+/// Fills `bounds` with one rectangle per positive weight, in order. Each strip grows along the
+/// shorter free side for as long as that keeps its worst aspect ratio from getting worse.
+priv fn squarify(weights: [f64], bounds: Rect) -> Vec<Rect> {
+    let out: Vec<Rect> = []
+    let left: f64 = 0.0
+    for w in weights { left += w }
+    let x = bounds.x.to_f64()
+    let y = bounds.y.to_f64()
+    let w = bounds.w.to_f64()
+    let h = bounds.h.to_f64()
+    let scale = w * h / left
+    let i: u64 = 0u64
+    let n = weights.len()
+    while i < n {
+        let side = std.num.min<f64>(w, h)
+        let end = i + 1u64
+        let sum = weights[i] * scale
+        let lo = sum
+        let hi = sum
+        while end < n && side > 0.0 {
+            let a = weights[end] * scale
+            let next_lo = std.num.min<f64>(lo, a)
+            let next_hi = std.num.max<f64>(hi, a)
+            if worst_aspect(sum + a, next_lo, next_hi, side) > worst_aspect(sum, lo, hi, side) { break }
+            sum += a
+            lo = next_lo
+            hi = next_hi
+            end += 1u64
+        }
+        // The last strip takes what is left, so rounding never opens a gap at the far edge.
+        let across = if side > 0.0 { sum / side } else { 0.0 }
+        let vertical = h <= w
+        let depth = if vertical {
+            if end == n { w } else { std.num.min<f64>(across, w) }
+        } else {
+            if end == n { h } else { std.num.min<f64>(across, h) }
+        }
+        let along: f64 = 0.0
+        for k in i..end {
+            let share = weights[k] * scale / sum
+            let len = if k + 1u64 == end { side - along } else { side * share }
+            let r = if vertical {
+                Rect { x: x.to_f32(), y: (y + along).to_f32(), w: depth.to_f32(), h: len.to_f32() }
+            } else {
+                Rect { x: (x + along).to_f32(), y: y.to_f32(), w: len.to_f32(), h: depth.to_f32() }
+            }
+            out.push(Rect { w: std.num.max<f32>(r.w, 0.0), h: std.num.max<f32>(r.h, 0.0), ..r })
+            along += len
+        }
+        if vertical {
+            x += depth
+            w = std.num.max<f64>(w - depth, 0.0)
+        } else {
+            y += depth
+            h = std.num.max<f64>(h - depth, 0.0)
+        }
+        i = end
+    }
+    out
+}

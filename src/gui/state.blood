@@ -1,0 +1,916 @@
+/// GUI state, messages and the pure reducer.
+///
+/// The GUI never scans, plans, deletes or restores. It draws an immutable `UiData` snapshot that the
+/// shared application service supplies through `set_data`, and queues typed `GuiHostAction` requests
+/// for the host to carry out and re-validate.
+namespace bloodspace.gui
+
+@derive(Copy, Eq, Show)
+pub enum Screen {
+    Overview,
+    Explorer,
+    Cleanup,
+    Duplicates,
+    History,
+    Settings,
+}
+
+@derive(Eq, Show)
+pub enum AppLoadState {
+    Empty,
+    Scanning { progress_entries: u64, progress_bytes: u64, current_path: str },
+    Ready,
+    Error { message: str },
+}
+
+@derive(Copy, Eq, Show)
+pub enum SortColumn {
+    Size,
+    Name,
+    Modified,
+    Items,
+}
+
+@derive(Copy, Eq, Show)
+pub enum SortDir {
+    Desc,
+    Asc,
+}
+
+/// Read-only preview of how much a configured rule matches right now.
+@derive(Eq, Show)
+pub struct RuleMatchPreview {
+    pub rule_id: str = ""
+    pub match_count: u64 = 0u64
+    pub matched_bytes: u64 = 0u64
+}
+
+/// Immutable snapshot of everything the engine reports to the GUI. Every figure is computed by the
+/// core; the GUI only formats it.
+@derive(Eq)
+pub struct UiData {
+    /// Host wall clock when the snapshot was taken, for ages and plan expiry.
+    pub now_ns: i64 = 0i64
+    pub volumes: Vec<bloodspace.core.VolumeInfo> = []
+    pub active_volume: u64 = 0u64
+    pub snapshot: Option<bloodspace.core.SnapshotMeta> = .None
+    pub root: Option<bloodspace.core.TreeNode> = .None
+    /// Every node known below `root`, linked by `parent_id`.
+    pub nodes: Vec<bloodspace.core.TreeNode> = []
+    pub estimated_reclaimable_bytes: Option<u64> = .None
+    pub candidates: Vec<bloodspace.core.Candidate> = []
+    pub plan: Option<bloodspace.core.CleanupPlan> = .None
+    pub last_operation: Option<bloodspace.core.OperationRecord> = .None
+    pub operations: Vec<bloodspace.core.OperationRecord> = []
+    pub duplicate_groups: Vec<bloodspace.core.DuplicateGroup> = []
+    pub snapshots: Vec<bloodspace.core.SnapshotMeta> = []
+    pub growth: Vec<bloodspace.core.GrowthEntry> = []
+    pub config: bloodspace.config.Config = bloodspace.config.default_config()
+    pub config_diagnostics: Vec<bloodspace.config.ConfigDiagnostic> = []
+    pub rule_matches: Vec<RuleMatchPreview> = []
+}
+
+/// The duplicate copy the user chose to keep in one group.
+@derive(Eq, Show)
+pub struct KeeperChoice {
+    pub group_id: str = ""
+    pub path: str = ""
+}
+
+/// A request to the host, which owns every effect. Requests that lead to changes carry identities
+/// and digests, never paths to delete, so the engine can refuse anything that no longer matches.
+@derive(Eq)
+pub enum GuiHostAction {
+    ScanRoot { path: str },
+    CancelScan,
+    /// Fetch the children of a folder that the current snapshot has not loaded yet.
+    LoadDirectory { node_id: u64, path: str },
+    BuildPlan { profile: str, excluded_ids: Vec<str>, keepers: Vec<KeeperChoice> },
+    AuthorizeAndApply { plan_id: str, plan_digest: str, config_digest: str },
+    RestoreOperation { operation_id: str },
+    SaveConfig { config: bloodspace.config.Config },
+    CopyPath { path: str },
+}
+
+/// One folder the treemap has zoomed into, and where it sat in its parent's map (as fractions).
+@derive(Eq, Show)
+pub struct ZoomFrame {
+    pub node_id: u64 = 0u64
+    pub name: str = ""
+    pub from: Rect = Rect {}
+}
+
+/// One-line status shown under the header. Stored as a key so it follows a locale change.
+@derive(Eq, Show)
+pub struct StatusBanner {
+    pub tone: Tone = .Neutral
+    pub key: GuiText = .Dismiss
+    pub detail: str = ""
+}
+
+/// Numeric index limits the Settings screen can adjust.
+@derive(Copy, Eq, Show)
+pub enum LimitField {
+    RetentionDays,
+    MaxSnapshots,
+    MaxIndexMb,
+    MaxWorkers,
+}
+
+/// Everything one window remembers. Derived fields (`level`, `row_order`) are refreshed by
+/// `set_data` and `reduce`.
+pub struct GuiState {
+    pub screen: Screen = .Overview
+    pub load_state: AppLoadState = .Empty
+    pub data: UiData = UiData {}
+    pub theme_mode: ThemeMode = .System
+    /// System appearance as reported by the host.
+    pub system_dark: bool = true
+    pub locale: bloodspace.i18n.Locale = .En
+    pub reduced_motion: bool = false
+    pub use_allocated_size: bool = true
+    pub unit_base: bloodspace.core.SizeUnitBase = .Binary
+    pub selected_node_id: Option<u64> = .None
+    pub other_selected: bool = false
+    pub inspector_open: bool = false
+    pub sort_col: SortColumn = .Size
+    pub sort_dir: SortDir = .Desc
+    pub search_query: str = ""
+    pub focused_row: u64 = 0u64
+    /// Scroll offset of the file list in points.
+    pub list_offset: f32 = 0.0
+    /// Rows the list shows at once, reported by the last scroll so keyboard moves stay visible.
+    pub list_page: u64 = 10u64
+    pub treemap_zoom_stack: Vec<ZoomFrame> = []
+    pub zoom_progress: f32 = 1.0
+    pub zoom_from: Rect = Rect {}
+    pub zoom_is_out: bool = false
+    pub zoom_value: motion.Value = motion.Value { x: 1.0, v: 0.0, to: 1.0 }
+    /// Children of the folder in view, and their display order after search and sort.
+    pub level: Vec<bloodspace.core.TreeNode> = []
+    pub row_order: Vec<u64> = []
+    pub scan_path_draft: str = "~"
+    pub expanded_candidate_ids: Vec<str> = []
+    pub excluded_candidate_ids: Vec<str> = []
+    pub plan_review_open: bool = false
+    pub plan_authorized: bool = false
+    /// Digest the authorization was given for; it covers that exact plan and nothing else.
+    pub authorized_digest: str = ""
+    /// Exclusions or keepers changed after the plan was built.
+    pub plan_outdated: bool = false
+    pub plan_requested: bool = false
+    pub apply_requested: bool = false
+    pub selected_duplicate_group: Option<str> = .None
+    pub keeper_choices: Vec<KeeperChoice> = []
+    pub selected_operation_id: Option<str> = .None
+    pub active_profile: str = "conservative"
+    pub settings_expert_open: bool = false
+    pub config_dirty: bool = false
+    pub root_draft: str = ""
+    pub protected_draft: str = ""
+    pub status_banner: Option<StatusBanner> = .None
+    pub action_requests: Vec<GuiHostAction> = []
+    pub motion_tick_armed: bool = false
+    /// Set by keyboard moves so the shell can bring toolkit focus to the row.
+    pub focus_row_requested: bool = false
+}
+
+pub enum GuiMsg {
+    Navigate { screen: Screen },
+    SelectVolume { index: u64 },
+    EditScanPath { text: str },
+    StartScan,
+    Rescan,
+    CancelScan,
+    SetSort { col: SortColumn },
+    SetSearch { text: str },
+    ClearSearch,
+    ZoomInto { node_id: u64, from: Rect },
+    ZoomOut,
+    ZoomToDepth { depth: u64 },
+    SelectNode { node_id: u64 },
+    SelectOther,
+    MoveSelection { delta: i64 },
+    /// Selects an item and shows its details.
+    Inspect { node_id: u64 },
+    ScrollRows { points: f32, page: u64 },
+    ScrollRowsTo { ratio: f32, page: u64 },
+    ToggleInspector,
+    CloseInspector,
+    CopyPath { path: str },
+    SetAllocated { on: bool },
+    SetTheme { mode: ThemeMode },
+    SetReducedMotion { on: bool },
+    SetLocale { locale: bloodspace.i18n.Locale },
+    SetUnitBase { base: bloodspace.core.SizeUnitBase },
+    ReviewCandidate { id: str },
+    /// Opens a top-level folder in the Explorer, or selects a top-level file there.
+    RevealNode { node_id: u64 },
+    ToggleCandidate { id: str },
+    ToggleExcluded { id: str },
+    OpenPlanReview,
+    ClosePlanReview,
+    RebuildPlan,
+    SetPlanAuthorized { on: bool },
+    ApplyPlan,
+    SelectDuplicateGroup { id: str },
+    SetKeeper { group_id: str, path: str },
+    /// Asks to stop protecting a keeper. Always refused: a group must keep one copy.
+    ReleaseKeeper { group_id: str },
+    SelectOperation { id: str },
+    RestoreOperation { id: str },
+    SetProfile { name: str },
+    ToggleRule { id: str },
+    AdjustLimit { field: LimitField, up: bool },
+    ToggleCrossMounts,
+    EditRootDraft { text: str },
+    AddScanRoot,
+    RemoveScanRoot { path: str },
+    EditProtectedDraft { text: str },
+    AddProtectedPath,
+    RemoveProtectedPath { path: str },
+    ToggleExpert,
+    SaveConfig,
+    DismissBanner,
+    Escape,
+    MotionTick,
+}
+
+/// State for a fresh window over `data`, with UI preferences taken from its configuration.
+pub fn GuiState.from_data(move data: UiData, move load_state: AppLoadState) -> GuiState {
+    let s = GuiState { load_state: move load_state, ..GuiState {} }
+    s.theme_mode = ThemeMode.from_code(data.config.ui.theme)
+    s.reduced_motion = data.config.ui.reduced_motion
+    s.locale = bloodspace.i18n.Locale.from_code(data.config.ui.locale)
+    s.unit_base = if data.config.ui.size_unit == "decimal" { .Decimal } else { .Binary }
+    if data.config.scan.roots.len() > 0u64 { s.scan_path_draft = data.config.scan.roots[0u64].clone() }
+    set_data(mut s, move data)
+    s
+}
+
+/// Replaces the engine snapshot. The only way data should enter a live state: it refreshes the
+/// derived rows and withdraws any authorization that no longer matches the plan.
+pub fn set_data(mut s: GuiState, move data: UiData) {
+    let old_digest = plan_digest(s.data)
+    // What cannot be undone starts unticked: the user opts in, item by item. An incoming plan that
+    // already lists the item records that choice.
+    for c in data.candidates {
+        if !candidate_selectable(c) || !candidate_irreversible(c) { continue }
+        let known = for old in s.data.candidates { if old.id == c.id { break true } } else { false }
+        let planned = match data.plan { .Some(plan) => for it in plan.items { if it.id == c.id { break true } } else { false }, .None => false }
+        if !known && !planned && !has_id(s.excluded_candidate_ids, c.id) { s.excluded_candidate_ids.push(c.id.clone()) }
+    }
+    s.data = move data
+    let new_digest = plan_digest(s.data)
+    if new_digest != old_digest {
+        s.plan_requested = false
+        s.plan_outdated = false
+        s.apply_requested = false
+    }
+    if !s.plan_authorized || s.authorized_digest != new_digest || !plan_is_ready(s) { withdraw_authorization(mut s) }
+    if s.data.plan is .Some(plan) && !(plan.status is .Ready) { s.apply_requested = false }
+    // Drop zoom levels that no longer exist after a rescan.
+    let depth: u64 = 0u64
+    while depth < s.treemap_zoom_stack.len() && find_node(s.data, s.treemap_zoom_stack[depth].node_id) is .Some(_) { depth += 1u64 }
+    s.treemap_zoom_stack.truncate(depth)
+    if s.selected_node_id is .Some(id) && find_node(s.data, id) is .None { s.selected_node_id = .None }
+    refresh_level(mut s)
+}
+
+priv fn plan_digest(d: UiData) -> str {
+    match d.plan {
+        .Some(plan) => plan.plan_digest.clone(),
+        .None => "",
+    }
+}
+
+/// Hands every queued request to the host and leaves the queue empty.
+pub fn take_action_requests(mut s: GuiState) -> Vec<GuiHostAction> {
+    std.mem.take(mut s.action_requests)
+}
+
+// Lookups used by the screens.
+
+/// Sizes in the unit base the user picked.
+pub fn bytes_text(s: GuiState, bytes: u64) -> str {
+    bloodspace.core.format_bytes(bytes, s.unit_base)
+}
+
+pub fn find_node(d: UiData, id: u64) -> Option<bloodspace.core.TreeNode> {
+    if d.root is .Some(root) && root.id == id { return .Some(root.clone()) }
+    for n in d.nodes {
+        if n.id == id { return .Some(n.clone()) }
+    }
+    .None
+}
+
+/// Id of the folder in view, or none before the first snapshot.
+pub fn current_dir_id(s: GuiState) -> Option<u64> {
+    let depth = s.treemap_zoom_stack.len()
+    if depth > 0u64 { return .Some(s.treemap_zoom_stack[depth - 1u64].node_id) }
+    match s.data.root {
+        .Some(root) => .Some(root.id),
+        .None => .None,
+    }
+}
+
+pub fn children_of(d: UiData, parent: u64) -> Vec<bloodspace.core.TreeNode> {
+    let out: Vec<bloodspace.core.TreeNode> = []
+    for n in d.nodes {
+        if n.parent_id is .Some(pid) && pid == parent { out.push(n.clone()) }
+    }
+    out
+}
+
+pub fn active_volume(d: UiData) -> Option<bloodspace.core.VolumeInfo> {
+    d.volumes.get_cloned(d.active_volume)
+}
+
+pub fn has_id(ids: [str], id: str) -> bool {
+    for x in ids {
+        if x == id { return true }
+    }
+    false
+}
+
+priv fn toggle_id(mut ids: Vec<str>, id: str) {
+    if has_id(ids, id) { ids.retain(|x: str| -> bool { x != id }) } else { ids.push(id.clone()) }
+}
+
+/// A candidate the user may put into a plan at all. Blocked, protected and report-only items stay
+/// visible but have no selection control.
+pub fn candidate_selectable(c: bloodspace.core.Candidate) -> bool {
+    c.blocked_reason is .None && !(c.risk is .Protected | .Informational) && !(c.proposed_action is .Blocked | .SuggestOnly)
+}
+
+/// Cleaning this up is permanent or high risk, so it is never ticked on the user's behalf.
+pub fn candidate_irreversible(c: bloodspace.core.Candidate) -> bool {
+    c.risk is .HighRisk || c.proposed_action is .DeletePermanent || c.reversibility is .Irreversible
+}
+
+/// Path of the protected copy in `g`: the user's choice, else the engine's, else the first member.
+/// A group with members therefore always has exactly one keeper.
+pub fn keeper_path(s: GuiState, g: bloodspace.core.DuplicateGroup) -> str {
+    for choice in s.keeper_choices {
+        if choice.group_id == g.id {
+            for m in g.members { if m.path == choice.path { return m.path.clone() } }
+        }
+    }
+    for m in g.members { if m.is_keeper { return m.path.clone() } }
+    if g.members.len() > 0u64 { g.members[0u64].path.clone() } else { "" }
+}
+
+pub fn selected_group_index(s: GuiState) -> Option<u64> {
+    if s.data.duplicate_groups.len() == 0u64 { return .None }
+    if s.selected_duplicate_group is .Some(id) {
+        for i in 0u64..s.data.duplicate_groups.len() {
+            if s.data.duplicate_groups[i].id == id { return .Some(i) }
+        }
+    }
+    .Some(0u64)
+}
+
+pub fn item_restorable(it: bloodspace.core.JournalItem) -> bool {
+    it.restorable && it.state is .Trashed
+}
+
+pub fn operation_restorable(op: bloodspace.core.OperationRecord) -> bool {
+    for it in op.items { if item_restorable(it) { return true } }
+    false
+}
+
+priv fn find_operation(d: UiData, id: str) -> Option<bloodspace.core.OperationRecord> {
+    for op in d.operations { if op.operation_id == id { return .Some(op.clone()) } }
+    if d.last_operation is .Some(op) && op.operation_id == id { return .Some(op.clone()) }
+    .None
+}
+
+/// Why a plan cannot be applied as it stands; `.Ready` still needs the explicit authorization.
+@derive(Copy, Eq, Show)
+pub enum PlanGate {
+    Missing,
+    Ready,
+    Outdated,
+    Stale,
+    Expired,
+    Blocked,
+    Empty,
+    AlreadyApplied,
+    InFlight,
+}
+
+pub fn plan_gate(s: GuiState) -> PlanGate {
+    let .Some(plan) = s.data.plan else { return .Missing }
+    if s.apply_requested { return .InFlight }
+    match plan.status {
+        .Stale => return .Stale,
+        .Blocked => return .Blocked,
+        .Expired => return .Expired,
+        .Applied | .Partial => return .AlreadyApplied,
+        .Ready => {}
+    }
+    if plan.expires_at_ns > 0i64 && s.data.now_ns >= plan.expires_at_ns { return .Expired }
+    if s.plan_outdated { return .Outdated }
+    // A plan requested before the last exclusion can still arrive after it.
+    for it in plan.items { if has_id(s.excluded_candidate_ids, it.id) { return .Outdated } }
+    if plan.items.len() == 0u64 { return .Empty }
+    .Ready
+}
+
+pub fn plan_is_ready(s: GuiState) -> bool { plan_gate(s) is .Ready }
+
+/// True only when the plan is current and was explicitly authorized at its exact digest.
+pub fn can_apply(s: GuiState) -> bool {
+    let .Some(plan) = s.data.plan else { return false }
+    plan_is_ready(s) && s.plan_authorized && !plan.plan_digest.is_empty() && s.authorized_digest == plan.plan_digest
+}
+
+priv fn withdraw_authorization(mut s: GuiState) {
+    s.plan_authorized = false
+    s.authorized_digest = ""
+}
+
+/// Selections changed: whatever was planned no longer describes them.
+priv fn plan_inputs_changed(mut s: GuiState) {
+    if s.data.plan is .Some(_) { s.plan_outdated = true }
+    s.plan_requested = false
+    withdraw_authorization(mut s)
+}
+
+priv fn request_plan(mut s: GuiState) {
+    withdraw_authorization(mut s)
+    s.plan_requested = true
+    s.action_requests.push(.BuildPlan {
+        profile: s.active_profile.clone(),
+        excluded_ids: s.excluded_candidate_ids.clone(),
+        keepers: s.keeper_choices.clone(),
+    })
+}
+
+priv fn banner(mut s: GuiState, tone: Tone, key: GuiText, detail: str) {
+    s.status_banner = .Some(StatusBanner { tone, key, detail: detail.clone() })
+}
+
+// Rows of the folder in view.
+
+priv fn ascii_lower(text: [u8]) -> Vec<u8> {
+    [if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b } for b in text]
+}
+
+/// Case-insensitive for ASCII; other characters must match exactly.
+priv fn name_matches(name: [u8], needle_lower: [u8]) -> bool {
+    let n = needle_lower.len()
+    if n == 0u64 { return true }
+    let hay = ascii_lower(name)
+    if hay.len() < n { return false }
+    for at in 0u64..(hay.len() - n + 1u64) {
+        let same = true
+        for k in 0u64..n {
+            if hay[at + k] != needle_lower[k] { same = false; break }
+        }
+        if same { return true }
+    }
+    false
+}
+
+priv fn refresh_level(mut s: GuiState) {
+    s.level = match current_dir_id(s) {
+        .Some(id) => children_of(s.data, id),
+        .None => [],
+    }
+    refresh_rows(mut s)
+}
+
+priv fn refresh_rows(mut s: GuiState) {
+    let needle = ascii_lower(s.search_query)
+    let order: Vec<u64> = []
+    for i in 0u64..s.level.len() {
+        if name_matches(s.level[i].name, needle) { order.push(i) }
+    }
+    let col = s.sort_col
+    let desc = s.sort_dir is .Desc
+    let use_allocated = s.use_allocated_size
+    let level = s.level.view_of()
+    order.sort_by(|a: u64, b: u64| -> std.Ordering {
+        let x = level[a]
+        let y = level[b]
+        let by_col = match col {
+            .Size => node_bytes(x, use_allocated).cmp(node_bytes(y, use_allocated)),
+            .Name => x.name.cmp(y.name),
+            .Modified => x.mtime_ns.cmp(y.mtime_ns),
+            .Items => x.item_count.cmp(y.item_count),
+        }
+        let directed = if desc { flip(by_col) } else { by_col }
+        if directed is .Equal { x.path.cmp(y.path) } else { directed }
+    })
+    s.row_order = move order
+    clamp_list(mut s)
+}
+
+priv fn flip(o: std.Ordering) -> std.Ordering {
+    match o {
+        .Less => .Greater,
+        .Greater => .Less,
+        .Equal => .Equal,
+    }
+}
+
+priv fn clamp_list(mut s: GuiState) {
+    let n = s.row_order.len()
+    if n == 0u64 { s.focused_row = 0u64 } else if s.focused_row >= n { s.focused_row = n - 1u64 }
+    let shown = std.num.min<u64>(s.list_page, n)
+    let most = (n - shown).to_f32() * ROW_H
+    s.list_offset = std.num.clamp<f32>(s.list_offset, 0.0, most)
+}
+
+priv fn reveal_focused(mut s: GuiState) {
+    let top = s.focused_row.to_f32() * ROW_H
+    let page = std.num.max<u64>(s.list_page, 1u64).to_f32() * ROW_H
+    if top < s.list_offset { s.list_offset = top }
+    if top + ROW_H > s.list_offset + page { s.list_offset = top + ROW_H - page }
+    clamp_list(mut s)
+}
+
+priv fn select_node(mut s: GuiState, id: u64) {
+    s.selected_node_id = .Some(id)
+    s.other_selected = false
+    for r in 0u64..s.row_order.len() {
+        if s.level[s.row_order[r]].id == id { s.focused_row = r }
+    }
+}
+
+// Zoom.
+
+priv fn start_zoom(mut s: GuiState, from: Rect, is_out: bool) {
+    s.zoom_from = from
+    s.zoom_is_out = is_out
+    s.selected_node_id = .None
+    s.other_selected = false
+    s.focused_row = 0u64
+    s.list_offset = 0.0
+    s.search_query = ""
+    if s.reduced_motion || !(from.w > 0.0 && from.h > 0.0) {
+        s.zoom_value = motion.rest(1.0)
+    } else {
+        s.zoom_value = motion.rest(0.0)
+        motion.retarget(mut s.zoom_value, 1.0)
+    }
+    s.zoom_progress = s.zoom_value.x
+    refresh_level(mut s)
+}
+
+priv fn zoom_into(mut s: GuiState, node_id: u64, from: Rect) {
+    let .Some(node) = find_node(s.data, node_id) else { return }
+    if !(node.kind is .Dir) || node.is_other_bucket { return }
+    s.treemap_zoom_stack.push(ZoomFrame { node_id, name: node.name.clone(), from })
+    start_zoom(mut s, from, false)
+    if s.level.is_empty() && node.item_count > 0u64 {
+        s.action_requests.push(.LoadDirectory { node_id, path: node.path.clone() })
+    }
+}
+
+priv fn zoom_to_depth(mut s: GuiState, depth: u64) {
+    if depth >= s.treemap_zoom_stack.len() { return }
+    let from = s.treemap_zoom_stack[depth].from
+    let left = s.treemap_zoom_stack[depth].node_id
+    s.treemap_zoom_stack.truncate(depth)
+    start_zoom(mut s, from, true)
+    // Land on the folder that was just left, so its place in the parent is obvious.
+    for r in 0u64..s.row_order.len() {
+        if s.level[s.row_order[r]].id == left { s.focused_row = r }
+    }
+    reveal_focused(mut s)
+}
+
+/// Advances the treemap transition by `dt_s` seconds. Returns `false` once it has settled, after
+/// which the host schedules no further frames.
+pub fn step_motion(mut s: GuiState, dt_s: f32) -> bool {
+    if !motion.moving(s.zoom_value) {
+        s.zoom_progress = 1.0
+        return false
+    }
+    if s.reduced_motion {
+        s.zoom_value = motion.rest(1.0)
+        s.zoom_progress = 1.0
+        return false
+    }
+    let going = motion.advance(mut s.zoom_value, MOTION_ZOOM, std.num.clamp<f32>(dt_s, 0.0, 0.1), 0.002)
+    if !going { s.zoom_value = motion.rest(1.0) }
+    s.zoom_progress = s.zoom_value.x
+    going
+}
+
+// Settings.
+
+priv fn edit_config(mut s: GuiState) {
+    s.config_dirty = true
+}
+
+priv fn adjust(value: u64, step: u64, up: bool, lo: u64, hi: u64) -> u64 {
+    if up {
+        if value >= hi || hi - value < step { hi } else { value + step }
+    } else {
+        if value <= lo || value - lo < step { lo } else { value - step }
+    }
+}
+
+priv fn add_path(mut paths: Vec<str>, mut draft: str) -> bool {
+    let clean = draft.trim()
+    if clean.is_empty() { return false }
+    if !has_id(paths, clean) { paths.push(move clean) }
+    draft = ""
+    true
+}
+
+priv fn start_scan(mut s: GuiState, path: str) {
+    let clean = path.trim()
+    if clean.is_empty() || s.load_state is .Scanning { .. } { return }
+    s.action_requests.push(.ScanRoot { path: move clean })
+}
+
+/// Applies one interaction. Pure: effects are only ever queued in `action_requests`.
+pub fn reduce(mut s: GuiState, move msg: GuiMsg) {
+    match move msg {
+        .Navigate { screen } => {
+            // The plan review is modal: leave it deliberately before going anywhere else.
+            if s.plan_review_open { return }
+            s.screen = screen
+            if !(screen is .Explorer) { s.inspector_open = false }
+        }
+        .SelectVolume { index } => {
+            if index < s.data.volumes.len() { s.data.active_volume = index }
+        }
+        .EditScanPath { text } => s.scan_path_draft = move text,
+        .StartScan => {
+            let path = s.scan_path_draft.clone()
+            start_scan(mut s, path)
+        }
+        .Rescan => {
+            let path = match s.data.snapshot {
+                .Some(snap) => snap.root_path.clone(),
+                .None => s.scan_path_draft.clone(),
+            }
+            start_scan(mut s, path)
+        }
+        .CancelScan => {
+            if s.load_state is .Scanning { .. } { s.action_requests.push(.CancelScan) }
+        }
+        .SetSort { col } => {
+            if s.sort_col == col {
+                s.sort_dir = if s.sort_dir is .Desc { .Asc } else { .Desc }
+            } else {
+                s.sort_col = col
+                s.sort_dir = if col is .Name { .Asc } else { .Desc }
+            }
+            refresh_rows(mut s)
+        }
+        .SetSearch { text } => {
+            s.search_query = move text
+            s.focused_row = 0u64
+            s.list_offset = 0.0
+            refresh_rows(mut s)
+        }
+        .ClearSearch => {
+            s.search_query = ""
+            refresh_rows(mut s)
+        }
+        .ZoomInto { node_id, from } => zoom_into(mut s, node_id, from),
+        .ZoomOut => {
+            let depth = s.treemap_zoom_stack.len()
+            if depth > 0u64 { zoom_to_depth(mut s, depth - 1u64) }
+        }
+        .ZoomToDepth { depth } => zoom_to_depth(mut s, depth),
+        .SelectNode { node_id } => select_node(mut s, node_id),
+        .SelectOther => {
+            s.selected_node_id = .None
+            s.other_selected = true
+            s.inspector_open = true
+        }
+        .MoveSelection { delta } => move_selection(mut s, delta),
+        .Inspect { node_id } => {
+            select_node(mut s, node_id)
+            s.inspector_open = true
+        }
+        .ScrollRows { points, page } => {
+            s.list_page = page
+            s.list_offset += points
+            clamp_list(mut s)
+        }
+        .ScrollRowsTo { ratio, page } => {
+            s.list_page = page
+            s.list_offset = ratio * s.row_order.len().to_f32() * ROW_H
+            clamp_list(mut s)
+        }
+        .ToggleInspector => s.inspector_open = !s.inspector_open,
+        .CloseInspector => s.inspector_open = false,
+        .CopyPath { path } => {
+            s.action_requests.push(.CopyPath { path: path.clone() })
+            banner(mut s, .Neutral, .BannerCopyRequested, path)
+        }
+        .SetAllocated { on } => {
+            s.use_allocated_size = on
+            refresh_rows(mut s)
+        }
+        .SetTheme { mode } => {
+            s.theme_mode = mode
+            s.data.config.ui.theme = mode.code()
+            edit_config(mut s)
+        }
+        .SetReducedMotion { on } => {
+            s.reduced_motion = on
+            s.data.config.ui.reduced_motion = on
+            if on { s.zoom_value = motion.rest(1.0); s.zoom_progress = 1.0 }
+            edit_config(mut s)
+        }
+        .SetLocale { locale } => {
+            s.locale = locale
+            s.data.config.ui.locale = locale.code()
+            edit_config(mut s)
+        }
+        .SetUnitBase { base } => {
+            s.unit_base = base
+            s.data.config.ui.size_unit = if base is .Decimal { "decimal" } else { "binary" }
+            edit_config(mut s)
+        }
+        .ReviewCandidate { id } => {
+            s.screen = .Cleanup
+            s.inspector_open = false
+            if !has_id(s.expanded_candidate_ids, id) { s.expanded_candidate_ids.push(move id) }
+        }
+        .RevealNode { node_id } => {
+            s.screen = .Explorer
+            s.treemap_zoom_stack.clear()
+            start_zoom(mut s, Rect {}, false)
+            if find_node(s.data, node_id) is .Some(n) && n.kind is .Dir {
+                zoom_into(mut s, node_id, Rect {})
+            } else {
+                select_node(mut s, node_id)
+                reveal_focused(mut s)
+            }
+        }
+        .ToggleCandidate { id } => toggle_id(mut s.expanded_candidate_ids, id),
+        .ToggleExcluded { id } => {
+            let allowed = for c in s.data.candidates { if c.id == id && candidate_selectable(c) { break true } } else { false }
+            if allowed {
+                toggle_id(mut s.excluded_candidate_ids, id)
+                plan_inputs_changed(mut s)
+            }
+        }
+        .OpenPlanReview => {
+            s.plan_review_open = true
+            withdraw_authorization(mut s)
+            // A stale, expired or blocked plan is shown as refused, never silently replaced.
+            if !s.plan_requested && plan_gate(s) is .Missing | .Outdated | .Empty | .AlreadyApplied { request_plan(mut s) }
+        }
+        .ClosePlanReview => {
+            s.plan_review_open = false
+            withdraw_authorization(mut s)
+        }
+        .RebuildPlan => request_plan(mut s),
+        .SetPlanAuthorized { on } => {
+            withdraw_authorization(mut s)
+            if on && s.plan_review_open && plan_is_ready(s) && s.data.plan is .Some(plan) {
+                s.authorized_digest = plan.plan_digest.clone()
+                s.plan_authorized = true
+            }
+        }
+        .ApplyPlan => {
+            if s.plan_review_open && can_apply(s) && s.data.plan is .Some(plan) {
+                s.action_requests.push(.AuthorizeAndApply {
+                    plan_id: plan.plan_id.clone(),
+                    plan_digest: plan.plan_digest.clone(),
+                    config_digest: plan.config_digest.clone(),
+                })
+                // One authorization covers one attempt.
+                withdraw_authorization(mut s)
+                s.apply_requested = true
+                s.plan_review_open = false
+                banner(mut s, .Neutral, .BannerApplyRequested, "")
+            }
+        }
+        .SelectDuplicateGroup { id } => s.selected_duplicate_group = .Some(move id),
+        .SetKeeper { group_id, path } => set_keeper(mut s, group_id, path),
+        .ReleaseKeeper { group_id: _ } => banner(mut s, .Protected, .BannerKeeperRequired, ""),
+        .SelectOperation { id } => {
+            let same = match s.selected_operation_id { .Some(cur) => cur == id, .None => false }
+            s.selected_operation_id = if same { .None } else { .Some(move id) }
+        }
+        .RestoreOperation { id } => {
+            if find_operation(s.data, id) is .Some(op) && operation_restorable(op) {
+                s.action_requests.push(.RestoreOperation { operation_id: move id })
+                banner(mut s, .Neutral, .BannerRestoreRequested, "")
+            } else {
+                banner(mut s, .Warning, .BannerNothingToRestore, "")
+            }
+        }
+        .SetProfile { name } => {
+            if s.active_profile != name {
+                s.active_profile = move name
+                plan_inputs_changed(mut s)
+            }
+        }
+        .ToggleRule { id } => {
+            for r in mut s.data.config.rules { if r.id == id { r.enabled = !r.enabled } }
+            edit_config(mut s)
+        }
+        .AdjustLimit { field, up } => {
+            match field {
+                .RetentionDays => s.data.config.history.retention_days = adjust(s.data.config.history.retention_days, 10u64, up, 10u64, 3650u64),
+                .MaxSnapshots => s.data.config.history.max_snapshots = adjust(s.data.config.history.max_snapshots, 8u64, up, 8u64, 1024u64),
+                .MaxIndexMb => s.data.config.history.max_index_mb = adjust(s.data.config.history.max_index_mb, 128u64, up, 128u64, 16384u64),
+                .MaxWorkers => s.data.config.scan.max_workers = adjust(s.data.config.scan.max_workers, 1u64, up, 1u64, 64u64),
+            }
+            edit_config(mut s)
+        }
+        .ToggleCrossMounts => {
+            s.data.config.scan.cross_mounts = !s.data.config.scan.cross_mounts
+            edit_config(mut s)
+        }
+        .EditRootDraft { text } => s.root_draft = move text,
+        .AddScanRoot => { if add_path(mut s.data.config.scan.roots, mut s.root_draft) { edit_config(mut s) } }
+        .RemoveScanRoot { path } => {
+            s.data.config.scan.roots.retain(|r: str| -> bool { r != path })
+            edit_config(mut s)
+        }
+        .EditProtectedDraft { text } => s.protected_draft = move text,
+        .AddProtectedPath => { if add_path(mut s.data.config.protected.paths, mut s.protected_draft) { edit_config(mut s) } }
+        .RemoveProtectedPath { path } => {
+            s.data.config.protected.paths.retain(|r: str| -> bool { r != path })
+            edit_config(mut s)
+        }
+        .ToggleExpert => s.settings_expert_open = !s.settings_expert_open,
+        .SaveConfig => {
+            if s.config_dirty {
+                s.action_requests.push(.SaveConfig { config: s.data.config.clone() })
+                s.config_dirty = false
+                banner(mut s, .Neutral, .BannerSaveRequested, "")
+            }
+        }
+        .DismissBanner => s.status_banner = .None,
+        .Escape => escape(mut s),
+        .MotionTick => {
+            s.motion_tick_armed = false
+            let _ = step_motion(mut s, MOTION_TICK_S)
+        }
+    }
+}
+
+/// Interval between treemap transition frames.
+pub const MOTION_TICK_S: f32 = 0.016
+
+/// Closes the innermost open thing, one step per press.
+priv fn escape(mut s: GuiState) {
+    if s.plan_review_open {
+        s.plan_review_open = false
+        withdraw_authorization(mut s)
+    } else if s.inspector_open {
+        s.inspector_open = false
+    } else if s.status_banner is .Some(_) {
+        s.status_banner = .None
+    } else if s.screen is .Explorer && !s.search_query.is_empty() {
+        s.search_query = ""
+        refresh_rows(mut s)
+    } else if s.screen is .Explorer && !s.treemap_zoom_stack.is_empty() {
+        zoom_to_depth(mut s, s.treemap_zoom_stack.len() - 1u64)
+    }
+}
+
+priv fn move_selection(mut s: GuiState, delta: i64) {
+    match s.screen {
+        .Explorer => {
+            let n = s.row_order.len()
+            if n == 0u64 { return }
+            // The first press selects the row already in view instead of skipping it.
+            let fresh = s.selected_node_id is .None
+            let at = if fresh { s.focused_row.to_i64() } else { s.focused_row.to_i64() + delta }
+            s.focused_row = std.num.clamp<i64>(at, 0i64, n.to_i64() - 1i64).to_u64()
+            s.selected_node_id = .Some(s.level[s.row_order[s.focused_row]].id)
+            s.other_selected = false
+            reveal_focused(mut s)
+            s.focus_row_requested = true
+        }
+        .Duplicates => {
+            let .Some(ix) = selected_group_index(s) else { return }
+            let last = s.data.duplicate_groups.len().to_i64() - 1i64
+            let next = std.num.clamp<i64>(ix.to_i64() + delta, 0i64, last).to_u64()
+            s.selected_duplicate_group = .Some(s.data.duplicate_groups[next].id.clone())
+        }
+        _ => {}
+    }
+}
+
+/// Moves the protection to another member of the same group. A path outside the group is refused,
+/// so there is no message that leaves a group without a keeper.
+priv fn set_keeper(mut s: GuiState, group_id: str, path: str) {
+    let found = false
+    for g in s.data.duplicate_groups {
+        if g.id == group_id { for m in g.members { if m.path == path { found = true } } }
+    }
+    if !found {
+        banner(mut s, .Protected, .BannerKeeperRequired, "")
+        return
+    }
+    s.keeper_choices.retain(|c: KeeperChoice| -> bool { c.group_id != group_id })
+    s.keeper_choices.push(KeeperChoice { group_id: group_id.clone(), path: path.clone() })
+    plan_inputs_changed(mut s)
+}

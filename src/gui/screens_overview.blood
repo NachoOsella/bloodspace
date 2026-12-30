@@ -1,0 +1,605 @@
+/// Overview and Explorer: what is using the disk, and where.
+namespace bloodspace.gui
+
+/// Sizes of the fixed parts of the window, shared by the shell and by screens that lay out to an
+/// exact size.
+pub const COMPACT_MAX_W: f32 = 1120.0
+pub const RAIL_W: f32 = 204.0
+pub const INSPECTOR_W: f32 = 320.0
+pub const HEADER_H: f32 = 52.0
+pub const TOPBAR_H: f32 = 44.0
+pub const BANNER_H: f32 = 40.0
+
+/// Width left for the screen between the rail and a docked inspector.
+pub fn workspace_width(s: GuiState, compact: bool, vp_w: f32) -> f32 {
+    if compact { return vp_w }
+    let docked = if s.inspector_open && s.screen is .Explorer { INSPECTOR_W } else { 0.0 }
+    std.num.max<f32>(vp_w - RAIL_W - docked, 0.0)
+}
+
+pub fn workspace_height(s: GuiState, compact: bool, vp_h: f32) -> f32 {
+    let bars = HEADER_H + (if compact { TOPBAR_H } else { 0.0 }) + (if s.status_banner is .Some(_) { BANNER_H } else { 0.0 })
+    std.num.max<f32>(vp_h - bars, 0.0)
+}
+
+/// Page gutter for the current width.
+pub fn gutter(compact: bool) -> f32 {
+    if compact { SP_24 } else { SP_32 }
+}
+
+/// A scrolling page with one readable column. `body` receives the column's width.
+pub fn page(mut v: ui.View<GuiMsg>, key: str, s: GuiState, compact: bool, max_w: f32, body: |mut ui.View<GuiMsg>, f32| -> ()) {
+    let pad = gutter(compact)
+    let inner = std.num.min<f32>(workspace_width(s, compact, v.vp().w) - pad * 2.0, max_w)
+    v.scroll(key, ui.Box { h: .Fill, pad: ui.Insets { left: pad, top: SP_12, right: pad, bottom: SP_48 } }) { mut v =>
+        v.col("column", ui.Box { w: .Fixed { pt: inner }, gap: SP_32 }) { mut v => body(mut v, inner) }
+    }
+}
+
+// Overview.
+
+/// Node id of the space used outside the scanned folder. Never a real node.
+priv const OUTSIDE_NODE_ID: u64 = 18446744073709551614u64
+priv const OVERVIEW_TILES: u64 = 16u64
+
+pub fn draw_overview(s: GuiState, p: Palette, compact: bool, mut v: ui.View<GuiMsg>) {
+    page(mut v, "overview", s, compact, 1680.0) { mut v, w =>
+        match s.load_state {
+            .Empty => empty_panel(s, p, w, mut v),
+            .Scanning { progress_entries, progress_bytes, current_path } => scan_panel(s, p, w, progress_entries, progress_bytes, current_path, mut v),
+            .Error { message } => {
+                let after = if s.data.snapshot is .Some(_) { " ${g(s.locale, .ErrorKeepsData)}" } else { "" }
+                notice(mut v, "error", .Danger, bloodspace.i18n.t(s.locale, .StateError), "${message}.${after}", p)
+                if s.data.snapshot is .None { empty_panel(s, p, w, mut v) }
+            }
+            .Ready => {}
+        }
+        coverage_notices(s, p, mut v)
+        disk(s, p, w, mut v)
+        // Suggestions only ever come from a finished snapshot.
+        if s.data.snapshot is .Some(_) && !(s.load_state is .Empty) { suggestions(s, p, w, mut v) }
+    }
+}
+
+priv fn empty_panel(s: GuiState, p: Palette, w: f32, mut v: ui.View<GuiMsg>) {
+    v.col("empty", ui.Box { w: .Fixed { pt: std.num.min<f32>(w, 600.0) }, gap: SP_12, pad: ui.Insets.xy(0.0, SP_48) }) { mut v =>
+        para(mut v, "title", bloodspace.i18n.t(s.locale, .StateEmptyTitle), ink(font_title(), p.text_primary))
+        v.describe_heading()
+        para(mut v, "body", g(s.locale, .EmptyPromise), ink(font_body(), p.text_secondary))
+        v.row("pick", ui.Box { gap: SP_8, align: .Center, pad: ui.Insets { left: 0.0, top: SP_12, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.field("path", g(s.locale, .FolderToScan), s.scan_path_draft, ui.FieldSpec { h: .Fixed { pt: CONTROL_H }, style: v.style(ui.Style { font: font_mono(), ..field_style(p, s.scan_path_draft.is_empty()) }), ..ui.FieldSpec {} }) { move text => GuiMsg.EditScanPath { text: move text } }
+            v.on_key(.Enter, ui.Mods {}, .StartScan)
+            btn(mut v, "scan", bloodspace.i18n.t(s.locale, .ActionScan), .Primary, p, .StartScan)
+        }
+    }
+}
+
+/// Live counters. The marker moves only when the scanner reports new entries, so it never suggests
+/// progress that did not happen and never keeps the window redrawing on its own.
+priv fn scan_panel(s: GuiState, p: Palette, w: f32, entries: u64, bytes: u64, path: str, mut v: ui.View<GuiMsg>) {
+    v.col("scan", ui.Box { gap: SP_12 }) { mut v =>
+        v.row("top", ui.Box { gap: SP_16, align: .Center }) { mut v =>
+            para(mut v, "count", scan_text(s.locale, count_text(s.locale, entries), bytes_text(s, bytes)), ink(font_tabular_title(), p.text_primary))
+            v.describe_live_polite()
+            btn(mut v, "cancel", bloodspace.i18n.t(s.locale, .ActionCancel), .Secondary, p, .CancelScan)
+        }
+        let seg_w: f32 = 72.0
+        let steps = std.num.max<u64>(((w - seg_w) / 24.0).to_u64(), 1u64)
+        let at = (entries / 512u64) % steps
+        v.row("track", ui.Box { h: .Fixed { pt: SP_4 }, pad: ui.Insets { left: if s.reduced_motion { 0.0 } else { at.to_f32() * 24.0 }, top: 0.0, right: 0.0, bottom: 0.0 }, style: v.style(ui.Style { corners: .Capsule, bg: .Some(p.track), ..ui.Style {} }) }) { mut v =>
+            v.decorative()
+            v.rect("marker", ui.Box { w: .Fixed { pt: seg_w }, h: .Fixed { pt: SP_4 }, style: v.style(ui.Style { corners: .Capsule, bg: .Some(p.accent), transition: motion_or_snap(MOTION_PANEL, s.reduced_motion), ..ui.Style {} }) })
+        }
+        if !path.is_empty() {
+            let shown = fit(mut v, path, font_mono(), w, true)
+            txt(mut v, "path", shown, ink(font_mono(), p.text_secondary))
+        }
+        para(mut v, "unknown", g(s.locale, .ScanTotalUnknown), ink(font_caption(), p.text_muted))
+    }
+}
+
+priv fn coverage_notices(s: GuiState, p: Palette, mut v: ui.View<GuiMsg>) {
+    let .Some(snap) = s.data.snapshot else { return }
+    if s.load_state is .Scanning { .. } | .Empty { return }
+    if snap.stats.partial || snap.status is .Partial {
+        let missed = snap.stats.denied_entries + snap.stats.error_entries
+        notice(mut v, "partial", .Warning, bloodspace.i18n.t(s.locale, .StatePartial), partial_text(s.locale, missed), p)
+    }
+    if snap.stale || snap.status is .Invalidated {
+        let body = g(s.locale, .StaleBody)
+        if snap.stale_reason is .Some(why) { body.push(" ${why}") }
+        notice(mut v, "stale", .Warning, bloodspace.i18n.t(s.locale, .StateStale), body, p)
+    }
+}
+
+/// The whole disk drawn to scale: folders of the last scan, whatever else is in use, and the space
+/// that is left. Every area is its share of the total capacity, so the pieces always add up.
+priv fn disk(s: GuiState, p: Palette, w: f32, mut v: ui.View<GuiMsg>) {
+    let .Some(vol) = active_volume(s.data) else {
+        if !(s.load_state is .Empty) { para(mut v, "no-volume", g(s.locale, .NoVolume), ink(font_body(), p.text_secondary)) }
+        return
+    }
+    if vol.total_bytes == 0u64 { return }
+    let total = vol.total_bytes.to_f64()
+    let accounted = vol.used_bytes + vol.available_bytes
+    let reserved: u64 = if vol.total_bytes > accounted { vol.total_bytes - accounted } else { 0u64 }
+    v.col("disk", ui.Box { gap: SP_16 }) { mut v =>
+        v.col("answer", ui.Box { gap: SP_4 }) { mut v =>
+            para(mut v, "free", free_text(s.locale, bytes_text(s, vol.available_bytes)), ink(font_tabular_title(), p.text_primary))
+            v.describe_heading()
+            para(mut v, "used", used_text(s.locale, bytes_text(s, vol.used_bytes), bytes_text(s, vol.total_bytes)), ink(font_tabular(), p.text_secondary))
+        }
+        // The map takes the height the suggestions below do not need.
+        let h = (std.num.clamp<f32>(v.vp().h - 484.0, 240.0, std.num.max<f32>(w * 0.42, 240.0))).round()
+        let used_w = std.num.clamp<f32>((vol.used_bytes.to_f64() / total).to_f32() * w, 0.0, w)
+        v.row("map", ui.Box { h: .Fixed { pt: h } }) { mut v =>
+            v.describe_range((vol.used_bytes.to_f64() / total * 100.0).to_f32(), 0.0, 100.0)
+            v.stack("used", ui.Box { w: .Fixed { pt: used_w }, h: .Fixed { pt: h } }) { mut v => used_tiles(s, p, vol, used_w, h, mut v) }
+            v.col("rest", ui.Box { w: .Fixed { pt: w - used_w }, h: .Fixed { pt: h } }) { mut v =>
+                let rest = vol.available_bytes + reserved
+                let res_h = if rest == 0u64 { 0.0 } else { (reserved.to_f64() / rest.to_f64()).to_f32() * h }
+                space_tile(p, "free", g(s.locale, .FreeSpace), bytes_text(s, vol.available_bytes), p.track, w - used_w, h - res_h, mut v)
+                if res_h > 2.0 { space_tile(p, "reserved", g(s.locale, .Reserved), bytes_text(s, reserved), p.tile_other, w - used_w, res_h, mut v) }
+            }
+        }
+    }
+}
+
+priv fn used_tiles(s: GuiState, p: Palette, vol: bloodspace.core.VolumeInfo, w: f32, h: f32, mut v: ui.View<GuiMsg>) {
+    let level: Vec<bloodspace.core.TreeNode> = match s.data.root { .Some(root) => children_of(s.data, root.id), .None => [] }
+    let scanned: u64 = 0u64
+    for n in level { scanned += n.allocated_bytes }
+    if vol.used_bytes > scanned {
+        // Named honestly: in use on this disk, but not part of the last scan.
+        level.push(bloodspace.core.TreeNode { id: OUTSIDE_NODE_ID, name: g(s.locale, if s.data.root is .Some(_) { .OutsideScan } else { .UsedSpace }), path: "outside", kind: .File, allocated_bytes: vol.used_bytes - scanned, logical_bytes: vol.used_bytes - scanned, is_other_bucket: true, ..bloodspace.core.TreeNode {} })
+    }
+    let tiles = compute_treemap(level, Rect { x: 0.0, y: 0.0, w, h }, true, OVERVIEW_TILES)
+    for t in tiles {
+        v.stack_ix(t.node_id, ui.Box { w: .Fixed { pt: t.rect.x + t.rect.w }, h: .Fixed { pt: t.rect.y + t.rect.h }, pad: ui.Insets { left: t.rect.x + 1.0, top: t.rect.y + 1.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            let msg: GuiMsg = if t.is_other { .Navigate { screen: .Explorer } } else { .RevealNode { node_id: t.node_id } }
+            tile_face(s, p, t, t.rect, w, h, if t.is_other { p.tile_other } else { p.category(t.color_slot) }, true, false, t.is_dir && !t.is_other, move msg, mut v)
+        }
+    }
+}
+
+/// Space that holds no files. It takes no clicks, so it is drawn flat.
+priv fn space_tile(p: Palette, key: str, name: str, size: str, fill: ui.Color, w: f32, h: f32, mut v: ui.View<GuiMsg>) {
+    v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, pad: ui.Insets.all(1.0) }) { mut v =>
+        v.col("fill", ui.Box { h: .Fill, gap: 2.0, style: v.style(ui.Style { radius: RADIUS_TILE, bg: .Some(fill), pad: ui.Insets { left: SP_8, top: 6.0, right: SP_8, bottom: 0.0 }, ..ui.Style {} }) }) { mut v =>
+            if w >= 64.0 && h >= 48.0 {
+                let label = fit(mut v, name, font_body(), w - SP_16 - 2.0, false)
+                txt(mut v, "name", label, ink(font_body(), p.text_secondary))
+                txt(mut v, "size", size, ink(font_tabular_caption(), p.text_secondary))
+            } else if w >= 180.0 && h >= 32.0 {
+                txt(mut v, "line", "${name} ${size}", ink(font_tabular_caption(), p.text_secondary))
+            }
+        }
+    }
+}
+
+/// What a cleanup would do with an item, in plain words.
+pub fn effect_text(loc: bloodspace.i18n.Locale, c: bloodspace.core.Candidate) -> str {
+    match c.proposed_action {
+        .Trash => g(loc, .EffTrash),
+        .DeletePermanent => g(loc, .EffDelete),
+        .ToolManaged => g(loc, .ActTool),
+        .SuggestOnly => g(loc, .ReportOnly),
+        .Blocked => g(loc, .EffKept),
+    }
+}
+
+/// Effect and risk of an item on two lines. Only a high risk earns a symbol and a color.
+pub fn effect_cell(mut v: ui.View<GuiMsg>, s: GuiState, p: Palette, c: bloodspace.core.Candidate, w: f32) {
+    v.col("effect", ui.Box { w: .Fixed { pt: w }, gap: 2.0 }) { mut v =>
+        txt(mut v, "does", effect_text(s.locale, c), ink(font_body(), p.text_secondary))
+        if c.risk is .HighRisk { risk_tag(mut v, "risk", s.locale, c.risk, p) }
+        else { txt(mut v, "risk", risk_label(s.locale, c.risk), ink(font_caption(), p.text_muted)) }
+    }
+}
+
+priv fn suggestions(s: GuiState, p: Palette, w: f32, mut v: ui.View<GuiMsg>) {
+    let any = false
+    for c in s.data.candidates { if candidate_selectable(c) { any = true } }
+    v.col("suggestions", ui.Box { gap: SP_8 }) { mut v =>
+        v.row("head", ui.Box { gap: SP_24, align: .Center }) { mut v =>
+            v.col("answer", ui.Box { gap: SP_4 }) { mut v =>
+                let title = if !any { g(s.locale, .NoSuggestions) } else {
+                    match s.data.estimated_reclaimable_bytes {
+                        .Some(est) => reclaim_text(s.locale, bytes_text(s, est)),
+                        .None => g(s.locale, .NoEstimate),
+                    }
+                }
+                heading(mut v, "title", title, p)
+                if any { para(mut v, "note", g(s.locale, .EstimateNote), ink(font_body(), p.text_secondary)) }
+            }
+            if any { btn(mut v, "all", g(s.locale, .ReviewAll), .Primary, p, .Navigate { screen: .Cleanup }) }
+        }
+        let shown: u64 = 0u64
+        for c in s.data.candidates {
+            if shown >= 5u64 || !candidate_selectable(c) { continue }
+            v.row_bytes(std.bytes.of_str(c.id), ui.Box { gap: SP_24, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(0.0, SP_8), ..row_style(p, false, s.reduced_motion) }) }) { mut v =>
+                v.on_click(.ReviewCandidate { id: c.id.clone() })
+                v.col("what", ui.Box { gap: 2.0 }) { mut v =>
+                    para(mut v, "reason", c.reason, ink(font_body(), p.text_primary))
+                    let path = fit(mut v, c.path, font_caption(), w - 376.0, true)
+                    txt(mut v, "path", path, ink(font_caption(), p.text_muted))
+                }
+                effect_cell(mut v, s, p, c, 200.0)
+                num_cell(mut v, "bytes", "≈ ${bytes_text(s, c.allocated_bytes)}", 96.0, ink(font_tabular(), p.text_primary))
+            }
+            shown += 1u64
+        }
+    }
+}
+
+// Explorer.
+
+/// Which columns fit beside a readable name.
+@derive(Copy)
+priv struct ListColumns {
+    name: f32
+    items: f32
+    modified: f32
+}
+
+priv const COL_SIZE: f32 = 88.0
+priv const LIST_HEAD_H: f32 = 28.0
+priv const SCROLLBAR_W: f32 = 12.0
+/// Line under the map and under the list: what they add up to, and the controls that change it.
+priv const FOOT_H: f32 = 40.0
+
+priv fn list_columns(w: f32) -> ListColumns {
+    let items: f32 = if w >= 560.0 { 88.0 } else { 0.0 }
+    let modified: f32 = if w >= 440.0 { 108.0 } else { 0.0 }
+    // Row padding, icon and the gaps between columns.
+    let fixed = SP_16 + 16.0 + SP_8 + COL_SIZE + SP_12
+    let extra = (if items > 0.0 { items + SP_12 } else { 0.0 }) + (if modified > 0.0 { modified + SP_12 } else { 0.0 })
+    ListColumns { name: std.num.max<f32>(w - fixed - extra, 80.0), items, modified }
+}
+
+/// Map and list of one folder, side by side at every width: the map shows proportion, the list
+/// gives names and exact figures.
+pub fn draw_explorer(s: GuiState, p: Palette, compact: bool, vp_w: f32, mut v: ui.View<GuiMsg>) {
+    let pad = gutter(compact)
+    let inner_w = workspace_width(s, compact, vp_w) - pad * 2.0
+    let inner_h = workspace_height(s, compact, v.vp().h) - SP_16
+    // Lay the map out for the width it has without the inspector, then squeeze it, so opening the
+    // details never rearranges the tiles.
+    let full_w = (if compact { vp_w } else { vp_w - RAIL_W }) - pad * 2.0
+    let map_w = (inner_w * 0.58).round()
+    let map_ref_w = (full_w * 0.58).round()
+    let list_w = inner_w - map_w - SP_24
+    let map_h = std.num.max<f32>(inner_h - CONTROL_H - SP_12 - FOOT_H, 200.0)
+    v.col("explorer", ui.Box { h: .Fill, gap: SP_12, pad: ui.Insets { left: pad, top: 0.0, right: pad, bottom: SP_16 } }) { mut v =>
+        if s.data.root is .None {
+            explorer_empty(s, p, mut v)
+            return
+        }
+        v.row("top", ui.Box { h: .Fixed { pt: CONTROL_H }, gap: SP_24, align: .Center }) { mut v =>
+            v.row("trail", ui.Box { w: .Fixed { pt: map_w }, align: .Center }) { mut v => breadcrumbs(s, p, map_w, mut v) }
+            v.field("search", g(s.locale, .SearchName), s.search_query, ui.FieldSpec { w: .Fixed { pt: list_w }, h: .Fixed { pt: CONTROL_H }, style: v.style(field_style(p, s.search_query.is_empty())), ..ui.FieldSpec {} }) { move text => GuiMsg.SetSearch { text: move text } }
+        }
+        let tiles = compute_treemap(s.level, Rect { x: 0.0, y: 0.0, w: map_ref_w, h: map_h }, s.use_allocated_size, EXPLORER_MAX_TILES)
+        for t in mut tiles {
+            t.rect.x = t.rect.x * map_w / map_ref_w
+            t.rect.w = t.rect.w * map_w / map_ref_w
+        }
+        v.row("body", ui.Box { gap: SP_24, align: .Start }) { mut v =>
+            v.col("map-side", ui.Box { w: .Fixed { pt: map_w } }) { mut v => treemap_view(s, p, tiles, map_w, map_h, mut v) }
+            v.col("list-side", ui.Box { w: .Fixed { pt: list_w } }) { mut v =>
+                v.col("sheet", ui.Box { h: .Fixed { pt: map_h } }) { mut v => file_list(s, p, tiles, list_w, map_h, map_w, map_h, mut v) }
+                list_foot(s, p, list_w, mut v)
+            }
+        }
+    }
+}
+
+priv fn explorer_empty(s: GuiState, p: Palette, mut v: ui.View<GuiMsg>) {
+    v.col("empty", ui.Box { gap: SP_12, max_w: 560.0, pad: ui.Insets.xy(0.0, SP_48) }) { mut v =>
+        if s.load_state is .Scanning { .. } {
+            para(mut v, "title", bloodspace.i18n.t(s.locale, .StateScanning), ink(font_title(), p.text_primary))
+        } else {
+            para(mut v, "title", bloodspace.i18n.t(s.locale, .StateEmptyTitle), ink(font_title(), p.text_primary))
+            para(mut v, "body", g(s.locale, .ExplorerEmpty), ink(font_body(), p.text_secondary))
+            v.row("act", ui.Box {}) { mut v => btn(mut v, "scan", g(s.locale, .ChooseFolder), .Primary, p, .Navigate { screen: .Overview }) }
+        }
+    }
+}
+
+/// Root, then every folder zoomed into. Older levels collapse first when the trail is too long.
+priv fn breadcrumbs(s: GuiState, p: Palette, w: f32, mut v: ui.View<GuiMsg>) {
+    let depth = s.treemap_zoom_stack.len()
+    v.row("crumbs", ui.Box { h: .Fixed { pt: CONTROL_H }, gap: 2.0, align: .Center }) { mut v =>
+        let root_label = match s.data.root { .Some(root) => root.path.clone(), .None => "" }
+        let from: u64 = if depth > 3u64 { depth - 3u64 } else { 0u64 }
+        let cap = w / ((depth - from).to_f32() + 1.0) - SP_24
+        crumb(mut v, 0u64, root_label, 0u64, depth == 0u64, cap, p)
+        if from > 0u64 { txt(mut v, "gap", " / …", ink(font_body(), p.text_muted)) }
+        for i in from..depth {
+            v.row_at("sep", i, ui.Box { w: .Hug }) { mut v => txt(mut v, "slash", "/", ink(font_body(), p.text_muted)) }
+            crumb(mut v, i + 1u64, s.treemap_zoom_stack[i].name, i + 1u64, i + 1u64 == depth, cap, p)
+        }
+    }
+}
+
+priv fn crumb(mut v: ui.View<GuiMsg>, ix: u64, label: str, depth: u64, current: bool, cap: f32, p: Palette) {
+    let shown = fit(mut v, label, font_body_strong(), cap, true)
+    v.row_at("crumb", ix, ui.Box { w: .Hug }) { mut v =>
+        if current {
+            let lead = if ix == 0u64 { 0.0 } else { SP_4 }
+            txt(mut v, "here", shown, ui.Style { pad: ui.Insets { left: lead, top: 0.0, right: 0.0, bottom: 0.0 }, ..ink(font_body_strong(), p.text_primary) })
+        } else {
+            v.button_box("go", shown, .Hug, .Fixed { pt: CONTROL_H }, v.style(ui.Style { font: font_body(), pad: ui.Insets.xy(SP_4, SP_4), ..button_style(p, .Quiet) }), .ZoomToDepth { depth })
+        }
+    }
+}
+
+/// The list's totals. With a filter on, they say how much of the folder is still showing.
+priv fn list_foot(s: GuiState, p: Palette, w: f32, mut v: ui.View<GuiMsg>) {
+    let all: u64 = 0u64
+    for n in s.level { all += node_bytes(n, s.use_allocated_size) }
+    v.row("foot", ui.Box { h: .Fixed { pt: FOOT_H }, gap: SP_12, align: .Center, pad: ui.Insets { left: SP_8, top: SP_8, right: 0.0, bottom: 0.0 } }) { mut v =>
+        let filtered = !s.search_query.is_empty()
+        let text = if filtered {
+            let part: u64 = 0u64
+            for ix in s.row_order { part += node_bytes(s.level[ix], s.use_allocated_size) }
+            filtered_text(s.locale, count_text(s.locale, s.row_order.len()), count_text(s.locale, s.level.len()), bytes_text(s, part), bytes_text(s, all))
+        } else {
+            total_text(s.locale, count_text(s.locale, s.level.len()), bytes_text(s, all))
+        }
+        let shown = fit(mut v, text, font_tabular_caption(), w - (if filtered { 128.0 } else { SP_8 }), false)
+        para(mut v, "sum", shown, ink(font_tabular_caption(), p.text_secondary))
+        v.describe_live_polite()
+        if filtered { btn(mut v, "clear", g(s.locale, .ClearSearch), .Quiet, p, .ClearSearch) }
+    }
+}
+
+/// Where a tile sits during the current zoom. Going in, the new level grows out of the folder's own
+/// tile; coming out, the view pulls back from that same tile.
+pub fn zoom_transform(s: GuiState, r: Rect, w: f32, h: f32) -> Rect {
+    if s.zoom_progress >= 1.0 || !(w > 0.0 && h > 0.0) { return r }
+    let f = Rect.lerp(s.zoom_from, Rect.unit(), s.zoom_progress)
+    if s.zoom_is_out {
+        if !(f.w > 0.0 && f.h > 0.0) { return r }
+        Rect { x: (r.x - f.x * w) / f.w, y: (r.y - f.y * h) / f.h, w: r.w / f.w, h: r.h / f.h }
+    } else {
+        Rect { x: f.x * w + r.x * f.w, y: f.y * h + r.y * f.h, w: r.w * f.w, h: r.h * f.h }
+    }
+}
+
+priv fn clip_rect(r: Rect, w: f32, h: f32) -> Rect {
+    let x0 = std.num.max<f32>(r.x, 0.0)
+    let y0 = std.num.max<f32>(r.y, 0.0)
+    let x1 = std.num.min<f32>(r.x + r.w, w)
+    let y1 = std.num.min<f32>(r.y + r.h, h)
+    Rect { x: x0, y: y0, w: std.num.max<f32>(x1 - x0, 0.0), h: std.num.max<f32>(y1 - y0, 0.0) }
+}
+
+/// The part of a folder tile that previews its children, below its label.
+priv fn preview_rect(r: Rect) -> Option<Rect> {
+    if r.w < 132.0 || r.h < 104.0 { return .None }
+    .Some(Rect { x: r.x + SP_8, y: r.y + 48.0, w: r.w - SP_16, h: r.h - 48.0 - SP_8 })
+}
+
+/// Fraction of the map a zoom into this tile starts from.
+priv fn zoom_origin(t: TreemapTile, w: f32, h: f32) -> Rect {
+    let r = preview_rect(t.rect) ?? t.rect
+    Rect { x: r.x / w, y: r.y / h, w: r.w / w, h: r.h / h }
+}
+
+priv fn treemap_view(s: GuiState, p: Palette, tiles: [TreemapTile], w: f32, h: f32, mut v: ui.View<GuiMsg>) {
+    let needle = ascii_lower(s.search_query)
+    let pointed: Option<u64> = .None
+    v.stack("map", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: v.style(ui.Style { clip_children: true, ..ui.Style {} }) }) { mut v =>
+        if tiles.is_empty() {
+            let why = if s.level.is_empty() { empty_level_text(s) } else { g(s.locale, .FolderEmpty) }
+            v.row("nothing", ui.Box { h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(p.bg_surface), radius: RADIUS_CONTROL, ..ui.Style {} }) }) { mut v => txt(mut v, "why", why, ink(font_body(), p.text_secondary)) }
+        }
+        for i in 0u64..tiles.len() {
+            let t = tiles[i]
+            let r = clip_rect(zoom_transform(s, t.rect, w, h), w, h)
+            if r.w < 1.0 || r.h < 1.0 { continue }
+            // The wrapper only positions the tile; it takes no input of its own.
+            v.stack_ix(t.node_id, ui.Box { w: .Fixed { pt: r.x + r.w }, h: .Fixed { pt: r.y + r.h }, pad: ui.Insets { left: r.x + 1.0, top: r.y + 1.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                if v.is_hovered(v.scope_id().child("tile")) { pointed = .Some(i) }
+                draw_tile(s, p, t, r, w, h, name_matches(t.label, needle), mut v)
+            }
+        }
+    }
+    v.row("foot", ui.Box { h: .Fixed { pt: FOOT_H }, gap: SP_12, align: .Center, pad: ui.Insets { left: 0.0, top: SP_8, right: 0.0, bottom: 0.0 } }) { mut v =>
+        let caption = match pointed { .Some(i) => tile_name(s, tiles[i]), .None => g(s.locale, .TreemapLabel) }
+        // A real item name may be shortened; the hint is dropped when it does not fit.
+        let shown = if pointed is .None && v.measure_text(caption, font_tabular_caption()) > w - 232.0 { "" } else { fit(mut v, caption, font_tabular_caption(), w - 232.0, true) }
+        para(mut v, "caption", shown, ink(font_tabular_caption(), p.text_secondary))
+        segment_group(mut v, "measure", p) { mut v =>
+            segment(mut v, "allocated", g(s.locale, .OnDisk), s.use_allocated_size, p, .SetAllocated { on: true })
+            segment(mut v, "logical", g(s.locale, .FileSize), !s.use_allocated_size, p, .SetAllocated { on: false })
+        }
+    }
+}
+
+priv fn empty_level_text(s: GuiState) -> str {
+    let waiting = match current_dir_id(s) {
+        .Some(id) => match find_node(s.data, id) { .Some(n) => n.item_count > 0u64, .None => false },
+        .None => false,
+    }
+    if waiting { g(s.locale, .FolderLoading) } else { g(s.locale, .FolderEmpty) }
+}
+
+priv fn tile_label(s: GuiState, t: TreemapTile) -> str {
+    if t.is_other && t.node_id == OTHER_NODE_ID {
+        "${bloodspace.i18n.t(s.locale, .OtherBucket)} (${count_text(s.locale, t.node_count)})"
+    } else {
+        t.label.clone()
+    }
+}
+
+/// Everything a tile says, for the caption line and for assistive technology.
+priv fn tile_name(s: GuiState, t: TreemapTile) -> str {
+    let out = "${tile_label(s, t)}, ${bytes_text(s, t.bytes)}, ${percent_text(s.locale, t.share_pct)}"
+    if t.allocation_uncertain { out.push(", ${g(s.locale, .UncertainShort)}") }
+    out
+}
+
+priv fn draw_tile(s: GuiState, p: Palette, t: TreemapTile, r: Rect, map_w: f32, map_h: f32, matches: bool, mut v: ui.View<GuiMsg>) {
+    let selected = if t.node_id == OTHER_NODE_ID { s.other_selected } else { match s.selected_node_id { .Some(id) => id == t.node_id, .None => false } }
+    let base = if t.is_other || !matches { p.tile_other } else { p.category(t.color_slot) }
+    // Same rule as the list: a click selects, a click on the selected folder opens it.
+    let msg: GuiMsg = if t.node_id == OTHER_NODE_ID { .SelectOther }
+        else if selected && t.is_dir && !t.is_other { .ZoomInto { node_id: t.node_id, from: zoom_origin(t, map_w, map_h) } }
+        else { .SelectNode { node_id: t.node_id } }
+    tile_face(s, p, t, r, map_w, map_h, base, matches, selected, t.is_dir && !t.is_other && s.zoom_progress >= 1.0, move msg, mut v)
+}
+
+/// One piece of a map: a flat fill with its name, its size and, for folders, what is inside.
+priv fn tile_face(s: GuiState, p: Palette, t: TreemapTile, r: Rect, map_w: f32, map_h: f32, base: ui.Color, matches: bool, selected: bool, nested: bool, move msg: GuiMsg, mut v: ui.View<GuiMsg>) {
+    let st = v.style(ui.Style {
+        radius: RADIUS_TILE,
+        bg: .Some(base),
+        hover_bg: .Some(ui.Color.over_srgb(base, p.text_primary, 0.08)),
+        pressed_bg: .Some(ui.Color.over_srgb(base, p.text_primary, 0.12)),
+        border_w: if selected { 2.0 } else { 0.0 },
+        border: .Some(p.border_focus),
+        transition: if s.zoom_progress < 1.0 { .Snap } else { motion_or_snap(MOTION_QUICK, s.reduced_motion) },
+        ..ui.Style {}
+    })
+    let w = std.num.max<f32>(r.w - 2.0, 1.0)
+    let h = std.num.max<f32>(r.h - 2.0, 1.0)
+    v.stack("tile", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.describe_click_label(tile_name(s, t))
+        if nested && preview_rect(t.rect) is .Some(area) { tile_preview(s, p, t, base, area, map_w, map_h, mut v) }
+        // A cut figure misleads, so a size is drawn whole or not at all. Names need a little height
+        // to read as a label instead of a button.
+        let size = bytes_text(s, t.bytes)
+        let sized = h >= 48.0 && v.measure_text(size, font_tabular_caption()) <= w - SP_16
+        if w >= 52.0 && (sized || h > 52.0) {
+            let ink_1 = if matches { p.text_primary } else { p.text_secondary }
+            let mark_w: f32 = if t.allocation_uncertain && w >= 96.0 { 14.0 + SP_8 } else { 0.0 }
+            v.col("label", ui.Box { gap: 2.0, pad: ui.Insets { left: SP_8, top: 6.0, right: SP_8, bottom: 0.0 } }) { mut v =>
+                let name = fit(mut v, tile_label(s, t), font_body_strong(), w - SP_16 - mark_w, false)
+                v.row("line", ui.Box { gap: SP_8, align: .Center }) { mut v =>
+                    txt(mut v, "name", name, ink(font_body_strong(), ink_1))
+                    if mark_w > 0.0 { draw_icon(mut v, "uncertain", .Shared, 14.0, ink_1) }
+                }
+                if sized {
+                    txt(mut v, "size", size, ink(font_tabular_caption(), if matches && !p.is_dark { p.text_primary } else { p.text_secondary }))
+                }
+            }
+        }
+    }
+}
+
+/// The folder's own map drawn small inside its tile. It is the exact layout a zoom will open, so
+/// the transition only has to grow it.
+priv fn tile_preview(s: GuiState, p: Palette, t: TreemapTile, base: ui.Color, area: Rect, map_w: f32, map_h: f32, mut v: ui.View<GuiMsg>) {
+    let kids = children_of(s.data, t.node_id)
+    if kids.is_empty() { return }
+    let inner = compute_treemap(kids, Rect { x: 0.0, y: 0.0, w: map_w, h: map_h }, s.use_allocated_size, 12u64)
+    let kx = area.w / map_w
+    let ky = area.h / map_h
+    let shade = v.style(ui.Style { radius: 3.0, bg: .Some(ui.Color.over_srgb(base, p.text_primary, 0.07)), ..ui.Style {} })
+    v.stack("preview", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.decorative()
+        for i in 0u64..inner.len() {
+            let q = inner[i].rect
+            let cw = q.w * kx - 2.0
+            let ch = q.h * ky - 2.0
+            if cw < 3.0 || ch < 3.0 { continue }
+            let x = area.x - t.rect.x + q.x * kx
+            let y = area.y - t.rect.y + q.y * ky
+            v.stack_ix(i, ui.Box { w: .Fixed { pt: x + cw }, h: .Fixed { pt: y + ch }, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.col("cell", ui.Box { w: .Fixed { pt: cw }, h: .Fixed { pt: ch }, pad: ui.Insets.xy(6.0, 3.0), style: shade }) { mut v =>
+                    if cw >= 72.0 && ch >= 40.0 {
+                        let name = fit(mut v, tile_label(s, inner[i]), font_caption(), cw - SP_12, false)
+                        txt(mut v, "name", name, ink(font_caption(), if p.is_dark { p.text_secondary } else { p.text_primary }))
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn sort_head(mut v: ui.View<GuiMsg>, key: str, label: str, col: SortColumn, w: ui.Sizing, right: bool, s: GuiState, p: Palette) {
+    let on = s.sort_col == col
+    let st = v.style(ui.Style { radius: SP_4, bg: .Some(ui.Color.clear()), hover_bg: .Some(p.bg_hover), pressed_bg: .Some(p.bg_hover), ..ui.Style {} })
+    v.row(key, ui.Box { w, h: .Fixed { pt: SP_24 }, gap: 2.0, align: .Center, justify: if right { .End } else { .Start }, style: st }) { mut v =>
+        v.on_click(.SetSort { col })
+        v.describe(if on { ui.SELECTED } else { 0u8 }, if !on { "" } else if s.sort_dir is .Desc { "descending" } else { "ascending" })
+        txt(mut v, "word", label, ink(if on { ui.Font { face: ui.FACE_MEDIUM, ..font_caption() } } else { font_caption() }, if on { p.text_primary } else { p.text_muted }))
+        if on { draw_icon(mut v, "dir", if s.sort_dir is .Desc { .ChevronDown } else { .ChevronUp }, 12.0, p.text_primary) }
+    }
+}
+
+/// Stable identity of a file-list row, so keyboard moves can focus it.
+pub fn explorer_row_id(base: ui.Id, row: u64) -> ui.Id {
+    base.child("rows").index(row)
+}
+
+/// The sortable list. Only the rows inside the viewport are declared, however long the folder is.
+priv fn file_list(s: GuiState, p: Palette, tiles: [TreemapTile], w: f32, h: f32, map_w: f32, map_h: f32, mut v: ui.View<GuiMsg>) {
+    let rows_w = w - SCROLLBAR_W
+    let cols = list_columns(rows_w)
+    let view_h = std.num.max<f32>(h - LIST_HEAD_H, ROW_H)
+    let page = std.num.max<u64>((view_h / ROW_H).to_u64(), 1u64)
+    let n = s.row_order.len()
+    v.row("head", ui.Box { h: .Fixed { pt: LIST_HEAD_H }, gap: SP_12, align: .Start, pad: ui.Insets { left: SP_8, top: 0.0, right: SP_8 + SCROLLBAR_W, bottom: 0.0 } }) { mut v =>
+        sort_head(mut v, "name", g(s.locale, .ColName), .Name, .Fill, false, s, p)
+        sort_head(mut v, "size", g(s.locale, .ColSize), .Size, .Fixed { pt: COL_SIZE }, true, s, p)
+        if cols.items > 0.0 { sort_head(mut v, "items", g(s.locale, .ColItems), .Items, .Fixed { pt: cols.items }, true, s, p) }
+        if cols.modified > 0.0 { sort_head(mut v, "modified", g(s.locale, .ColModified), .Modified, .Fixed { pt: cols.modified }, true, s, p) }
+    }
+    if n == 0u64 {
+        let why = if s.level.is_empty() { empty_level_text(s) } else { g(s.locale, .NoMatches) }
+        v.row("none", ui.Box { h: .Fixed { pt: 64.0 }, align: .Center, pad: ui.Insets.xy(SP_8, 0.0) }) { mut v => txt(mut v, "why", why, ink(font_body(), p.text_secondary)) }
+        return
+    }
+    let list_h = std.num.min<f32>(view_h, n.to_f32() * ROW_H)
+    let most = std.num.max<f32>(n.to_f32() * ROW_H - list_h, 0.0)
+    let offset = std.num.min<f32>(s.list_offset, most)
+    let first = (offset / ROW_H).to_u64()
+    let end = std.num.min<u64>(first + (list_h / ROW_H).to_u64() + 2u64, n)
+    v.row("frame", ui.Box { h: .Fixed { pt: list_h } }) { mut v =>
+        v.list("rows", ui.Box { w: .Fixed { pt: rows_w }, h: .Fixed { pt: list_h } }, ui.ListAt { first, end, anchor: first, top: first.to_f32() * ROW_H - offset, sticky: .None, count: n }) { mut v =>
+            for r in first..end { file_row(s, p, tiles, r, cols, map_w, map_h, mut v) }
+        }
+        if most > 0.0 {
+            let thumb_h = std.num.max<f32>(list_h * list_h / (n.to_f32() * ROW_H), SP_24)
+            let thumb_y = offset / most * (list_h - thumb_h)
+            v.col("bar", ui.Box { w: .Fixed { pt: SCROLLBAR_W }, h: .Fill, pad: ui.Insets { left: SP_4, top: thumb_y, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.on_drag { ev => if ev.kind is .Start | .Move { Option.Some(GuiMsg.ScrollRowsTo { ratio: ev.ratio_y(), page }) } else { Option.None } }
+                v.rect("thumb", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: thumb_h }, style: v.style(ui.Style { corners: .Capsule, bg: .Some(ui.Color.over_srgb(p.bg_canvas, p.text_muted, 0.55)), ..ui.Style {} }) })
+                v.decorative()
+            }
+        }
+    }
+    v.on_input { move ev => match ev.kind {
+        .Wheel { dy, .. } => ui.Reply.Send(GuiMsg.ScrollRows { points: dy, page }),
+        _ => ui.Reply.Pass,
+    } }
+}
+
+priv fn file_row(s: GuiState, p: Palette, tiles: [TreemapTile], r: u64, cols: ListColumns, map_w: f32, map_h: f32, mut v: ui.View<GuiMsg>) {
+    let node = s.level[s.row_order[r]]
+    let selected = match s.selected_node_id { .Some(id) => id == node.id, .None => false }
+    let b = node_bytes(node, s.use_allocated_size)
+    let can_open = node.kind is .Dir && !node.is_other_bucket
+    v.row_ix(r, ui.Box { h: .Fixed { pt: ROW_H }, gap: SP_12, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(SP_8, 0.0), ..row_style(p, selected, s.reduced_motion) }) }) { mut v =>
+        let origin = for t in tiles { if t.node_id == node.id { break zoom_origin(t, map_w, map_h) } } else { Rect {} }
+        // The first click selects and a second one opens, so a double click works as expected.
+        v.on_click(if selected && can_open { .ZoomInto { node_id: node.id, from: origin } } else { .SelectNode { node_id: node.id } })
+        v.describe(ui.SELECTABLE | (if selected { ui.SELECTED } else { 0u8 }), "")
+        v.on_key(.Enter, ui.Mods {}, if can_open { .ZoomInto { node_id: node.id, from: origin } } else { .Inspect { node_id: node.id } })
+        v.row("name", ui.Box { gap: SP_8, align: .Center }) { mut v =>
+            draw_icon(mut v, "kind", if node.is_other_bucket { .More } else if node.kind is .Dir { .Folder } else { .File }, 16.0, if selected { p.accent } else { p.text_muted })
+            let mark = node.allocation_uncertain || !(node.coverage is .Complete)
+            let name = fit(mut v, node.name, font_body(), cols.name - (if mark { 22.0 } else { 0.0 }), true)
+            txt(mut v, "text", name, ink(font_body(), p.text_primary))
+            if !(node.coverage is .Complete) { draw_icon(mut v, "coverage", .Lock, 14.0, p.warning) }
+            else if node.allocation_uncertain { draw_icon(mut v, "uncertain", .Shared, 14.0, p.text_secondary) }
+        }
+        num_cell(mut v, "size", bytes_text(s, b), COL_SIZE, ink(font_tabular(), p.text_primary))
+        if cols.items > 0.0 { num_cell(mut v, "items", if node.kind is .Dir { count_text(s.locale, node.item_count) } else { "" }, cols.items, ink(font_tabular(), p.text_secondary)) }
+        if cols.modified > 0.0 { num_cell(mut v, "modified", age_text(s.locale, s.data.now_ns, node.mtime_ns), cols.modified, ink(font_tabular(), p.text_secondary)) }
+    }
+}

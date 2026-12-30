@@ -1,0 +1,380 @@
+/// Semantic design tokens for the desktop GUI: one spacing scale, one type scale, and one
+/// palette shape shared by the light and dark themes.
+///
+/// Colors are named for their job, never for their hue, and warning, danger and protected stay
+/// independent of the accent so a selected row can never be mistaken for a risky one. Risk and
+/// category are always paired with a drawn symbol and a word (see `risk_symbol`).
+namespace bloodspace.gui
+
+/// Appearance preference stored in `UiConfig.theme`.
+@derive(Copy, Eq, Show)
+pub enum ThemeMode {
+    Light,
+    Dark,
+    System,
+}
+
+pub fn ThemeMode.code(m: ThemeMode) -> str {
+    match m {
+        .Light => "light",
+        .Dark => "dark",
+        .System => "system",
+    }
+}
+
+pub fn ThemeMode.from_code(code: str) -> ThemeMode {
+    if code == "light" {
+        .Light
+    } else if code == "dark" {
+        .Dark
+    } else {
+        .System
+    }
+}
+
+/// Spacing scale in logical points. Every gap, inset and gutter in the GUI uses one of these.
+pub const SP_4: f32 = 4.0
+pub const SP_8: f32 = 8.0
+pub const SP_12: f32 = 12.0
+pub const SP_16: f32 = 16.0
+pub const SP_24: f32 = 24.0
+pub const SP_32: f32 = 32.0
+pub const SP_48: f32 = 48.0
+
+/// Corner radii: small controls and tiles, then panels.
+pub const RADIUS_TILE: f32 = 4.0
+pub const RADIUS_CONTROL: f32 = 6.0
+pub const RADIUS_PANEL: f32 = 10.0
+
+/// Control and list-row heights.
+pub const CONTROL_H: f32 = 32.0
+pub const ROW_H: f32 = 32.0
+
+/// Number of treemap category colors.
+pub const CATEGORY_COUNT: u64 = 8u64
+
+/// Semantic colors for one appearance.
+@derive(Eq)
+pub struct Palette {
+    pub is_dark: bool
+    pub bg_canvas: ui.Color
+    pub bg_rail: ui.Color
+    pub bg_surface: ui.Color
+    pub bg_elevated: ui.Color
+    pub bg_hover: ui.Color
+    pub bg_selected: ui.Color
+    pub text_primary: ui.Color
+    pub text_secondary: ui.Color
+    pub text_muted: ui.Color
+    pub border_subtle: ui.Color
+    pub border_focus: ui.Color
+    pub accent: ui.Color
+    pub on_accent: ui.Color
+    pub warning: ui.Color
+    pub danger: ui.Color
+    pub on_danger: ui.Color
+    pub protected: ui.Color
+    pub success: ui.Color
+    /// Unfilled part of a capacity or progress track.
+    pub track: ui.Color
+    /// Modal backdrop, already translucent.
+    pub scrim: ui.Color
+    /// Fill of the aggregated "Other" treemap tile.
+    pub tile_other: ui.Color
+    /// Eight treemap fills on one short arc from clay through sage to slate, so a full map reads as
+    /// one material. `text_primary` stays readable on every one of them.
+    pub categories: [ui.Color; 8]
+}
+
+priv fn rgb(hex: u32) -> ui.Color {
+    ui.Color.from_rgb(hex, 1.0)
+}
+
+/// Alabaster surfaces with graphite ink.
+pub fn Palette.light() -> Palette {
+    Palette {
+        is_dark: false,
+        bg_canvas: rgb(0xF9F8F6u32),
+        bg_rail: rgb(0xF0EFECu32),
+        bg_surface: rgb(0xF1F0EDu32),
+        bg_elevated: rgb(0xFFFFFFu32),
+        bg_hover: rgb(0xE9E7E3u32),
+        bg_selected: rgb(0xDAE7E9u32),
+        text_primary: rgb(0x1E1D1Bu32),
+        text_secondary: rgb(0x4A4743u32),
+        text_muted: rgb(0x625F59u32),
+        border_subtle: rgb(0xD9D6D0u32),
+        border_focus: rgb(0x2B6774u32),
+        accent: rgb(0x2B6774u32),
+        on_accent: rgb(0xFFFFFFu32),
+        warning: rgb(0x7D5200u32),
+        danger: rgb(0xA32A2Au32),
+        on_danger: rgb(0xFFFFFFu32),
+        protected: rgb(0x3D4A55u32),
+        success: rgb(0x2C6542u32),
+        track: rgb(0xE4E2DDu32),
+        scrim: ui.Color.from_rgb(0x1F1E1Cu32, 0.36),
+        tile_other: rgb(0xE3E1DCu32),
+        categories: [
+            rgb(0xC0D8DBu32),
+            rgb(0xE4D8C0u32),
+            rgb(0xCBDAC3u32),
+            rgb(0xE8D3C4u32),
+            rgb(0xC8D5DFu32),
+            rgb(0xDBDDC1u32),
+            rgb(0xCFDDD9u32),
+            rgb(0xDAD6CEu32),
+        ],
+    }
+}
+
+/// Graphite surfaces with alabaster ink.
+pub fn Palette.dark() -> Palette {
+    Palette {
+        is_dark: true,
+        bg_canvas: rgb(0x1D1C1Bu32),
+        bg_rail: rgb(0x171615u32),
+        bg_surface: rgb(0x252422u32),
+        bg_elevated: rgb(0x2C2B29u32),
+        bg_hover: rgb(0x302F2Cu32),
+        bg_selected: rgb(0x263A3Fu32),
+        text_primary: rgb(0xECEAE6u32),
+        text_secondary: rgb(0xC2BEB7u32),
+        text_muted: rgb(0xA5A199u32),
+        border_subtle: rgb(0x3A3835u32),
+        border_focus: rgb(0x86BAC6u32),
+        accent: rgb(0x86BAC6u32),
+        on_accent: rgb(0x10252Au32),
+        warning: rgb(0xE2B15Bu32),
+        danger: rgb(0xF0928Cu32),
+        on_danger: rgb(0x2E0D0Bu32),
+        protected: rgb(0xB9C4CDu32),
+        success: rgb(0x8AC7A0u32),
+        track: rgb(0x2F2D2Bu32),
+        scrim: ui.Color.from_rgb(0x000000u32, 0.52),
+        tile_other: rgb(0x353330u32),
+        categories: [
+            rgb(0x2B474Eu32),
+            rgb(0x4B4230u32),
+            rgb(0x354639u32),
+            rgb(0x513E33u32),
+            rgb(0x33434Fu32),
+            rgb(0x444731u32),
+            rgb(0x38494Au32),
+            rgb(0x46433Eu32),
+        ],
+    }
+}
+
+/// The palette for `mode`. `.System` follows `system_dark`, which the host supplies because the
+/// pinned `ui` release has no system-appearance query on Linux.
+pub fn Palette.resolve(mode: ThemeMode, system_dark: bool) -> Palette {
+    let dark = match mode {
+        .Light => false,
+        .Dark => true,
+        .System => system_dark,
+    }
+    if dark { Palette.dark() } else { Palette.light() }
+}
+
+/// Fill of treemap color slot `slot`, wrapping past the last category.
+pub fn Palette.category(p: Palette, slot: u8) -> ui.Color {
+    p.categories[slot.to_u64() % CATEGORY_COUNT]
+}
+
+// Typography. Body is 14 pt and secondary text 13 pt; monospace is for paths and commands.
+
+priv fn font_at(size: f32, face: u8) -> ui.Font {
+    ui.Font { size_pt: size, face, explicit_face: true }
+}
+
+pub fn font_body() -> ui.Font { font_at(14.0, ui.FACE_REGULAR) }
+pub fn font_body_strong() -> ui.Font { font_at(14.0, ui.FACE_MEDIUM) }
+pub fn font_heading() -> ui.Font { font_at(16.0, ui.FACE_SEMIBOLD) }
+pub fn font_title() -> ui.Font { font_at(26.0, ui.FACE_SEMIBOLD) }
+pub fn font_caption() -> ui.Font { font_at(13.0, ui.FACE_REGULAR) }
+
+/// Byte and count figures: equal-width digits so columns line up and live counters do not jitter.
+pub fn font_tabular() -> ui.Font {
+    ui.Font { tabular_digits: true, ..font_body() }
+}
+
+pub fn font_tabular_strong() -> ui.Font {
+    ui.Font { tabular_digits: true, ..font_body_strong() }
+}
+
+pub fn font_tabular_title() -> ui.Font {
+    ui.Font { tabular_digits: true, ..font_title() }
+}
+
+pub fn font_tabular_caption() -> ui.Font {
+    ui.Font { tabular_digits: true, ..font_caption() }
+}
+
+/// Paths, digests and commands only.
+pub fn font_mono() -> ui.Font { font_at(13.0, ui.FACE_MONO) }
+
+/// A text style: one font, one ink, nothing else.
+pub fn ink(font: ui.Font, color: ui.Color) -> ui.Style {
+    ui.Style { font, color: .Some(color) }
+}
+
+// Motion. Springs have no bounce, so nothing overshoots.
+
+/// Hover, focus and selection fills.
+pub const MOTION_QUICK: motion.Spring = motion.Spring { duration: 0.14, bounce: 0.0 }
+/// Opening the inspector or a sheet.
+pub const MOTION_PANEL: motion.Spring = motion.Spring { duration: 0.22, bounce: 0.0 }
+/// Moving through the folder hierarchy.
+pub const MOTION_ZOOM: motion.Spring = motion.Spring { duration: 0.28, bounce: 0.0 }
+
+/// `curve`, or an immediate change when the user asked for reduced motion.
+pub fn motion_or_snap(curve: motion.Spring, reduced: bool) -> ui.Transition {
+    if reduced { .Snap } else { .Curve(curve) }
+}
+
+// Shared surfaces.
+
+/// Visual weight of a button.
+@derive(Copy, Eq, Show)
+pub enum ButtonKind {
+    /// The one action a view is asking for.
+    Primary,
+    /// Any other action.
+    Secondary,
+    /// Low-emphasis action that sits inside text or a toolbar.
+    Quiet,
+    /// Carries out an authorized cleanup.
+    Danger,
+}
+
+pub fn button_style(p: Palette, kind: ButtonKind) -> ui.Style {
+    let base = ui.Style {
+        pad: ui.Insets.xy(SP_12, SP_4),
+        radius: RADIUS_CONTROL,
+        font: ui.Font { align: .Center, ..font_body_strong() },
+        ..ui.Style {}
+    }
+    match kind {
+        .Primary => ui.Style {
+            bg: .Some(p.accent),
+            hover_bg: .Some(ui.Color.over_srgb(p.accent, p.text_primary, 0.12)),
+            pressed_bg: .Some(ui.Color.over_srgb(p.accent, p.text_primary, 0.18)),
+            color: .Some(p.on_accent),
+            ..base
+        },
+        .Secondary => ui.Style {
+            bg: .Some(p.track),
+            hover_bg: .Some(ui.Color.over_srgb(p.track, p.text_primary, 0.07)),
+            pressed_bg: .Some(ui.Color.over_srgb(p.track, p.text_primary, 0.12)),
+            color: .Some(p.text_primary),
+            ..base
+        },
+        .Quiet => ui.Style {
+            bg: .Some(ui.Color.clear()),
+            hover_bg: .Some(p.bg_hover),
+            pressed_bg: .Some(p.bg_hover),
+            color: .Some(p.accent),
+            ..base
+        },
+        .Danger => ui.Style {
+            bg: .Some(p.danger),
+            hover_bg: .Some(ui.Color.over_srgb(p.danger, p.text_primary, 0.10)),
+            pressed_bg: .Some(ui.Color.over_srgb(p.danger, p.text_primary, 0.16)),
+            color: .Some(p.on_danger),
+            ..base
+        },
+    }
+}
+
+/// A button that cannot be used yet. Its reason is always written next to it.
+pub fn button_disabled_style(p: Palette) -> ui.Style {
+    ui.Style {
+        bg: .Some(p.track),
+        hover_bg: .Some(p.track),
+        pressed_bg: .Some(p.track),
+        color: .Some(p.text_muted),
+        ..button_style(p, .Primary)
+    }
+}
+
+/// A list row. Rows are separated by space; only the pointer and the selection add a fill.
+pub fn row_style(p: Palette, selected: bool, reduced: bool) -> ui.Style {
+    ui.Style {
+        radius: RADIUS_CONTROL,
+        bg: .Some(if selected { p.bg_selected } else { ui.Color.clear() }),
+        hover_bg: .Some(if selected { p.bg_selected } else { p.bg_hover }),
+        pressed_bg: .Some(p.bg_selected),
+        transition: motion_or_snap(MOTION_QUICK, reduced),
+        ..ui.Style {}
+    }
+}
+
+/// A one-line field. The hint shares the text color slot, so an empty field is drawn quieter.
+pub fn field_style(p: Palette, empty: bool) -> ui.Style {
+    ui.Style {
+        pad: ui.Insets.xy(SP_12, SP_4),
+        radius: RADIUS_CONTROL,
+        bg: .Some(p.bg_elevated),
+        hover_bg: .Some(p.bg_elevated),
+        pressed_bg: .Some(p.bg_elevated),
+        border_w: 1.0,
+        border: .Some(p.border_subtle),
+        hover_border: .Some(p.text_muted),
+        pressed_border: .Some(p.border_focus),
+        font: font_body(),
+        color: .Some(if empty { p.text_muted } else { p.text_primary }),
+        caret_ink: .Some(p.accent),
+        ..ui.Style {}
+    }
+}
+
+/// Emphasis of a message, independent of selection.
+@derive(Copy, Eq, Show)
+pub enum Tone {
+    Neutral,
+    Accent,
+    Success,
+    Warning,
+    Danger,
+    Protected,
+}
+
+pub fn Palette.tone(p: Palette, t: Tone) -> ui.Color {
+    match t {
+        .Neutral => p.text_secondary,
+        .Accent => p.accent,
+        .Success => p.success,
+        .Warning => p.warning,
+        .Danger => p.danger,
+        .Protected => p.protected,
+    }
+}
+
+pub fn risk_tone(r: bloodspace.core.RiskLevel) -> Tone {
+    match r {
+        .Informational => .Neutral,
+        .Review => .Warning,
+        .HighRisk => .Danger,
+        .Protected => .Protected,
+    }
+}
+
+/// Drawn symbol for each risk, so the level reads without color.
+pub fn risk_symbol(r: bloodspace.core.RiskLevel) -> Icon {
+    match r {
+        .Informational => .Info,
+        .Review => .Eye,
+        .HighRisk => .Alert,
+        .Protected => .Lock,
+    }
+}
+
+pub fn risk_label(loc: bloodspace.i18n.Locale, r: bloodspace.core.RiskLevel) -> str {
+    match r {
+        .Informational => bloodspace.i18n.t(loc, .RiskInformational),
+        .Review => bloodspace.i18n.t(loc, .RiskReview),
+        .HighRisk => bloodspace.i18n.t(loc, .RiskHigh),
+        .Protected => bloodspace.i18n.t(loc, .RiskProtected),
+    }
+}

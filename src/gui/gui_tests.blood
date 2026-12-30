@@ -1,0 +1,795 @@
+/// Headless tests of the desktop GUI: layout and contrast lint, treemap geometry, reducer safety
+/// rules, keyboard paths, motion and localization. No window, file or network is touched; every
+/// path here is fixture data.
+namespace bloodspace.gui_tests
+
+priv const SCREENS: [bloodspace.gui.Screen; 6] = [.Overview, .Explorer, .Cleanup, .Duplicates, .History, .Settings]
+priv const VIEWPORTS: [(f32, f32); 3] = [(1024.0, 700.0), (1440.0, 900.0), (1920.0, 1200.0)]
+
+// Harness.
+
+struct Rig {
+    w: ui.Scene<bloodspace.gui.GuiMsg>
+    sh: ui.FakeShell
+    s: bloodspace.gui.GuiState
+    now_ns: u64
+}
+
+priv fn on_scene(mut s: bloodspace.gui.GuiState, move msg: bloodspace.gui.GuiMsg, move cmds: ui.Cmds<bloodspace.gui.GuiMsg>) -> ui.Cmds<bloodspace.gui.GuiMsg> {
+    bloodspace.gui.on_msg(mut s, move msg, mut cmds)
+    cmds
+}
+
+priv fn open(move s: bloodspace.gui.GuiState, w: f32, h: f32) -> Rig {
+    let r = Rig { w: ui.Scene.open<bloodspace.gui.GuiMsg>(4096u64, w, h), sh: ui.FakeShell {}, s: move s, now_ns: 1_000_000_000u64 }
+    draw(mut r)
+    settle(mut r)
+    r
+}
+
+priv fn draw(mut r: Rig) { let _ = r.w.step_with(r.s, mut r.sh, ui.OutlineText {}, bloodspace.gui.draw_app) }
+
+priv fn send(mut r: Rig, ev: ui.Input) {
+    r.w.input_with(mut r.s, ev, bloodspace.gui.draw_app, on_scene)
+    draw(mut r)
+}
+
+priv fn tick(mut r: Rig, ms: u64) {
+    r.now_ns += ms * 1_000_000u64
+    send(mut r, .Tick { now_ns: r.now_ns })
+}
+
+/// Runs the clock well past every transition.
+priv fn settle(mut r: Rig) { for _ in 0u64..90u64 { tick(mut r, 16u64) } }
+
+priv fn press(mut r: Rig, key: ui.KeyIn) { send(mut r, .Key { key, mods: ui.Mods {} }) }
+
+priv fn letter(mut r: Rig, ch: u32) { press(mut r, .Char { ch }) }
+
+priv fn say(mut r: Rig, move m: bloodspace.gui.GuiMsg) {
+    bloodspace.gui.reduce(mut r.s, move m)
+    r.w.input_with(mut r.s, .Resize { width: r.w.slab.shown.presented[0u64].w, height: r.w.slab.shown.presented[0u64].h }, bloodspace.gui.draw_app, on_scene)
+    draw(mut r)
+}
+
+priv fn text_of(r: Rig, i: u64) -> str {
+    let at = r.w.slab.v.decl.text_at[i].to_u64()
+    std.text.from_utf8_lossy(r.w.slab.v.decl.bytes[at..at + r.w.slab.v.decl.text_len[i].to_u64()])
+}
+
+/// Row of the first node drawing exactly `label`.
+priv fn node_with(r: Rig, label: str) -> Option<u64> {
+    for i in 0u64..r.w.slab.v.decl.kind.len() {
+        if r.w.slab.v.decl.kind[i] is .Text | .Button && text_of(r, i) == label { return .Some(i) }
+    }
+    .None
+}
+
+priv fn shows(r: Rig, label: str) -> bool { node_with(r, label) is .Some(_) }
+
+priv fn shows_part(r: Rig, part: str) -> bool {
+    for i in 0u64..r.w.slab.v.decl.kind.len() {
+        if r.w.slab.v.decl.kind[i] is .Text | .Button && text_of(r, i).contains(part) { return true }
+    }
+    false
+}
+
+/// A real pointer press and release in the middle of the node that draws `label`.
+priv fn click(mut r: Rig, label: str) -> bool {
+    let .Some(i) = node_with(r, label) else { return false }
+    let q = r.w.slab.shown.presented[i]
+    send(mut r, .Down { x: q.x + q.w * 0.5, y: q.y + q.h * 0.5 })
+    send(mut r, .Up { x: q.x + q.w * 0.5, y: q.y + q.h * 0.5 })
+    true
+}
+
+priv fn demo() -> bloodspace.gui.GuiState { bloodspace.gui.GuiState.from_data(bloodspace.gui.sample_demo_data(), .Ready) }
+
+/// The demo after the user ticked the permanent deletion and got a plan for it.
+priv fn with_deletion() -> bloodspace.gui.GuiState {
+    let d = bloodspace.gui.sample_demo_data()
+    d.plan = .Some(bloodspace.gui.sample_plan_with_deletion())
+    let s = bloodspace.gui.GuiState.from_data(move d, .Ready)
+    bloodspace.gui.reduce(mut s, .Navigate { screen: .Cleanup })
+    s
+}
+
+priv fn demo_on(screen: bloodspace.gui.Screen) -> bloodspace.gui.GuiState {
+    let s = demo()
+    bloodspace.gui.reduce(mut s, .Navigate { screen })
+    s
+}
+
+priv fn theme_of(s: bloodspace.gui.GuiState) -> ui.tokens.Theme {
+    if bloodspace.gui.Palette.resolve(s.theme_mode, s.system_dark).is_dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+}
+
+/// Every layout and WCAG text-contrast finding for the frame on screen, printed when present.
+priv fn findings(r: Rig, what: str) -> u64 {
+    let theme = theme_of(r.s)
+    let all = ui.lint_layout(r.w, ui.LayoutLintConfig { theme, ..ui.LayoutLintConfig {} })
+    ui.lint_contrast(r.w, ui.ContrastConfig { theme, ..ui.ContrastConfig {} }, mut all)
+    for f in all {
+        let _ = dbg("${what}: ${f.rule.slug()} ${f.detail} at ${f.rect.x},${f.rect.y} ${f.rect.w}x${f.rect.h} measured ${f.measured} limit ${f.limit}")
+    }
+    all.len()
+}
+
+/// Opens `s` in both themes at all three viewports and counts findings.
+priv fn lint_everywhere(s: bloodspace.gui.GuiState, what: str) -> u64 {
+    let n: u64 = 0u64
+    for (vw, vh) in VIEWPORTS {
+        for dark in [false, true] {
+            let t = s.clone()
+            t.theme_mode = if dark { .Dark } else { .Light }
+            let r = open(move t, vw, vh)
+            n += findings(r, "${what} ${vw}x${vh} dark=${dark}")
+        }
+    }
+    n
+}
+
+// Lint matrix.
+
+test "gui lint: six screens, both themes, three viewports" {
+    for screen in SCREENS { assert lint_everywhere(demo_on(screen), "${screen}") == 0u64 }
+}
+
+test "gui lint: six screens in Spanish" {
+    for screen in SCREENS {
+        let s = demo_on(screen)
+        s.locale = .Es
+        assert lint_everywhere(s, "es ${screen}") == 0u64
+    }
+}
+
+test "gui lint: six screens with nothing scanned" {
+    for screen in SCREENS {
+        let s = bloodspace.gui.GuiState.from_data(bloodspace.gui.UiData {}, .Empty)
+        bloodspace.gui.reduce(mut s, .Navigate { screen })
+        assert lint_everywhere(s, "empty ${screen}") == 0u64
+    }
+}
+
+test "gui lint: scanning, partial and error states" {
+    let scan = demo()
+    scan.load_state = .Scanning { progress_entries: 18_044u64, progress_bytes: 9_100_000_000u64, current_path: "/home/demo/Projects/renderer/target/debug/deps/a-very-long-directory-name-that-does-not-fit" }
+    assert lint_everywhere(scan, "scanning") == 0u64
+    let first = bloodspace.gui.GuiState.from_data(bloodspace.gui.UiData {}, .Scanning { progress_entries: 0u64, progress_bytes: 0u64, current_path: "" })
+    assert lint_everywhere(first, "first scan") == 0u64
+    for screen in SCREENS {
+        let p = partial()
+        bloodspace.gui.reduce(mut p, .Navigate { screen })
+        assert lint_everywhere(p, "partial ${screen}") == 0u64
+        let e = demo_on(screen)
+        e.load_state = .Error { message: "Cannot open /home/demo: permission denied" }
+        assert lint_everywhere(e, "error ${screen}") == 0u64
+    }
+}
+
+test "gui lint: plan review, stale plan and outcomes" {
+    let s = with_deletion()
+    bloodspace.gui.reduce(mut s, .OpenPlanReview)
+    assert lint_everywhere(s, "plan") == 0u64
+    bloodspace.gui.reduce(mut s, .SetPlanAuthorized { on: true })
+    assert lint_everywhere(s, "authorized") == 0u64
+    let stale = with_plan_status(.Stale)
+    bloodspace.gui.reduce(mut stale, .OpenPlanReview)
+    assert lint_everywhere(stale, "stale") == 0u64
+    for op in [bloodspace.gui.sample_partial_operation(), bloodspace.gui.sample_irreversible_operation()] {
+        let d = demo_on(.Cleanup)
+        d.data.last_operation = .Some(op.clone())
+        assert lint_everywhere(d, "outcome") == 0u64
+        let h = demo_on(.History)
+        bloodspace.gui.reduce(mut h, .SelectOperation { id: op.operation_id.clone() })
+        assert lint_everywhere(h, "history open") == 0u64
+    }
+}
+
+test "gui lint: inspector, expanded candidate, expert settings, diagnostics" {
+    for at in [0u64, 6u64, 14u64] {
+        let s = demo_on(.Explorer)
+        let id = s.level[at].id
+        bloodspace.gui.reduce(mut s, .Inspect { node_id: id })
+        assert lint_everywhere(s, "inspector ${at}") == 0u64
+    }
+    let other = demo_on(.Explorer)
+    bloodspace.gui.reduce(mut other, .SelectOther)
+    assert lint_everywhere(other, "other") == 0u64
+    let c = demo_on(.Cleanup)
+    for id in ["cand-node", "cand-notes", "cand-iso"] { bloodspace.gui.reduce(mut c, .ToggleCandidate { id: id.clone() }) }
+    assert lint_everywhere(c, "expanded") == 0u64
+    let e = demo_on(.Settings)
+    bloodspace.gui.reduce(mut e, .ToggleExpert)
+    e.data.config_diagnostics.push(bloodspace.config.ConfigDiagnostic { location: "config.toml", line: 12u64, col: 3u64, reason: "Unknown rule action \"shred\"", ..bloodspace.config.ConfigDiagnostic {} })
+    assert lint_everywhere(e, "expert") == 0u64
+}
+
+// States.
+
+priv fn partial() -> bloodspace.gui.GuiState {
+    let d = bloodspace.gui.sample_demo_data()
+    if d.snapshot is .Some(snap) {
+        let m = snap.clone()
+        m.status = .Partial
+        m.stats.partial = true
+        m.stats.denied_entries = 12u64
+        d.snapshot = .Some(move m)
+    }
+    bloodspace.gui.GuiState.from_data(move d, .Ready)
+}
+
+priv fn with_plan_status(st: bloodspace.core.PlanStatus) -> bloodspace.gui.GuiState {
+    let d = bloodspace.gui.sample_demo_data()
+    if d.plan is .Some(plan) {
+        let p = plan.clone()
+        p.status = st
+        d.plan = .Some(move p)
+    }
+    let s = bloodspace.gui.GuiState.from_data(move d, .Ready)
+    bloodspace.gui.reduce(mut s, .Navigate { screen: .Cleanup })
+    s
+}
+
+test "gui states: an empty window offers a scan and shows no invented data" {
+    let r = open(bloodspace.gui.GuiState.from_data(bloodspace.gui.UiData {}, .Empty), 1440.0, 900.0)
+    assert shows(r, bloodspace.i18n.t(.En, .StateEmptyTitle))
+    assert !shows_part(r, "demo")
+    assert !shows_part(r, "GiB")
+    assert r.s.data.candidates.is_empty()
+    assert click(mut r, bloodspace.i18n.t(.En, .ActionScan))
+    assert r.s.action_requests.len() == 1u64
+    assert r.s.action_requests[0u64] is .ScanRoot { .. }
+    for screen in SCREENS {
+        say(mut r, .Navigate { screen })
+        assert !shows_part(r, "demo")
+        assert !shows_part(r, "node_modules")
+    }
+}
+
+test "gui states: a running scan reports counts and can be cancelled" {
+    let s = demo()
+    s.load_state = .Scanning { progress_entries: 1234u64, progress_bytes: 4096u64, current_path: "/home/demo/Music" }
+    let r = open(move s, 1440.0, 900.0)
+    assert shows_part(r, "1,234")
+    assert shows(r, "/home/demo/Music")
+    // Exactly one cancel control on this screen, and it reaches the host.
+    assert click(mut r, bloodspace.i18n.t(.En, .ActionCancel))
+    assert r.s.action_requests.len() == 1u64
+    assert r.s.action_requests[0u64] is .CancelScan
+    let e = demo_on(.Explorer)
+    e.load_state = .Scanning { progress_entries: 1u64, progress_bytes: 1u64, current_path: "" }
+    let q = open(move e, 1024.0, 700.0)
+    assert click(mut q, bloodspace.i18n.t(.En, .ActionCancel))
+    assert q.s.action_requests[0u64] is .CancelScan
+}
+
+test "gui states: partial coverage and errors are named in words" {
+    let r = open(partial(), 1440.0, 900.0)
+    assert shows_part(r, bloodspace.gui.g(.En, .StatusPartial))
+    assert shows(r, bloodspace.gui.partial_text(.En, 12u64))
+    let s = demo()
+    s.load_state = .Error { message: "Cannot open /home/demo: permission denied" }
+    let q = open(move s, 1440.0, 900.0)
+    assert shows(q, bloodspace.i18n.t(.En, .StateError))
+    assert shows_part(q, "Cannot open /home/demo: permission denied")
+    assert shows(q, bloodspace.gui.g(.En, .StatusError))
+}
+
+test "gui states: outcomes separate observed, trashed and deleted" {
+    let s = demo_on(.Cleanup)
+    s.data.last_operation = .Some(bloodspace.gui.sample_partial_operation())
+    let r = open(move s, 1440.0, 1400.0)
+    assert shows(r, bloodspace.gui.g(.En, .OutcomePartial))
+    assert shows(r, bloodspace.gui.g(.En, .ObservedLabel))
+    assert shows(r, bloodspace.gui.g(.En, .UndoUnavailable))
+    assert shows(r, bloodspace.gui.g(.En, .Restorable))
+    let t = demo_on(.Cleanup)
+    t.data.last_operation = .Some(bloodspace.gui.sample_irreversible_operation())
+    let q = open(move t, 1440.0, 1400.0)
+    assert shows(q, bloodspace.gui.g(.En, .OutcomeSuccess))
+    assert !shows(q, bloodspace.gui.g(.En, .Restorable))
+}
+
+// Authorization.
+
+test "gui plan: applying needs an explicit one-shot authorization of that digest" {
+    let r = open(with_deletion(), 1440.0, 900.0)
+    // The button says how many items go where.
+    let apply = bloodspace.gui.apply_text(.En, 2u64, 1u64, 0u64)
+    assert click(mut r, bloodspace.i18n.t(.En, .ActionReviewPlan))
+    assert r.s.plan_review_open
+    assert !bloodspace.gui.can_apply(r.s)
+    // The disabled button and a forged message both do nothing.
+    assert click(mut r, apply)
+    say(mut r, .ApplyPlan)
+    assert r.s.action_requests.is_empty()
+    assert click(mut r, bloodspace.gui.g(.En, .PlanAuthorize))
+    assert bloodspace.gui.can_apply(r.s)
+    assert click(mut r, apply)
+    assert r.s.action_requests.len() == 1u64
+    assert r.s.action_requests[0u64] is .AuthorizeAndApply { plan_id: "plan-7f22", plan_digest: "c417e09ab2d86f10", config_digest: "c0f1a2" }
+    assert !r.s.plan_authorized && !bloodspace.gui.can_apply(r.s)
+    bloodspace.gui.reduce(mut r.s, .ApplyPlan)
+    assert r.s.action_requests.len() == 1u64
+}
+
+test "gui plan: closing, editing or replacing the plan withdraws authorization" {
+    let s = demo_on(.Cleanup)
+    bloodspace.gui.reduce(mut s, .OpenPlanReview)
+    bloodspace.gui.reduce(mut s, .SetPlanAuthorized { on: true })
+    assert bloodspace.gui.can_apply(s)
+    let a = s.clone()
+    bloodspace.gui.reduce(mut a, .ClosePlanReview)
+    bloodspace.gui.reduce(mut a, .OpenPlanReview)
+    assert !a.plan_authorized
+    let b = s.clone()
+    bloodspace.gui.reduce(mut b, .ToggleExcluded { id: "cand-node" })
+    assert !bloodspace.gui.can_apply(b)
+    assert bloodspace.gui.plan_gate(b) is .Outdated
+    let c = s.clone()
+    let d = bloodspace.gui.sample_demo_data()
+    if d.plan is .Some(plan) { let q = plan.clone(); q.plan_digest = "different"; d.plan = .Some(move q) }
+    bloodspace.gui.set_data(mut c, move d)
+    assert !bloodspace.gui.can_apply(c)
+}
+
+test "gui plan: stale, expired and blocked plans are refused, not replaced" {
+    for st in [bloodspace.core.PlanStatus.Stale, .Expired, .Blocked] {
+        let r = open(with_plan_status(st), 1440.0, 900.0)
+        say(mut r, .OpenPlanReview)
+        assert r.s.action_requests.is_empty()
+        say(mut r, .SetPlanAuthorized { on: true })
+        say(mut r, .ApplyPlan)
+        assert !r.s.plan_authorized
+        assert r.s.action_requests.is_empty()
+    }
+    let late = demo_on(.Cleanup)
+    late.data.now_ns = bloodspace.gui.DEMO_NOW_NS + 900_000_000_000i64
+    bloodspace.gui.reduce(mut late, .OpenPlanReview)
+    bloodspace.gui.reduce(mut late, .SetPlanAuthorized { on: true })
+    assert bloodspace.gui.plan_gate(late) is .Expired
+    assert !bloodspace.gui.can_apply(late)
+}
+
+test "gui plan: protected candidates cannot be put into a plan" {
+    let s = demo_on(.Cleanup)
+    let before = s.excluded_candidate_ids.len()
+    bloodspace.gui.reduce(mut s, .ToggleExcluded { id: "cand-notes" })
+    bloodspace.gui.reduce(mut s, .ToggleExcluded { id: "cand-models" })
+    assert s.excluded_candidate_ids.len() == before
+    for c in s.data.candidates { if c.risk is .Protected | .Informational { assert !bloodspace.gui.candidate_selectable(c) } }
+}
+
+test "gui plan: what cannot be undone starts unticked" {
+    let s = demo_on(.Cleanup)
+    assert bloodspace.gui.has_id(s.excluded_candidate_ids, "cand-iso")
+    let sum = bloodspace.gui.selection_sum(s)
+    assert sum.count == 2u64 && sum.selectable == 3u64 && sum.gone_count == 0u64
+    // Ticking it is the user's choice, and a refresh of the same data does not undo it.
+    bloodspace.gui.reduce(mut s, .ToggleExcluded { id: "cand-iso" })
+    assert bloodspace.gui.selection_sum(s).gone_count == 1u64
+    bloodspace.gui.set_data(mut s, bloodspace.gui.sample_demo_data())
+    assert bloodspace.gui.selection_sum(s).gone_count == 1u64
+}
+
+test "gui plan: the totals on screen match the ticked items" {
+    let r = open(demo_on(.Cleanup), 1440.0, 900.0)
+    assert shows(r, bloodspace.gui.selected_text(.En, 2u64, 3u64, "26 GiB"))
+    say(mut r, .ToggleExcluded { id: "cand-target" })
+    assert shows(r, bloodspace.gui.selected_text(.En, 1u64, 3u64, "18 GiB"))
+}
+
+test "gui plan: the review is modal and Escape leaves it without applying" {
+    let r = open(demo_on(.Cleanup), 1024.0, 700.0)
+    say(mut r, .OpenPlanReview)
+    letter(mut r, '1')
+    assert r.s.screen is .Cleanup
+    press(mut r, .Escape)
+    assert !r.s.plan_review_open
+    assert r.s.action_requests.is_empty()
+}
+
+// Duplicates.
+
+test "gui duplicates: one copy is always kept, in the state and on screen" {
+    let r = open(demo_on(.Duplicates), 1440.0, 900.0)
+    assert shows(r, bloodspace.gui.g(.En, .DupKept))
+    let before = bloodspace.gui.keeper_path(r.s, r.s.data.duplicate_groups[0u64])
+    say(mut r, .ReleaseKeeper { group_id: "dup-1" })
+    assert bloodspace.gui.keeper_path(r.s, r.s.data.duplicate_groups[0u64]) == before
+    assert r.s.status_banner is .Some(_)
+    say(mut r, .SetKeeper { group_id: r.s.data.duplicate_groups[0u64].id.clone(), path: "/home/demo/not-a-member" })
+    assert bloodspace.gui.keeper_path(r.s, r.s.data.duplicate_groups[0u64]) == before
+    // Choosing another copy moves the protection; it never removes it.
+    assert click(mut r, "/home/demo/Desktop/share/patagonia-2023.mp4")
+    let after = bloodspace.gui.keeper_path(r.s, r.s.data.duplicate_groups[0u64])
+    assert after != before
+    let kept: u64 = 0u64
+    for m in r.s.data.duplicate_groups[0u64].members { if m.path == after { kept += 1u64 } }
+    assert kept == 1u64
+    assert shows(r, bloodspace.gui.g(.En, .DupKept))
+}
+
+// History.
+
+test "gui history: restore exists only for items still in Trash" {
+    let restore = bloodspace.i18n.t(.En, .ActionRestore)
+    let r = open(demo_on(.History), 1440.0, 900.0)
+    assert !shows(r, restore)
+    say(mut r, .SelectOperation { id: bloodspace.gui.sample_partial_operation().operation_id })
+    assert click(mut r, restore)
+    assert r.s.action_requests[0u64] is .RestoreOperation { .. }
+    let gone = bloodspace.gui.sample_irreversible_operation()
+    say(mut r, .SelectOperation { id: gone.operation_id.clone() })
+    assert !shows(r, restore)
+    assert shows(r, bloodspace.gui.g(.En, .NothingDeletedBack))
+    let n = r.s.action_requests.len()
+    say(mut r, .RestoreOperation { id: gone.operation_id.clone() })
+    assert r.s.action_requests.len() == n
+    // Both flags are needed: a row marked restorable that is no longer in Trash does not count.
+    let odd = gone.clone()
+    for it in mut odd.items { it.restorable = true }
+    assert !bloodspace.gui.operation_restorable(odd)
+}
+
+test "gui history: growth is signed" {
+    let r = open(demo_on(.History), 1440.0, 900.0)
+    assert shows(r, "+17 GiB")
+    assert shows(r, "-2 GiB")
+    assert shows(r, bloodspace.gui.change_text(.En, "/home/demo", true, "24 GiB"))
+}
+
+test "gui history: rows that do not explain the whole change say so" {
+    let d = bloodspace.gui.sample_demo_data()
+    d.growth.truncate(2u64)
+    let s = bloodspace.gui.GuiState.from_data(move d, .Ready)
+    bloodspace.gui.reduce(mut s, .Navigate { screen: .History })
+    assert lint_everywhere(s, "growth rest") == 0u64
+    let r = open(move s, 1440.0, 900.0)
+    assert shows(r, bloodspace.gui.g(.En, .GrowthRest))
+    assert shows(r, "-2 GiB")
+}
+
+// Treemap.
+
+priv fn nodes_of(sizes: [u64]) -> Vec<bloodspace.core.TreeNode> {
+    let out: Vec<bloodspace.core.TreeNode> = []
+    for i in 0u64..sizes.len() {
+        out.push(bloodspace.core.TreeNode { id: i + 1u64, path: "/fixture/${i}", name: "${i}", allocated_bytes: sizes[i], logical_bytes: sizes[i] * 2u64, item_count: 1u64, ..bloodspace.core.TreeNode {} })
+    }
+    out
+}
+
+priv const MAP: bloodspace.gui.Rect = bloodspace.gui.Rect { x: 10.0, y: 20.0, w: 800.0, h: 420.0 }
+
+priv fn check_map(tiles: [bloodspace.gui.TreemapTile], total: u64) {
+    let area: f64 = 0.0
+    let bytes: u64 = 0u64
+    let whole = MAP.area().to_f64()
+    for i in 0u64..tiles.len() {
+        let a = tiles[i].rect
+        area += a.area().to_f64()
+        bytes += tiles[i].bytes
+        // Each tile's area is its share of the bytes.
+        let want = tiles[i].bytes.to_f64() / total.to_f64() * whole
+        assert (a.area().to_f64() - want).abs() < 2.0
+        assert a.x >= MAP.x - 0.05 && a.y >= MAP.y - 0.05
+        assert a.x + a.w <= MAP.x + MAP.w + 0.05 && a.y + a.h <= MAP.y + MAP.h + 0.05
+        for j in (i + 1u64)..tiles.len() {
+            let b = tiles[j].rect
+            let ox = std.num.min<f32>(a.x + a.w, b.x + b.w) - std.num.max<f32>(a.x, b.x)
+            let oy = std.num.min<f32>(a.y + a.h, b.y + b.h) - std.num.max<f32>(a.y, b.y)
+            assert !(ox > 0.05 && oy > 0.05)
+        }
+    }
+    assert (area - whole).abs() < 4.0
+    assert bytes == total
+}
+
+test "gui treemap: area is conserved and tiles never overlap" (seed: u64) {
+    let x = seed * 7919u64 + 12345u64
+    let sizes: Vec<u64> = []
+    let total: u64 = 0u64
+    for i in 0u64..(3u64 + seed * 9u64) {
+        x = (x * 1103515245u64 + 12345u64) % 2147483648u64
+        let b = x % 5_000_000u64 + (if i % 5u64 == 0u64 { 40_000_000u64 } else { 1u64 })
+        sizes.push(b)
+        total += b
+    }
+    check_map(bloodspace.gui.compute_treemap(nodes_of(sizes), MAP, true, 40u64), total)
+}
+
+test "gui treemap: small items gather into Other and nothing is lost" {
+    let sizes: Vec<u64> = [900_000u64, 500_000u64]
+    for _ in 0u64..60u64 { sizes.push(1_000u64) }
+    let tiles = bloodspace.gui.compute_treemap(nodes_of(sizes), MAP, true, 40u64)
+    assert tiles.len() == 3u64
+    let last = tiles[2u64]
+    assert last.is_other && last.node_id == bloodspace.gui.OTHER_NODE_ID
+    assert last.bytes == 60_000u64 && last.node_count == 60u64
+    check_map(tiles, 1_460_000u64)
+    // Past the tile limit the tail is gathered too.
+    let even: Vec<u64> = []
+    for _ in 0u64..60u64 { even.push(1_000_000u64) }
+    let capped = bloodspace.gui.compute_treemap(nodes_of(even), MAP, true, 12u64)
+    assert capped.len() <= 12u64
+    check_map(capped, 60_000_000u64)
+}
+
+test "gui treemap: edge cases stay clean" {
+    assert bloodspace.gui.compute_treemap([], MAP, true, 40u64).is_empty()
+    assert bloodspace.gui.compute_treemap(nodes_of([0u64, 0u64]), MAP, true, 40u64).is_empty()
+    assert bloodspace.gui.compute_treemap(nodes_of([5u64]), bloodspace.gui.Rect {}, true, 40u64).is_empty()
+    let one = bloodspace.gui.compute_treemap(nodes_of([5u64]), MAP, true, 40u64)
+    assert one.len() == 1u64 && !one[0u64].is_other
+    check_map(one, 5u64)
+    check_map(bloodspace.gui.compute_treemap(nodes_of([7u64, 3u64]), MAP, false, 40u64), 20u64)
+    let huge = bloodspace.gui.compute_treemap(nodes_of([9_000_000_000_000_000_000u64, 9_000_000_000_000_000_000u64]), MAP, true, 40u64)
+    assert huge.len() == 2u64
+    for t in huge { assert std.f32.is_finite(t.rect.w) && std.f32.is_finite(t.rect.h) }
+}
+
+test "gui treemap: a folder keeps its color when sizes and order change" {
+    let a = bloodspace.gui.compute_treemap(nodes_of([90u64, 60u64, 30u64]), MAP, true, 40u64)
+    let b = bloodspace.gui.compute_treemap(nodes_of([10u64, 60u64, 300u64]), MAP, true, 40u64)
+    for t in a {
+        for u in b { if t.path == u.path { assert t.color_slot == u.color_slot } }
+        assert t.color_slot.to_u64() < bloodspace.gui.CATEGORY_COUNT
+    }
+}
+
+test "gui treemap: click zooms in, breadcrumbs and Escape zoom back out" {
+    let r = open(demo_on(.Explorer), 1440.0, 900.0)
+    // The first click selects, so looking at an item never moves the map.
+    assert click(mut r, "Projects")
+    assert r.s.selected_node_id == .Some(10u64)
+    assert r.s.treemap_zoom_stack.is_empty() && !r.s.inspector_open
+    assert click(mut r, "Projects")
+    assert r.s.treemap_zoom_stack.len() == 1u64
+    assert r.s.zoom_progress < 1.0
+    settle(mut r)
+    assert r.s.zoom_progress == 1.0
+    assert shows(r, "storefront")
+    assert r.s.level.len() == 5u64
+    press(mut r, .Escape)
+    settle(mut r)
+    assert r.s.treemap_zoom_stack.is_empty()
+    assert r.s.level.len() == 15u64
+}
+
+test "gui treemap: Other opens a list of what it holds" {
+    let r = open(demo_on(.Explorer), 1920.0, 1200.0)
+    say(mut r, .SelectOther)
+    assert r.s.inspector_open
+    assert shows_part(r, bloodspace.i18n.t(.En, .OtherBucket))
+    assert shows(r, bloodspace.gui.g(.En, .OtherExplain))
+}
+
+// Keyboard.
+
+test "gui keyboard: 1 to 6 switch screens" {
+    let r = open(demo(), 1440.0, 900.0)
+    let one: u32 = '1'
+    for i in 0u64..6u64 {
+        letter(mut r, one + 5u32 - i.to_u32())
+        assert r.s.screen == SCREENS[5u64 - i]
+    }
+}
+
+test "gui keyboard: a focused field keeps its digits" {
+    let r = open(bloodspace.gui.GuiState.from_data(bloodspace.gui.UiData {}, .Empty), 1440.0, 900.0)
+    let field = ui.key("app").child("frame").child("main").child("body").child("work").child("overview").child("column").child("empty").child("pick").child("path")
+    send(mut r, .Focus { id: field })
+    assert r.w.focused() == field
+    letter(mut r, '3')
+    assert r.s.screen is .Overview
+    assert r.s.scan_path_draft.contains("3")
+}
+
+test "gui keyboard: arrows select, Enter opens, i toggles details, Escape closes" {
+    let r = open(demo_on(.Explorer), 1440.0, 900.0)
+    press(mut r, .Down)
+    press(mut r, .Down)
+    let at = r.s.focused_row
+    let id = r.s.level[r.s.row_order[at]].id
+    assert r.s.selected_node_id == .Some(id)
+    let row = bloodspace.gui.explorer_row_id(bloodspace.gui.explorer_list_id(), at)
+    assert r.w.focused() == row
+    press(mut r, .Up)
+    assert r.s.focused_row + 1u64 == at
+    letter(mut r, 'i')
+    assert r.s.inspector_open
+    press(mut r, .Escape)
+    assert !r.s.inspector_open
+    let target = r.s.level[r.s.row_order[r.s.focused_row]].id
+    press(mut r, .Enter)
+    assert r.s.treemap_zoom_stack.len() == 1u64
+    assert r.s.treemap_zoom_stack[0u64].node_id == target
+}
+
+test "gui keyboard: Tab reaches a control and Enter presses it" {
+    let r = open(demo(), 1440.0, 900.0)
+    // The first stop is the navigation; the second is Explorer.
+    press(mut r, .Tab)
+    press(mut r, .Tab)
+    press(mut r, .Enter)
+    assert r.s.screen is .Explorer
+}
+
+test "gui inspector: the compact sheet blocks what is behind it and closes" {
+    let r = open(demo_on(.Explorer), 1024.0, 700.0)
+    say(mut r, .Inspect { node_id: 10u64 })
+    settle(mut r)
+    assert shows(r, "/home/demo/Projects")
+    // A press on the dimmed area closes the sheet and reaches nothing underneath.
+    send(mut r, .Down { x: 200.0, y: 300.0 })
+    send(mut r, .Up { x: 200.0, y: 300.0 })
+    assert !r.s.inspector_open
+    assert r.s.treemap_zoom_stack.is_empty()
+    say(mut r, .ToggleInspector)
+    press(mut r, .Escape)
+    assert !r.s.inspector_open
+}
+
+test "gui inspector: long paths are complete and copying asks the host" {
+    let d = bloodspace.gui.sample_demo_data()
+    let long = "/home/demo/Projects/a-directory-with-a-rather-long-name/another-directory-with-a-long-name/and-one-more-level/final file (copy).bin"
+    for n in mut d.nodes { if n.id == 18u64 { n.path = long.clone() } }
+    let s = bloodspace.gui.GuiState.from_data(move d, .Ready)
+    bloodspace.gui.reduce(mut s, .Navigate { screen: .Explorer })
+    bloodspace.gui.reduce(mut s, .Inspect { node_id: 18u64 })
+    assert lint_everywhere(s, "long path") == 0u64
+    let r = open(move s, 1440.0, 900.0)
+    assert shows(r, long)
+    assert click(mut r, bloodspace.i18n.t(.En, .ActionCopyPath))
+    let .CopyPath { path } = r.s.action_requests[0u64] else { assert false; return }
+    assert path == long
+}
+
+// Motion.
+
+test "gui motion: reduced motion makes the zoom instant" {
+    let s = demo_on(.Explorer)
+    s.reduced_motion = true
+    let r = open(move s, 1440.0, 900.0)
+    r.w.prefer(.Reduced)
+    assert click(mut r, "Projects")
+    assert click(mut r, "Projects")
+    assert r.s.zoom_progress == 1.0
+    assert !r.s.motion_tick_armed
+}
+
+test "gui motion: zoom never overshoots and can be interrupted" {
+    let s = demo_on(.Explorer)
+    bloodspace.gui.reduce(mut s, .ZoomInto { node_id: 10u64, from: bloodspace.gui.Rect { x: 0.0, y: 0.0, w: 0.3, h: 1.0 } })
+    let last: f32 = 0.0
+    for _ in 0u64..8u64 {
+        let _ = bloodspace.gui.step_motion(mut s, 0.016)
+        assert s.zoom_progress >= last && s.zoom_progress <= 1.0
+        last = s.zoom_progress
+    }
+    bloodspace.gui.reduce(mut s, .ZoomOut)
+    assert s.treemap_zoom_stack.is_empty()
+    let steps: u64 = 0u64
+    while bloodspace.gui.step_motion(mut s, 0.016) && steps < 400u64 { steps += 1u64 }
+    assert steps < 120u64
+    assert s.zoom_progress == 1.0
+}
+
+test "gui motion: an idle window asks for no frames and no timers" {
+    for screen in SCREENS {
+        let r = open(demo_on(screen), 1440.0, 900.0)
+        assert !r.w.wants_frame()
+        assert r.w.next_deadline_ns() is .None
+    }
+    // A running scan animates only when the engine reports progress.
+    let s = demo()
+    s.load_state = .Scanning { progress_entries: 9u64, progress_bytes: 9u64, current_path: "/home/demo" }
+    let q = open(move s, 1440.0, 900.0)
+    assert !q.w.wants_frame()
+    assert q.w.next_deadline_ns() is .None
+}
+
+// Localization and settings.
+
+test "gui i18n: Spanish reaches navigation, headings and actions" {
+    let r = open(demo_on(.Settings), 1440.0, 900.0)
+    assert shows(r, bloodspace.i18n.t(.En, .NavCleanup))
+    assert click(mut r, "Español")
+    assert r.s.locale is .Es
+    assert shows(r, bloodspace.i18n.t(.Es, .NavCleanup))
+    assert shows(r, bloodspace.gui.g(.Es, .Appearance))
+    assert !shows(r, bloodspace.gui.g(.En, .Appearance))
+    assert r.s.config_dirty
+}
+
+test "gui settings: appearance controls act at once and saving asks the host" {
+    let r = open(demo_on(.Settings), 1440.0, 900.0)
+    assert click(mut r, bloodspace.gui.g(.En, .ThemeLight))
+    assert r.s.theme_mode is .Light
+    assert click(mut r, "${bloodspace.gui.g(.En, .UnitDecimal)}, 549 GB")
+    assert r.s.unit_base is .Decimal
+    assert click(mut r, bloodspace.gui.g(.En, .ReducedMotion))
+    assert r.s.reduced_motion
+    assert !shows(r, bloodspace.gui.g(.En, .Rules))
+    assert click(mut r, bloodspace.gui.g(.En, .SaveChanges))
+    assert r.s.action_requests.len() == 1u64
+    assert r.s.action_requests[0u64] is .SaveConfig { .. }
+}
+
+test "gui settings: rules show scope, risk, source and a read-only match count" {
+    let s = demo_on(.Settings)
+    bloodspace.gui.reduce(mut s, .ToggleExpert)
+    let r = open(move s, 1440.0, 2800.0)
+    assert shows(r, bloodspace.gui.g(.En, .Rules))
+    assert shows_part(r, bloodspace.gui.g(.En, .RuleBuiltIn))
+    assert shows_part(r, bloodspace.gui.matches_text(.En, "2", "28 GiB"))
+    assert shows(r, bloodspace.gui.g(.En, .IndexLimits))
+    assert r.s.action_requests.is_empty()
+}
+
+// Scale and resize.
+
+priv fn large(n: u64) -> bloodspace.gui.GuiState {
+    let d = bloodspace.gui.sample_demo_data()
+    d.nodes.clear()
+    for i in 0u64..n {
+        d.nodes.push(bloodspace.core.TreeNode { id: i + 2u64, parent_id: .Some(1u64), path: "/home/demo/item-${i}", name: "item-${i}", allocated_bytes: (n - i) * 1_048_576u64, logical_bytes: (n - i) * 1_000_000u64, item_count: i, mtime_ns: bloodspace.gui.DEMO_NOW_NS, ..bloodspace.core.TreeNode {} })
+    }
+    let s = bloodspace.gui.GuiState.from_data(move d, .Ready)
+    bloodspace.gui.reduce(mut s, .Navigate { screen: .Explorer })
+    s
+}
+
+test "gui scale: 1,200 rows declare only what is visible" {
+    let r = open(large(1200u64), 1440.0, 900.0)
+    assert r.s.row_order.len() == 1200u64
+    assert r.w.node_count() < 700u64
+    assert findings(r, "1200 rows") == 0u64
+    assert shows(r, "item-0") && !shows(r, "item-600")
+    let list = bloodspace.gui.explorer_list_id()
+    let .Some(q) = r.w.rect_of(list) else { assert false; return }
+    send(mut r, .Wheel { x: q.x + 60.0, y: q.y + 60.0, dy: 600.0 * bloodspace.gui.ROW_H })
+    settle(mut r)
+    assert shows(r, "item-600") && !shows(r, "item-0")
+    assert r.w.node_count() < 700u64
+    send(mut r, .Wheel { x: q.x + 60.0, y: q.y + 60.0, dy: 100000.0 })
+    settle(mut r)
+    assert shows(r, "item-1199")
+    // Keyboard moves keep the selected row on screen.
+    press(mut r, .Down)
+    let at = r.s.focused_row
+    assert r.w.rect_of(bloodspace.gui.explorer_row_id(list, at)) is .Some(_)
+}
+
+test "gui scale: search and sort act on every row" {
+    let s = large(1200u64)
+    bloodspace.gui.reduce(mut s, .SetSearch { text: "ITEM-119" })
+    assert s.row_order.len() == 11u64
+    bloodspace.gui.reduce(mut s, .ClearSearch)
+    bloodspace.gui.reduce(mut s, .SetSort { col: .Size })
+    assert s.sort_dir is .Asc
+    assert s.level[s.row_order[0u64]].name == "item-1199"
+}
+
+test "gui resize: crossing a breakpoint rebuilds the layout" {
+    let r = open(demo_on(.Explorer), 1440.0, 900.0)
+    let rail = ui.key("app").child("frame").child("rail")
+    let bar = ui.key("app").child("frame").child("topbar")
+    assert r.w.rect_of(rail) is .Some(_) && r.w.rect_of(bar) is .None
+    send(mut r, .Resize { width: 1024.0, height: 700.0 })
+    settle(mut r)
+    assert r.w.rect_of(rail) is .None && r.w.rect_of(bar) is .Some(_)
+    assert findings(r, "after resize") == 0u64
+    send(mut r, .Resize { width: 1920.0, height: 1200.0 })
+    settle(mut r)
+    assert r.w.rect_of(rail) is .Some(_)
+    assert findings(r, "after growing") == 0u64
+}
+
+test "gui helpers: related paths compare whole components" {
+    assert bloodspace.gui.path_related("/a/b", "/a/b/c")
+    assert bloodspace.gui.path_related("/a/b/c", "/a/b")
+    assert !bloodspace.gui.path_related("/a/b", "/a/bc")
+}
