@@ -635,6 +635,23 @@ priv fn inside_generated(path: str) -> bool {
     parts.contains("node_modules") || parts.contains("target") || parts.contains(".next") || parts.contains(".blood")
 }
 
+/// True when a directory between home and `path` is hidden.
+priv fn inside_hidden_home_dir(path: str, home: str) -> bool {
+    if home.is_empty() || !path_is_within(path, home) || path == home {
+        return false
+    }
+    let rel = parent_dir(path)
+    if rel == home || !path_is_within(rel, home) {
+        return false
+    }
+    for part in rel[home.len() + 1u64..rel.len()].clone().split("/") {
+        if part.starts_with(".") {
+            return true
+        }
+    }
+    false
+}
+
 priv fn detect_node(
     inv: Inventory,
     entries: [bloodspace.core.InventoryEntry],
@@ -1067,6 +1084,12 @@ priv fn detect_duplicates(
             let matches = entries[idx].kind is .File && entries[idx].dev == m.dev && entries[idx].ino == m.ino && entries[idx].logical_bytes == m.logical_bytes && entries[idx].mtime_ns == m.mtime_ns
             if !matches || entry_incomplete(entries[idx]) {
                 block(mut c, "stale_evidence", "file changed between indexing and duplicate verification")
+            }
+            if inside_generated(path) {
+                block(mut c, "part_of_installed_tree", "file belongs to installed dependencies or generated output")
+            }
+            if inside_hidden_home_dir(path, home) {
+                block(mut c, "application_managed", "file is inside a hidden application directory")
             }
             if m.nlink > 1u64 || m.is_hardlink_group || entries[idx].nlink > 1u64 {
                 block(mut c, "hard_linked", "removing one name of a hard-linked file frees nothing and is ambiguous")
