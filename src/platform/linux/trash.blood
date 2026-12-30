@@ -1,0 +1,230 @@
+namespace bloodspace.platform.linux
+
+pub struct TrashOutcome {
+    pub trash_file_path: str,
+    pub trash_info_path: str,
+    pub same_volume: bool,
+}
+
+pub fn percent_encode_trash_path(raw: [u8]) -> str {
+    let encoded = ""
+    std.enc.push_percent_bytes(mut encoded, raw, .Path)
+    encoded
+}
+
+/// Empty on malformed escapes. An empty path is never a valid restore target.
+pub fn percent_decode_trash_path(encoded: str) -> Vec<u8> {
+    std.enc.percent_decode_bytes(encoded) ?? []
+}
+
+pub fn format_trashinfo(original_path: [u8], deletion_utc: str) -> str {
+    let encoded = percent_encode_trash_path(original_path)
+    "[Trash Info]\nPath=${encoded}\nDeletionDate=${deletion_utc}\n"
+}
+
+pub fn parse_trashinfo(content: str) -> (Vec<u8>, str) fails { bloodspace.core.AppError } {
+    let invalid = bloodspace.core.AppError.Blocked { message: "Invalid Trash metadata" }
+    if content.len() > 16384 { fail invalid }
+    let lines = content.lines()
+    if lines.is_empty() || lines[0] != "[Trash Info]" { fail invalid }
+    let path: Vec<u8> = []
+    let date = ""
+    for line in lines {
+        if line.starts_with("Path=") {
+            if !path.is_empty() { fail invalid }
+            path = percent_decode_trash_path(line[5..line.len()])
+            if path.is_empty() || path[0] != 47 || path.contains(0) { fail invalid }
+        } else if line.starts_with("DeletionDate=") {
+            if !date.is_empty() { fail invalid }
+            date = line[13..line.len()].clone()
+            if date.len() != 19 || (try std.time.parse_rfc3339("${date}Z")).is_err() { fail invalid }
+        }
+    }
+    if path.is_empty() || date.is_empty() { fail invalid }
+    (path, date)
+}
+
+priv const NO_LINKS: u64 = RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS
+priv const LOCAL_ONLY: u64 = RESOLVE_BENEATH | NO_LINKS | RESOLVE_NO_XDEV
+
+priv fn check_absolute(path: str) fails { bloodspace.core.AppError } {
+    if !path.starts_with("/") || path == "/" || path.contains("\0") || path.len() >= 4096 || path != std.path.normalize(path) {
+        fail .Blocked { message: "Expected a normalized absolute path" }
+    }
+}
+
+priv fn open_directory(fd: i32, path: str, resolve: u64) -> std.os.DirFd needs { LinuxSys, std.os.Libc } fails { bloodspace.core.AppError } {
+    let raw = LinuxSys.openat2(fd, path, O_DIRECTORY_U64, resolve) ?? fail .Blocked { message: "Cannot securely open directory" }
+    std.os.DirFd.from_raw(raw)
+}
+
+priv fn check_private(dir: std.os.DirFd) needs { LinuxSys } fails { bloodspace.core.AppError } {
+    let st = fstat_full_info(dir.raw_fd()) ?? fail .Blocked { message: "Cannot inspect Trash directory" }
+    if st.uid != LinuxSys.geteuid().to_u64() || (st.mode & 0o7777) != 0o700 {
+        fail .Blocked { message: "Trash directory must be private and owned by this user" }
+    }
+}
+
+priv fn make_child(parent: std.os.DirFd, name: str) needs { std.os.Libc } fails { bloodspace.core.AppError } {
+    parent.mkdir_at_bytes(name, 0o700) catch {
+        std.os.Errno { code } if code == std.os.EEXIST => {},
+        _ => fail .Blocked { message: "Cannot create Trash directory" },
+    }
+}
+
+priv fn trash_base(path: str, create: bool) -> std.os.DirFd needs { LinuxSys, std.os.Libc } fails { bloodspace.core.AppError } {
+    check_absolute(path)?
+    let dir = open_directory(std.os.AT_FDCWD, "/", NO_LINKS)?
+    errdefer std.os.DirFd.close_quiet(move dir)
+    for part in path.split("/") {
+        if part.is_empty() { continue }
+        if create { make_child(dir, part)? }
+        let next = open_directory(dir.raw_fd(), part, RESOLVE_BENEATH | NO_LINKS)?
+        std.os.DirFd.close_quiet(move dir)
+        dir = move next
+    }
+    check_private(dir)?
+    dir
+}
+
+priv fn trash_child(base: std.os.DirFd, name: str, create: bool) -> std.os.DirFd needs { LinuxSys, std.os.Libc } fails { bloodspace.core.AppError } {
+    if create { make_child(base, name)? }
+    let dir = open_directory(base.raw_fd(), name, LOCAL_ONLY)?
+    errdefer std.os.DirFd.close_quiet(move dir)
+    check_private(dir)?
+    dir
+}
+
+priv fn verify_regular(fd: i32) -> RawStatInfo needs { LinuxSys } fails { bloodspace.core.AppError } {
+    let st = fstat_full_info(fd) ?? fail .Blocked { message: "Cannot verify Trash item" }
+    let magic: u64 = 0
+    let _ = LinuxSys.fstatfs_magic(fd, mut magic) ?? fail .Blocked { message: "Cannot verify filesystem" }
+    if is_pseudo_fs_magic(magic) || (st.mode & 0xf000) != 0x8000 || st.nlink != 1 || st.uid != LinuxSys.geteuid().to_u64() {
+        fail .Blocked { message: "Expected a singly linked regular file owned by this user on a supported volume" }
+    }
+    st
+}
+
+priv fn unchanged(dir: std.os.DirFd, name: str, st: RawStatInfo) -> bool needs { LinuxSys } {
+    let current = fstatat_full_info(dir.raw_fd(), name, true) ?? return false
+    current == st
+}
+
+priv fn remove_info(dir: std.os.DirFd, name: str, fd: std.os.Fd) needs { LinuxSys } fails { bloodspace.core.AppError } {
+    let st = fstat_full_info(fd.borrow().raw_fd()) ?? fail .Io { message: "Cannot inspect metadata" }
+    if !unchanged(dir, name, st) { fail .Blocked { message: "Trash metadata changed" } }
+    let _ = LinuxSys.unlinkat(dir.raw_fd(), name, 0) ?? fail .Io { message: "Cannot remove Trash metadata" }
+}
+
+priv fn rename_item(from: std.os.DirFd, old: str, to: std.os.DirFd, name: str, st: RawStatInfo) needs { LinuxSys } fails { bloodspace.core.AppError } {
+    if !unchanged(from, old, st) { fail .Blocked { message: "Trash item changed" } }
+    let _ = LinuxSys.renameat2_noreplace(from.raw_fd(), old, to.raw_fd(), name) catch {
+        std.os.Errno { code } if code == std.os.EXDEV => fail .Blocked { message: "Cross-device Trash is unsupported" },
+        std.os.Errno { code } if code == std.os.EEXIST => fail .Blocked { message: "Destination already exists" },
+        _ => fail .Blocked { message: "No-replace rename failed" },
+    }
+}
+
+/// Low-level adapter for an already authorized item. A rename cannot atomically
+/// compare inode identity. The executor must exclude competing writers.
+pub fn move_to_trash(target_path: str, target_raw: [u8], root_dir: str, trash_base_dir: str, now_ns: i64) -> TrashOutcome
+    needs { std.sys.Fs, std.os.Libc, LinuxSys } fails { bloodspace.core.AppError } {
+    ensure_not_root()?
+    check_absolute(target_path)?
+    check_absolute(root_dir)?
+    check_absolute(trash_base_dir)?
+    if !std.bytes.eq(target_raw, target_path) || !target_path.starts_with("${root_dir}/") || target_path.starts_with("${trash_base_dir}/") {
+        fail .Blocked { message: "Trash item does not match the selected scope" }
+    }
+    let root = open_directory(std.os.AT_FDCWD, root_dir, NO_LINKS)?
+    defer std.os.DirFd.close_quiet(move root)
+    let rel = target_path[root_dir.len() + 1..target_path.len()]
+    let parent = std.path.parent(rel) ?? ""
+    let dir = open_directory(root.raw_fd(), if parent == "" { "." } else { parent }, LOCAL_ONLY)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let leaf = std.path.file_name(rel) ?? fail .Blocked { message: "Missing filename" }
+    let fd = LinuxSys.openat2(dir.raw_fd(), leaf, O_PATH_U64, LOCAL_ONLY) ?? fail .Blocked { message: "Cannot pin Trash item" }
+    defer LinuxSys.close_fd(fd)
+    let source = verify_regular(fd)?
+    let base = trash_base(trash_base_dir, true)?
+    defer std.os.DirFd.close_quiet(move base)
+    let files = trash_child(base, "files", true)?
+    defer std.os.DirFd.close_quiet(move files)
+    let info = trash_child(base, "info", true)?
+    defer std.os.DirFd.close_quiet(move info)
+    let dest = fstat_full_info(files.raw_fd()) ?? fail .Io { message: "Cannot stat Trash" }
+    if source.dev != dest.dev { fail .Blocked { message: "Cross-device Trash is unsupported" } }
+
+    let utc = std.time.format_rfc3339(std.time.Timestamp { ns: now_ns })
+    let content = format_trashinfo(target_raw, utc[0..19])
+    let (pid, nonce) = std.sys.Fs.temp_seed(leaf)
+    let temp = ".bloodspace-${pid}-${nonce}.tmp"
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC | std.os.o_nofollow()
+    let meta = info.open_at_bytes(temp, flags, 0o600) ?? fail .Io { message: "Cannot create Trash metadata" }
+    defer std.os.close_quiet(move meta)
+    let published = temp.clone()
+    errdefer { remove_info(info, published, meta) ?? () }
+    std.sys.Fs.write_all(meta, content) ?? fail .Io { message: "Cannot write Trash metadata" }
+    let _ = LinuxSys.fsync_fd(meta.borrow().raw_fd()) ?? fail .Io { message: "Cannot sync Trash metadata" }
+    let stem = leaf[0..leaf.floor_char_boundary(std.num.min(leaf.len(), 230u64))]
+    for attempt in 0u64..1024u64 {
+        let name = if attempt == 0 { stem.clone() } else { "${stem}.${attempt}" }
+        let record = "${name}.trashinfo"
+        if (try fstatat_full_info(files.raw_fd(), name, true)).is_ok() { continue }
+        let _ = LinuxSys.renameat2_noreplace(info.raw_fd(), temp, info.raw_fd(), record) catch {
+            std.os.Errno { code } if code == std.os.EEXIST => continue,
+            _ => fail .Blocked { message: "Cannot publish Trash metadata" },
+        }
+        published = record.clone()
+        info.sync() ?? fail .Io { message: "Cannot sync Trash directory" }
+        rename_item(dir, leaf, files, name, source)?
+        return TrashOutcome {
+            trash_file_path: "${trash_base_dir}/files/${name}",
+            trash_info_path: "${trash_base_dir}/info/${record}",
+            same_volume: true,
+        }
+    }
+    fail .Blocked { message: "Trash name collision limit reached" }
+}
+
+pub fn restore_from_trash(trash_file_path: str, trash_info_path: str, expected_dest_path: str)
+    needs { std.sys.Fs, std.os.Libc, LinuxSys } fails { bloodspace.core.AppError } {
+    ensure_not_root()?
+    check_absolute(trash_file_path)?
+    check_absolute(trash_info_path)?
+    check_absolute(expected_dest_path)?
+    let invalid = bloodspace.core.AppError.Blocked { message: "Mismatched Trash paths" }
+    let name = std.path.file_name(trash_file_path) ?? fail invalid
+    let files_path = std.path.parent(trash_file_path) ?? fail invalid
+    let base_path = std.path.parent(files_path) ?? fail invalid
+    let record = "${name}.trashinfo"
+    if files_path != "${base_path}/files" || trash_info_path != "${base_path}/info/${record}" || expected_dest_path.starts_with("${base_path}/") {
+        fail invalid
+    }
+    let base = trash_base(base_path, false)?
+    defer std.os.DirFd.close_quiet(move base)
+    let files = trash_child(base, "files", false)?
+    defer std.os.DirFd.close_quiet(move files)
+    let info = trash_child(base, "info", false)?
+    defer std.os.DirFd.close_quiet(move info)
+    let fd = LinuxSys.openat2(files.raw_fd(), name, O_PATH_U64, LOCAL_ONLY) ?? fail .Blocked { message: "Cannot pin trashed file" }
+    defer LinuxSys.close_fd(fd)
+    let source = verify_regular(fd)?
+    let raw = LinuxSys.openat2(info.raw_fd(), record, O_NONBLOCK_U64 | O_NOFOLLOW_U64, LOCAL_ONLY) ?? fail .Blocked { message: "Cannot open Trash metadata" }
+    let meta = std.os.from_raw(raw)
+    defer std.os.close_quiet(move meta)
+    let before = verify_regular(raw)?
+    let data = std.sys.Fs.read_regular_bounded_fd(meta, 16384) ?? fail invalid
+    let text = data.to_str() ?? fail invalid
+    let (path, _) = parse_trashinfo(text)?
+    if !std.bytes.eq(path, expected_dest_path) || !unchanged(info, record, before) { fail invalid }
+    let parent = std.path.parent(expected_dest_path) ?? fail invalid
+    let leaf = std.path.file_name(expected_dest_path) ?? fail invalid
+    let dest = open_directory(std.os.AT_FDCWD, parent, NO_LINKS)?
+    defer std.os.DirFd.close_quiet(move dest)
+    rename_item(files, name, dest, leaf, source)?
+    // A failure after rename requires reconciliation, never replay the move.
+    dest.sync() ?? fail .Io { message: "Restored file, failed to sync destination" }
+    files.sync() ?? fail .Io { message: "Restored file, failed to sync Trash" }
+    remove_info(info, record, meta)?
+}
