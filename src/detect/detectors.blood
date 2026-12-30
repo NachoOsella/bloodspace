@@ -1,0 +1,1320 @@
+namespace bloodspace.detect
+
+priv const NS_PER_DAY: i64 = 86400000000000i64
+priv const PROBE_TIMEOUT_NS: u64 = 15000000000u64
+priv const PROBE_OUTPUT_LIMIT: u64 = 1048576u64
+
+/// Stable prefix of a duplicate candidate's reason. The keeper path is the
+/// final field so the executor can recover it exactly and re-verify it.
+pub const DUPLICATE_REASON_PREFIX: str = "Byte-identical copy of the retained keeper file: "
+
+pub fn duplicate_reason(keeper_path: str) -> str {
+    "${DUPLICATE_REASON_PREFIX}${keeper_path}"
+}
+
+pub fn duplicate_keeper_path(reason: str) -> Option<str> {
+    if !reason.starts_with(DUPLICATE_REASON_PREFIX) || reason.len() == DUPLICATE_REASON_PREFIX.len() {
+        return .None
+    }
+    .Some(reason[DUPLICATE_REASON_PREFIX.len()..reason.len()].clone())
+}
+
+/// Detector identifiers the engine can evaluate. Anything else fails closed.
+pub fn known_detectors() -> Vec<str> {
+    [
+        "large_old_files", "node_dependencies", "build_artifacts", "pacman_cache",
+        "docker_storage", "browser_app_caches", "logs_coredumps", "duplicates",
+        "ai_model_caches",
+    ]
+}
+
+pub fn is_known_detector(name: str) -> bool {
+    known_detectors().contains(name)
+}
+
+priv fn detector_notes(name: str) -> (str, str, str) {
+    if name == "large_old_files" {
+        ("regular files over the size and age thresholds", "informational only; never proposed for removal", "age is not proof that a file is unused")
+    } else if name == "node_dependencies" {
+        ("node_modules, .next and dist beside a package.json", "review; high risk without a lockfile; blocked for dirty, tracked or active projects", "generated output may be customized; reinstall needs network access")
+    } else if name == "build_artifacts" {
+        ("Cargo target, Gradle .gradle/build, Maven target, CMake build and Blood .blood beside their manifest", "review; blocked for dirty, tracked or active projects", "rebuilds cost time and may redownload dependencies")
+    } else if name == "pacman_cache" {
+        ("read-only paccache -dk3 preview", "informational; no elevated or mutating command is run", "sizes are paccache estimates")
+    } else if name == "docker_storage" {
+        ("read-only docker system df", "informational or high risk; never prunes", "Docker estimates do not equal physical savings")
+    } else if name == "browser_app_caches" {
+        ("Cache, Code Cache, GPUCache, cache2/entries and ShaderCache of recognized apps", "review; blocked while the app appears to be running", "profiles, cookies, sessions and storage databases are refused; running-state detection is heuristic")
+    } else if name == "logs_coredumps" {
+        ("log and core dump files", "informational only", "logs and dumps may be needed for diagnosis or audit")
+    } else if name == "duplicates" {
+        ("non-keeper members of byte-verified duplicate groups", "review; the keeper is never a candidate and is re-verified before removal", "identical content may still serve different purposes at different paths")
+    } else if name == "ai_model_caches" {
+        ("Hugging Face, Ollama and LM Studio model stores", "informational only", "redownloading models is costly")
+    } else {
+        ("unknown", "blocked", "unknown detectors are never evaluated")
+    }
+}
+
+/// Human-readable provenance, scope, risk and limitations for one rule.
+pub fn explain_rule(rule: bloodspace.config.RuleConfig) -> str {
+    let (scope, risk, limits) = detector_notes(rule.detector)
+    let source = rule.source.code()
+    let action = rule.action.code()
+    let state = if rule.enabled { "enabled" } else { "disabled" }
+    let known = if is_known_detector(rule.detector) { "known" } else { "UNKNOWN (fails closed)" }
+    let roots = if rule.roots.is_empty() { "all scanned roots" } else { std.text.join(rule.roots, ", ") }
+    let excludes = if rule.exclude.is_empty() { "none" } else { std.text.join(rule.exclude, ", ") }
+    let out = std.bytes.Bytes.new()
+    out.push_str("rule: ${rule.id} (${state}, source ${source})\n")
+    out.push_str("detector: ${rule.detector} [${known}]\n")
+    out.push_str("description: ${rule.description}\n")
+    out.push_str("action: ${action} (a rule can restrict a detector, never widen its eligibility)\n")
+    out.push_str("roots: ${roots}\n")
+    out.push_str("exclude (path prefixes): ${excludes}\n")
+    out.push_str("minimum size: ${rule.min_size_bytes} bytes; inactivity: ${rule.project_inactive_days} days\n")
+    out.push_str("scope: ${scope}\n")
+    out.push_str("risk: ${risk}\n")
+    out.push_str("limitations: ${limits}\n")
+    out.to_str() ?? ""
+}
+
+/// Parse a tool-reported size such as `1.23 GiB`, `2.4GB` or `0B`.
+pub fn parse_tool_size(raw: str) -> Option<u64> {
+    let text = raw.trim()
+    let n = text.len()
+    let i: u64 = 0u64
+    let whole: u64 = 0u64
+    while i < n && text.byte(i) >= '0' && text.byte(i) <= '9' {
+        if whole > 100000000u64 {
+            return .None
+        }
+        whole = whole * 10u64 + (text.byte(i) - '0').to_u64()
+        i += 1u64
+    }
+    if i == 0u64 {
+        return .None
+    }
+    let frac: u64 = 0u64
+    let scale: u64 = 1u64
+    if i < n && text.byte(i) == '.' {
+        i += 1u64
+        while i < n && text.byte(i) >= '0' && text.byte(i) <= '9' {
+            if scale < 1000u64 {
+                frac = frac * 10u64 + (text.byte(i) - '0').to_u64()
+                scale = scale * 10u64
+            }
+            i += 1u64
+        }
+    }
+    let unit = std.text.ascii_lower_str(text[i..n].clone().trim())
+    let mult: u64 = if unit == "b" {
+        1u64
+    } else if unit == "kb" {
+        1000u64
+    } else if unit == "mb" {
+        1000000u64
+    } else if unit == "gb" {
+        1000000000u64
+    } else if unit == "tb" {
+        1000000000000u64
+    } else if unit == "kib" {
+        1024u64
+    } else if unit == "mib" {
+        1048576u64
+    } else if unit == "gib" {
+        1073741824u64
+    } else if unit == "tib" {
+        1099511627776u64
+    } else {
+        return .None
+    }
+    if whole > 18000000000000000000u64 / mult {
+        return .None
+    }
+    .Some(whole * mult + frac * mult / scale)
+}
+
+pub struct PacmanSummary {
+    pub candidates: u64 = 0u64,
+    pub bytes: u64 = 0u64,
+}
+
+/// Parse the summary line of `paccache -dk3`. Unrecognized output is `.None`.
+pub fn parse_paccache_summary(output: str) -> Option<PacmanSummary> {
+    for line in output.split("\n") {
+        if line.contains("no candidate packages found") {
+            return .Some(PacmanSummary {})
+        }
+        if !line.contains("finished dry run:") || !line.contains("saved:") {
+            continue
+        }
+        let after = line.split("finished dry run:")
+        let saved = line.split("saved:")
+        if after.len() < 2u64 || saved.len() < 2u64 {
+            continue
+        }
+        let words = after[1u64].trim().split(" ")
+        if words.is_empty() {
+            continue
+        }
+        let count: u64 = try {
+            std.num.parse_u64(words[0u64])?
+        } catch {
+            _ => return .None,
+        }
+        let size_text = saved[1u64].replace(")", "")
+        return match parse_tool_size(size_text) {
+            .Some(bytes) => .Some(PacmanSummary { candidates: count, bytes: bytes }),
+            .None => .None,
+        }
+    }
+    .None
+}
+
+pub struct DockerUsage {
+    pub kind: str = "",
+    pub size_bytes: u64 = 0u64,
+    pub reclaimable_bytes: u64 = 0u64,
+}
+
+priv fn parse_docker_line(line: str) -> Option<DockerUsage> {
+    let kinds: Vec<str> = ["Images", "Containers", "Local Volumes", "Build Cache"]
+    let cursor = std.json.Cursor.new(line)
+    let fields: Option<(str, str, str)> = try {
+        let kind = cursor.opt_str("Type")?
+        let size = cursor.opt_str("Size")?
+        let reclaimable = cursor.opt_str("Reclaimable")?
+        match (kind, size, reclaimable) {
+            (.Some(k), .Some(s), .Some(r)) => .Some((k.clone(), s.clone(), r.clone())),
+            _ => .None,
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some((kind, size, reclaimable)) = fields else { return .None }
+    if !kinds.contains(kind) {
+        return .None
+    }
+    let size_bytes = parse_tool_size(size)
+    let parts = reclaimable.split("(")
+    let reclaimable_bytes = parse_tool_size(parts[0u64])
+    match (size_bytes, reclaimable_bytes) {
+        (.Some(s), .Some(r)) => .Some(DockerUsage { kind: kind.clone(), size_bytes: s, reclaimable_bytes: r }),
+        _ => .None,
+    }
+}
+
+/// Parse `docker system df --format '{{json .}}'`: one object per line.
+/// Lines that do not match the expected shape are dropped.
+pub fn parse_docker_df(output: str) -> Vec<DockerUsage> {
+    let out: Vec<DockerUsage> = []
+    for line in output.split("\n") {
+        if line.trim().is_empty() {
+            continue
+        }
+        match parse_docker_line(line) {
+            .Some(u) => out.push(DockerUsage { kind: u.kind.clone(), size_bytes: u.size_bytes, reclaimable_bytes: u.reclaimable_bytes }),
+            .None => {},
+        }
+    }
+    out
+}
+
+/// Run one fixed, read-only tool probe without a shell and without inheriting
+/// the environment (so e.g. `DOCKER_HOST` cannot point at a remote daemon).
+priv fn run_probe(program: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    cmd.env = .Some(["LC_ALL=C", "PATH=/usr/bin:/bin"])
+    std.sys.timeout(mut cmd, PROBE_TIMEOUT_NS)
+    try {
+        let out = std.sys.run_bytes(cmd, PROBE_OUTPUT_LIMIT)?
+        let ok = match out.status {
+            .Code { code } => code == 0u8,
+            _ => false,
+        }
+        if !ok || out.truncated || out.timed_out || out.spawn.is_some() {
+            .None
+        } else {
+            .Some(std.text.from_utf8_lossy(out.stdout))
+        }
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv struct Row {
+    path: str,
+    idx: u64,
+}
+
+priv struct Inventory {
+    rows: Vec<Row>,
+    by_path: Map<str, u64>,
+}
+
+/// Operative path of an inventory entry: raw bytes when they are valid UTF-8,
+/// otherwise the escaped display form (which cleanup later refuses).
+priv fn entry_path(e: bloodspace.core.InventoryEntry) -> str {
+    if e.raw_path.is_empty() {
+        return e.display_path.clone()
+    }
+    std.text.from_utf8_slice(e.raw_path) ?? e.display_path.clone()
+}
+
+priv fn build_inventory(entries: [bloodspace.core.InventoryEntry]) -> Inventory {
+    let rows: Vec<Row> = []
+    let by_path: Map<str, u64> = Map.new()
+    for i in 0u64..entries.len() {
+        let raw = entry_path(entries[i])
+        match normalize_abs_path(raw) {
+            .Some(p) => {
+                rows.push(Row { path: p.clone(), idx: i })
+                by_path.insert(p.clone(), i)
+            },
+            .None => {},
+        }
+    }
+    rows.sort_by(|a: Row, b: Row| -> std.Ordering { a.path.cmp(b.path) })
+    Inventory { rows: rows, by_path: by_path }
+}
+
+/// Index of the first row whose path is not less than `key`.
+priv fn lower_bound(inv: Inventory, key: str) -> u64 {
+    let lo: u64 = 0u64
+    let hi = inv.rows.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if inv.rows[mid].path.cmp(key) is .Less {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv struct TreeSummary {
+    logical: u64 = 0u64,
+    allocated: u64 = 0u64,
+    hardlinked: u64 = 0u64,
+    incomplete: bool = false,
+    vcs: bool = false,
+    special: bool = false,
+    credential: bool = false,
+    newest_mtime: i64 = 0i64,
+}
+
+priv fn entry_incomplete(e: bloodspace.core.InventoryEntry) -> bool {
+    let complete = e.coverage is .Complete || e.coverage is .SkippedSymlink
+    !complete || e.error_message.is_some()
+}
+
+/// Sum regular files beneath `dir` and collect facts that make removal unsafe.
+/// `logical` must stay in step with the executor's live recomputation.
+priv fn summarize(
+    inv: Inventory,
+    entries: [bloodspace.core.InventoryEntry],
+    dir: str,
+    allow_packaged_keys: bool,
+) -> TreeSummary {
+    let out = TreeSummary {}
+    let prefix = "${dir}/"
+    let i = lower_bound(inv, prefix)
+    while i < inv.rows.len() && inv.rows[i].path.starts_with(prefix) {
+        let idx = inv.rows[i].idx
+        let name = base_name(inv.rows[i].path)
+        let lower = std.text.ascii_lower_str(name)
+        let kind = entries[idx].kind
+        if entry_incomplete(entries[idx]) {
+            out.incomplete = true
+        }
+        if is_vcs_name(name) {
+            out.vcs = true
+        }
+        if kind is .Special {
+            out.special = true
+        }
+        if kind is .Dir && (name == ".ssh" || name == ".gnupg" || name == ".aws" || name == ".kube" || name == ".password-store") {
+            out.credential = true
+        }
+        if !(kind is .Dir) && is_credential_file_name(lower) {
+            let packaged_key = lower.ends_with(".pem") || lower.ends_with(".key")
+            if !(allow_packaged_keys && packaged_key) {
+                out.credential = true
+            }
+        }
+        if kind is .File {
+            if entries[idx].mtime_ns > out.newest_mtime {
+                out.newest_mtime = entries[idx].mtime_ns
+            }
+            out.logical += entries[idx].logical_bytes
+            if entries[idx].nlink > 1u64 {
+                out.hardlinked += 1u64
+            } else {
+                out.allocated += entries[idx].allocated_bytes ?? 0u64
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Newest file modification in a project, ignoring the candidate itself,
+/// installed dependencies and VCS metadata.
+priv fn project_newest_mtime(
+    inv: Inventory,
+    entries: [bloodspace.core.InventoryEntry],
+    project: str,
+    candidate: str,
+) -> i64 {
+    let newest: i64 = 0i64
+    let prefix = "${project}/"
+    let i = lower_bound(inv, prefix)
+    while i < inv.rows.len() && inv.rows[i].path.starts_with(prefix) {
+        let idx = inv.rows[i].idx
+        if !(entries[idx].kind is .Dir) && !path_is_within(inv.rows[i].path, candidate) {
+            let rest = inv.rows[i].path[prefix.len()..inv.rows[i].path.len()].clone()
+            let parts = rest.split("/")
+            if !parts.contains("node_modules") && !parts.contains(".git") {
+                if entries[idx].mtime_ns > newest {
+                    newest = entries[idx].mtime_ns
+                }
+            }
+        }
+        i += 1u64
+    }
+    newest
+}
+
+priv fn has_entry_of_kind(
+    inv: Inventory,
+    entries: [bloodspace.core.InventoryEntry],
+    path: str,
+    kind: bloodspace.core.EntryKind,
+) -> bool {
+    match inv.by_path.lookup(path) {
+        .Some(idx) => entries[idx].kind == kind,
+        .None => false,
+    }
+}
+
+/// Confinement root for a candidate: the outermost inventoried directory above
+/// it (the scan root), narrowed to the home directory where possible and never
+/// the filesystem root.
+priv fn root_for(
+    inv: Inventory,
+    entries: [bloodspace.core.InventoryEntry],
+    home: str,
+    path: str,
+) -> str {
+    let prefix = ""
+    let parts = path.split("/")
+    for part in parts {
+        if part == "" {
+            continue
+        }
+        prefix = "${prefix}/${part}"
+        if prefix == path {
+            break
+        }
+        if has_entry_of_kind(inv, entries, prefix, .Dir) {
+            if !home.is_empty() && path_is_within(home, prefix) && path_is_within(path, home) && path != home {
+                return home.clone()
+            }
+            return prefix.clone()
+        }
+    }
+    parent_dir(path)
+}
+
+priv fn candidate_id(detector: str, path: str) -> str {
+    let digest = bloodspace.core.sha256_hex("${detector}\n${path}")
+    let short = digest[0u64..24u64].clone()
+    "c_${short}"
+}
+
+priv fn evidence(key: str, value: str) -> bloodspace.core.EvidenceItem {
+    bloodspace.core.EvidenceItem { key: key.clone(), value: value.clone() }
+}
+
+/// Candidate skeleton carrying the scanned identity; informational by default.
+priv fn candidate_from_entry(
+    detector: str,
+    rule_id: str,
+    entries: [bloodspace.core.InventoryEntry],
+    idx: u64,
+    path: str,
+    root_path: str,
+) -> bloodspace.core.Candidate {
+    let raw: Vec<u8> = if entries[idx].raw_path.is_empty() {
+        std.bytes.of_str(path)
+    } else {
+        entries[idx].raw_path.clone()
+    }
+    bloodspace.core.Candidate {
+        id: candidate_id(detector, path),
+        detector: detector.clone(),
+        rule_id: .Some(rule_id.clone()),
+        path: path.clone(),
+        raw_path: raw,
+        root_path: root_path.clone(),
+        dev: entries[idx].dev,
+        ino: entries[idx].ino,
+        kind: entries[idx].kind,
+        logical_bytes: entries[idx].logical_bytes,
+        allocated_bytes: entries[idx].allocated_bytes ?? 0u64,
+        mtime_ns: entries[idx].mtime_ns,
+        ctime_ns: entries[idx].ctime_ns,
+        nlink: entries[idx].nlink,
+    }
+}
+
+priv fn propose_trash(mut c: bloodspace.core.Candidate, reason_code: str, reason: str) {
+    c.risk = .Review
+    c.proposed_action = .Trash
+    c.reversibility = .TrashRecoverable
+    c.reason_code = reason_code.clone()
+    c.reason = reason.clone()
+    c.side_effects = "moved to Trash; space is not freed until Trash is emptied separately"
+}
+
+priv fn inform(mut c: bloodspace.core.Candidate, reason_code: str, reason: str, limitations: str) {
+    c.risk = .Informational
+    c.proposed_action = .SuggestOnly
+    c.reversibility = .NoneReadOnly
+    c.reason_code = reason_code.clone()
+    c.reason = reason.clone()
+    c.limitations = limitations.clone()
+}
+
+/// Force a candidate out of every cleanup flow. The first reason is kept.
+priv fn block(mut c: bloodspace.core.Candidate, code: str, reason: str) {
+    c.risk = .Protected
+    c.proposed_action = .Blocked
+    c.reversibility = .NoneReadOnly
+    if c.blocked_reason.is_none() {
+        c.blocked_reason = .Some("${code}: ${reason}")
+    }
+}
+
+/// Git guard shared by detection and execution: the enclosing repository must
+/// be clean and must not track the target or anything beneath it.
+pub fn git_guard(target: str) -> Option<str> needs { std.sys.Fs } {
+    let (dirty, why) = check_git_repo_dirty(parent_dir(target))
+    if dirty {
+        return .Some(why.clone())
+    }
+    let (tracked, tracked_why) = check_git_tracked(target)
+    if tracked {
+        return .Some(tracked_why.clone())
+    }
+    .None
+}
+
+priv fn detect_large_old(
+    inv: Inventory,
+    entries: [bloodspace.core.InventoryEntry],
+    rule: bloodspace.config.RuleConfig,
+    home: str,
+    now_ns: i64,
+) -> Vec<bloodspace.core.Candidate> {
+    let out: Vec<bloodspace.core.Candidate> = []
+    let min_age = rule.project_inactive_days.to_i64() * NS_PER_DAY
+    for i in 0u64..inv.rows.len() {
+        let idx = inv.rows[i].idx
+        if !(entries[idx].kind is .File) || entry_incomplete(entries[idx]) {
+            continue
+        }
+        if entries[idx].logical_bytes < rule.min_size_bytes || now_ns - entries[idx].mtime_ns < min_age {
+            continue
+        }
+        let path = inv.rows[i].path.clone()
+        let root = root_for(inv, entries, home, path)
+        let c = candidate_from_entry("large_old_files", rule.id, entries, idx, path, root)
+        inform(
+            mut c,
+            "large_old_file",
+            "Large file not modified within the configured period. Age is not proof that it is unused.",
+            "access time is not tracked; the file may be actively read",
+        )
+        c.evidence.push(evidence("logical_bytes", "${entries[idx].logical_bytes}"))
+        c.evidence.push(evidence("age_days", "${(now_ns - entries[idx].mtime_ns) / NS_PER_DAY}"))
+        out.push(move c)
+    }
+    out
+}
+
+/// Shared gates for generated project output. Returns a fully classified
+/// candidate; any failed gate blocks it with an explicit reason.
+priv fn project_output_candidate(
+    detector: str,
+    rule: bloodspace.config.RuleConfig,
+    inv: Inventory,
+    entries: [bloodspace.core.InventoryEntry],
+    idx: u64,
+    path: str,
+    project: str,
+    ecosystem: str,
+    home: str,
+    now_ns: i64,
+    mut dirty_cache: Map<str, str>,
+) -> bloodspace.core.Candidate needs { std.sys.Fs } {
+    let root = root_for(inv, entries, home, path)
+    let c = candidate_from_entry(detector, rule.id, entries, idx, path, root)
+    let tree = summarize(inv, entries, path, base_name(path) == "node_modules")
+    c.logical_bytes = tree.logical
+    c.allocated_bytes = tree.allocated
+    propose_trash(mut c, "regenerable_artifact_candidate", "${ecosystem} output beside its project manifest; review required.")
+    c.limitations = "generated output may contain local customizations"
+    c.evidence.push(evidence("ecosystem", ecosystem))
+    c.evidence.push(evidence("project", project))
+    if tree.hardlinked > 0u64 {
+        c.limitations = "contains ${tree.hardlinked} hard-linked file(s); reclaimable space may be far lower than the apparent size"
+        c.evidence.push(evidence("hardlinked_files", "${tree.hardlinked}"))
+    }
+
+    if entry_incomplete(entries[idx]) || tree.incomplete {
+        block(mut c, "incomplete_coverage", "the scan could not read the whole directory")
+    }
+    if tree.special {
+        block(mut c, "special_file", "directory contains sockets, FIFOs or device files")
+    }
+    if tree.vcs {
+        block(mut c, "nested_vcs", "directory contains version-control metadata")
+    }
+    if tree.credential {
+        block(mut c, "credential_inside", "directory contains credential or secret files")
+    }
+
+    let dirty: str = match dirty_cache.lookup(project) {
+        .Some(v) => v.clone(),
+        .None => {
+            let (is_dirty, why) = check_git_repo_dirty(project)
+            let v = if is_dirty { why.clone() } else { "" }
+            dirty_cache.insert(project.clone(), v.clone())
+            v
+        },
+    }
+    if !dirty.is_empty() {
+        block(mut c, "git_dirty", dirty)
+    } else {
+        let (tracked, why) = check_git_tracked(path)
+        if tracked {
+            block(mut c, "git_tracked", why)
+        }
+    }
+
+    let newest = project_newest_mtime(inv, entries, project, path)
+    let inactive_days = if newest > 0i64 { (now_ns - newest) / NS_PER_DAY } else { 0i64 }
+    c.evidence.push(evidence("project_inactive_days", "${inactive_days}"))
+    let required = rule.project_inactive_days.to_i64()
+    if required > 0i64 && (newest == 0i64 || now_ns - newest < required * NS_PER_DAY) {
+        block(mut c, "project_active", "project was modified within the inactivity window of ${required} days")
+    }
+
+    if !home.is_empty() && path_is_within(project, home) && project != home {
+        let rel = project[home.len() + 1u64..project.len()].clone()
+        for part in rel.split("/") {
+            if part.starts_with(".") && c.blocked_reason.is_none() {
+                c.risk = .HighRisk
+                c.reason = "Project lives in a hidden application directory; removing its output may break an installed program."
+                break
+            }
+        }
+    }
+    c
+}
+
+/// True when an ancestor of `path` is itself generated or vendored output.
+priv fn inside_generated(path: str) -> bool {
+    let parts = parent_dir(path).split("/")
+    parts.contains("node_modules") || parts.contains("target") || parts.contains(".next") || parts.contains(".blood")
+}
+
+priv fn detect_node(
+    inv: Inventory,
+    entries: [bloodspace.core.InventoryEntry],
+    rule: bloodspace.config.RuleConfig,
+    home: str,
+    now_ns: i64,
+) -> Vec<bloodspace.core.Candidate> needs { std.sys.Fs } {
+    let out: Vec<bloodspace.core.Candidate> = []
+    let dirty_cache: Map<str, str> = Map.new()
+    let lockfiles: Vec<str> = ["package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb"]
+    for i in 0u64..inv.rows.len() {
+        let idx = inv.rows[i].idx
+        let path = inv.rows[i].path.clone()
+        let name = base_name(path)
+        if !(entries[idx].kind is .Dir) || (name != "node_modules" && name != ".next" && name != "dist") {
+            continue
+        }
+        let project = parent_dir(path)
+        if inside_generated(path) || !has_entry_of_kind(inv, entries, "${project}/package.json", .File) {
+            continue
+        }
+        let c = project_output_candidate(
+            "node_dependencies", rule, inv, entries, idx, path, project, "Node.js", home, now_ns, mut dirty_cache,
+        )
+        let lockfile = ""
+        for l in lockfiles {
+            if has_entry_of_kind(inv, entries, "${project}/${l}", .File) {
+                lockfile = l.clone()
+                break
+            }
+        }
+        c.evidence.push(evidence("manifest", "package.json"))
+        c.evidence.push(evidence("lockfile", if lockfile.is_empty() { "missing" } else { lockfile.clone() }))
+        if lockfile.is_empty() && name == "node_modules" && c.blocked_reason.is_none() {
+            c.risk = .HighRisk
+            c.reason = "No lockfile beside package.json; a reinstall may not reproduce these dependencies."
+        }
+        out.push(move c)
+    }
+    out
+}
+
+priv fn detect_build(
+    inv: Inventory,
+    entries: [bloodspace.core.InventoryEntry],
+    rule: bloodspace.config.RuleConfig,
+    home: str,
+    now_ns: i64,
+) -> Vec<bloodspace.core.Candidate> needs { std.sys.Fs } {
+    let out: Vec<bloodspace.core.Candidate> = []
+    let dirty_cache: Map<str, str> = Map.new()
+    for i in 0u64..inv.rows.len() {
+        let idx = inv.rows[i].idx
+        let path = inv.rows[i].path.clone()
+        if !(entries[idx].kind is .Dir) || inside_generated(path) {
+            continue
+        }
+        let name = base_name(path)
+        let project = parent_dir(path)
+        let gradle = has_entry_of_kind(inv, entries, "${project}/build.gradle", .File) || has_entry_of_kind(inv, entries, "${project}/build.gradle.kts", .File)
+        let ecosystem = if name == "target" && has_entry_of_kind(inv, entries, "${project}/Cargo.toml", .File) {
+            "Cargo"
+        } else if name == "target" && has_entry_of_kind(inv, entries, "${project}/pom.xml", .File) {
+            "Maven"
+        } else if (name == ".gradle" || name == "build") && gradle {
+            "Gradle"
+        } else if name == "build" && has_entry_of_kind(inv, entries, "${project}/CMakeLists.txt", .File) {
+            "CMake"
+        } else if name == ".blood" && (has_entry_of_kind(inv, entries, "${project}/package.blood", .File) || has_entry_of_kind(inv, entries, "${project}/workspace.blood", .File)) {
+            "Blood"
+        } else {
+            continue
+        }
+        let c = project_output_candidate(
+            "build_artifacts", rule, inv, entries, idx, path, project, ecosystem, home, now_ns, mut dirty_cache,
+        )
+        c.side_effects = "moved to Trash; the next build recreates it and may redownload dependencies"
+        if ecosystem == "CMake" && !has_entry_of_kind(inv, entries, "${path}/CMakeCache.txt", .File) && c.blocked_reason.is_none() {
+            c.risk = .HighRisk
+            c.reason = "No CMakeCache.txt inside build/; it may hold hand-written files."
+        }
+        out.push(move c)
+    }
+    out
+}
+
+priv fn detect_pacman(rule: bloodspace.config.RuleConfig) -> Vec<bloodspace.core.Candidate> needs { std.sys.Process } {
+    let out: Vec<bloodspace.core.Candidate> = []
+    let .Some(text) = run_probe("/usr/bin/paccache", ["-dk3"]) else { return out }
+    let .Some(summary) = parse_paccache_summary(text) else { return out }
+    if summary.candidates == 0u64 {
+        return out
+    }
+    let path = "/var/cache/pacman/pkg"
+    let c = bloodspace.core.Candidate {
+        id: candidate_id("pacman_cache", path),
+        detector: "pacman_cache",
+        rule_id: .Some(rule.id.clone()),
+        path: path,
+        raw_path: std.bytes.of_str(path),
+        logical_bytes: summary.bytes,
+        allocated_bytes: summary.bytes,
+        tool_owner: .Some("pacman"),
+    }
+    inform(
+        mut c,
+        "pacman_cache_preview",
+        "paccache preview: old package versions beyond the three most recent.",
+        "read-only estimate; running paccache is a separate, separately authorized elevated step",
+    )
+    c.evidence.push(evidence("command", "paccache -dk3"))
+    c.evidence.push(evidence("candidates", "${summary.candidates}"))
+    out.push(move c)
+    out
+}
+
+priv fn detect_docker(rule: bloodspace.config.RuleConfig) -> Vec<bloodspace.core.Candidate> needs { std.sys.Process } {
+    let out: Vec<bloodspace.core.Candidate> = []
+    let .Some(text) = run_probe("/usr/bin/docker", ["system", "df", "--format", "{{json .}}"]) else { return out }
+    for usage in parse_docker_df(text) {
+        // A virtual identifier, not a filesystem path: nothing here can be mutated.
+        let path = "docker://${usage.kind}"
+        let c = bloodspace.core.Candidate {
+            id: candidate_id("docker_storage", path),
+            detector: "docker_storage",
+            rule_id: .Some(rule.id.clone()),
+            path: path.clone(),
+            raw_path: std.bytes.of_str(path),
+            logical_bytes: usage.size_bytes,
+            allocated_bytes: usage.reclaimable_bytes,
+            tool_owner: .Some("docker"),
+        }
+        inform(
+            mut c,
+            "docker_usage",
+            "Docker-managed storage reported by docker system df.",
+            "Docker estimates do not equal physical savings; no prune or removal is performed",
+        )
+        if usage.kind == "Local Volumes" {
+            c.risk = .HighRisk
+        }
+        c.evidence.push(evidence("reclaimable_estimate_bytes", "${usage.reclaimable_bytes}"))
+        out.push(move c)
+    }
+    out
+}
+
+priv struct AppRoot {
+    prefix: str,
+    locks: Vec<str>,
+}
+
+priv fn known_app_roots() -> Vec<AppRoot> {
+    let apps: Vec<(str, str)> = [
+        (".cache/google-chrome", ".config/google-chrome"),
+        (".config/google-chrome", ".config/google-chrome"),
+        (".cache/chromium", ".config/chromium"),
+        (".config/chromium", ".config/chromium"),
+        (".cache/BraveSoftware/Brave-Browser", ".config/BraveSoftware/Brave-Browser"),
+        (".config/BraveSoftware/Brave-Browser", ".config/BraveSoftware/Brave-Browser"),
+        (".cache/microsoft-edge", ".config/microsoft-edge"),
+        (".config/microsoft-edge", ".config/microsoft-edge"),
+        (".cache/vivaldi", ".config/vivaldi"),
+        (".config/vivaldi", ".config/vivaldi"),
+        (".config/Code", ".config/Code"),
+        (".config/discord", ".config/discord"),
+        (".config/Slack", ".config/Slack"),
+    ]
+    let out: Vec<AppRoot> = []
+    for app in apps {
+        out.push(AppRoot { prefix: app.0.clone(), locks: ["${app.1}/SingletonLock", "${app.1}/code.lock"] })
+    }
+    out
+}
+
+/// Lock markers (relative to home) for a recognized app cache path, or `.None`
+/// when the app is not one this detector understands.
+priv fn app_lock_paths(rel: str) -> Option<Vec<str>> {
+    let firefox = ".cache/mozilla/firefox/"
+    if rel.starts_with(firefox) {
+        let parts = rel[firefox.len()..rel.len()].clone().split("/")
+        let profile = parts[0u64].clone()
+        return .Some([".mozilla/firefox/${profile}/lock"])
+    }
+    for app in known_app_roots() {
+        if rel.starts_with("${app.prefix}/") {
+            return .Some(app.locks.clone())
+        }
+    }
+    .None
+}
+
+/// Returns a reason when a recognized app owning `path` appears to be running.
+/// Heuristic: the presence of its single-instance lock. Errors fail closed.
+pub fn app_cache_in_use(path: str, home_dir: str) -> Option<str> needs { std.sys.Fs } {
+    if home_dir.is_empty() || !path_is_within(path, home_dir) || path == home_dir {
+        return .None
+    }
+    let rel = path[home_dir.len() + 1u64..path.len()].clone()
+    let .Some(locks) = app_lock_paths(rel) else { return .None }
+    for lock in locks {
+        let full = "${home_dir}/${lock}"
+        let present: bool = try {
+            let _ = std.sys.Fs.lstat(full)?
+            true
+        } catch {
+            std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => false,
+            std.sys.IoError { kind: std.sys.IoKind.NotDir, .. } => false,
+            std.sys.IoError { .. } => true,
+        }
+        if present {
+            return .Some("application appears to be running (lock present)")
+        }
+    }
+    .None
+}
+
+priv fn is_cache_leaf(path: str) -> bool {
+    let name = base_name(path)
+    name == "Cache" || name == "Code Cache" || name == "GPUCache" || name == "ShaderCache" || (name == "entries" && base_name(parent_dir(path)) == "cache2")
+}
+
+priv fn is_app_data_name(name: str) -> bool {
+    let names: Vec<str> = [
+        "Cookies", "Sessions", "Session Storage", "Local Storage", "IndexedDB",
+        "Login Data", "Service Worker", "databases", "Extensions",
+        "Local Extension Settings", "File System", "blob_storage",
+    ]
+    names.contains(name)
+}
+
+priv fn inside_cache_leaf(path: str) -> bool {
+    let cur = parent_dir(path)
+    while cur != "/" {
+        if is_cache_leaf(cur) {
+            return true
+        }
+        cur = parent_dir(cur)
+    }
+    false
+}
+
+priv fn detect_app_caches(
+    inv: Inventory,
+    entries: [bloodspace.core.InventoryEntry],
+    rule: bloodspace.config.RuleConfig,
+    home: str,
+    now_ns: i64,
+) -> Vec<bloodspace.core.Candidate> needs { std.sys.Fs } {
+    let out: Vec<bloodspace.core.Candidate> = []
+    if home.is_empty() {
+        return out
+    }
+    for i in 0u64..inv.rows.len() {
+        let idx = inv.rows[i].idx
+        let path = inv.rows[i].path.clone()
+        if !(entries[idx].kind is .Dir) || !is_cache_leaf(path) || inside_cache_leaf(path) {
+            continue
+        }
+        if !path_is_within(path, home) || path == home {
+            continue
+        }
+        let rel = path[home.len() + 1u64..path.len()].clone()
+        if !rel.starts_with(".cache/") && !rel.starts_with(".config/") {
+            continue
+        }
+        let parts = rel.split("/")
+        let refused = false
+        for part in parts {
+            if is_app_data_name(part) {
+                refused = true
+            }
+        }
+        if refused {
+            continue
+        }
+        let root = root_for(inv, entries, home, path)
+        let c = candidate_from_entry("browser_app_caches", rule.id, entries, idx, path, root)
+        let tree = summarize(inv, entries, path, false)
+        c.logical_bytes = tree.logical
+        c.allocated_bytes = tree.allocated
+        if app_lock_paths(rel).is_none() {
+            inform(mut c, "unsupported_app_cache", "Cache-named directory of an unrecognized application.", "no supported state check; nothing is proposed")
+            out.push(move c)
+            continue
+        }
+        propose_trash(mut c, "app_cache_candidate", "Disposable cache directory of a recognized application; review required.")
+        c.limitations = "running-state detection is heuristic; offline content is rebuilt from the network"
+        let holds_app_data = false
+        let prefix = "${path}/"
+        let j = lower_bound(inv, prefix)
+        while j < inv.rows.len() && inv.rows[j].path.starts_with(prefix) {
+            if is_app_data_name(base_name(inv.rows[j].path)) {
+                holds_app_data = true
+            }
+            j += 1u64
+        }
+        if holds_app_data {
+            block(mut c, "app_data_inside", "cache directory contains profile, session or storage data")
+        }
+        if tree.incomplete || tree.special || tree.vcs || tree.credential || entry_incomplete(entries[idx]) {
+            block(mut c, "unsafe_contents", "cache directory is incomplete or holds protected content")
+        }
+        let required = rule.project_inactive_days.to_i64()
+        if required > 0i64 && tree.newest_mtime > 0i64 && now_ns - tree.newest_mtime < required * NS_PER_DAY {
+            block(mut c, "recently_used", "cache was written within the inactivity window of ${required} days")
+        }
+        match app_cache_in_use(path, home) {
+            .Some(why) => block(mut c, "app_running", why),
+            .None => {},
+        }
+        match git_guard(path) {
+            .Some(why) => block(mut c, "git_guard", why),
+            .None => {},
+        }
+        out.push(move c)
+    }
+    out
+}
+
+priv fn is_log_or_dump(path: str) -> bool {
+    let name = base_name(path)
+    let lower = std.text.ascii_lower_str(name)
+    if lower.ends_with(".log") || lower.ends_with(".core") || lower == "core" {
+        return true
+    }
+    if lower.contains(".log.") {
+        let parts = lower.split(".log.")
+        let tail = parts[parts.len() - 1u64].clone()
+        return tail == "gz" || tail == "zst" || tail == "xz" || is_digits(tail.replace(".gz", ""))
+    }
+    if lower.starts_with("core.") {
+        return is_digits(lower[5u64..lower.len()].clone())
+    }
+    parent_dir(path).split("/").contains("coredump")
+}
+
+priv fn is_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0u64..s.len() {
+        if s.byte(i) < '0' || s.byte(i) > '9' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn detect_logs(
+    inv: Inventory,
+    entries: [bloodspace.core.InventoryEntry],
+    rule: bloodspace.config.RuleConfig,
+    home: str,
+) -> Vec<bloodspace.core.Candidate> {
+    let out: Vec<bloodspace.core.Candidate> = []
+    for i in 0u64..inv.rows.len() {
+        let idx = inv.rows[i].idx
+        let path = inv.rows[i].path.clone()
+        if !(entries[idx].kind is .File) || !is_log_or_dump(path) {
+            continue
+        }
+        let root = root_for(inv, entries, home, path)
+        let c = candidate_from_entry("logs_coredumps", rule.id, entries, idx, path, root)
+        inform(mut c, "diagnostic_file", "Log or core dump. Preserve it if it is needed for diagnosis or audit.", "system journal management is out of scope")
+        c.evidence.push(evidence("owner_uid", "${entries[idx].uid}"))
+        c.evidence.push(evidence("logical_bytes", "${entries[idx].logical_bytes}"))
+        out.push(move c)
+    }
+    out
+}
+
+priv fn member_path(m: bloodspace.core.DuplicateMember) -> str {
+    let raw: str = if m.raw_path.is_empty() {
+        m.path.clone()
+    } else {
+        std.text.from_utf8_slice(m.raw_path) ?? m.path.clone()
+    }
+    normalize_abs_path(raw) ?? raw.clone()
+}
+
+/// Only non-keeper members of byte-verified groups become candidates, so the
+/// retained copy can never be targeted. Groups without a verifiable keeper are
+/// skipped entirely.
+priv fn detect_duplicates(
+    inv: Inventory,
+    entries: [bloodspace.core.InventoryEntry],
+    duplicates: [bloodspace.core.DuplicateGroup],
+    rule: bloodspace.config.RuleConfig,
+    home: str,
+) -> Vec<bloodspace.core.Candidate> needs { std.sys.Fs } {
+    let out: Vec<bloodspace.core.Candidate> = []
+    for g in 0u64..duplicates.len() {
+        if !duplicates[g].byte_verified {
+            continue
+        }
+        let keeper = ""
+        let keeper_dev: u64 = 0u64
+        let keeper_ino: u64 = 0u64
+        for m in duplicates[g].members {
+            if m.is_keeper {
+                keeper = member_path(m)
+                keeper_dev = m.dev
+                keeper_ino = m.ino
+                break
+            }
+        }
+        if keeper.is_empty() {
+            continue
+        }
+        let keeper_known = match inv.by_path.lookup(keeper) {
+            .Some(idx) => entries[idx].kind is .File && entries[idx].dev == keeper_dev && entries[idx].ino == keeper_ino,
+            .None => false,
+        }
+        if !keeper_known {
+            continue
+        }
+        for m in duplicates[g].members {
+            let path = member_path(m)
+            if m.is_keeper || path == keeper || (m.dev == keeper_dev && m.ino == keeper_ino) {
+                continue
+            }
+            let .Some(idx) = inv.by_path.lookup(path) else { continue }
+            let root = root_for(inv, entries, home, path)
+            let c = candidate_from_entry("duplicates", rule.id, entries, idx, path, root)
+            propose_trash(mut c, "byte_verified_duplicate", duplicate_reason(keeper))
+            c.limitations = "identical content may still be needed at this location"
+            c.evidence.push(evidence("keeper", keeper))
+            c.evidence.push(evidence("digest", duplicates[g].digest_hex))
+            let matches = entries[idx].kind is .File && entries[idx].dev == m.dev && entries[idx].ino == m.ino && entries[idx].logical_bytes == m.logical_bytes && entries[idx].mtime_ns == m.mtime_ns
+            if !matches || entry_incomplete(entries[idx]) {
+                block(mut c, "stale_evidence", "file changed between indexing and duplicate verification")
+            }
+            if m.nlink > 1u64 || m.is_hardlink_group || entries[idx].nlink > 1u64 {
+                block(mut c, "hard_linked", "removing one name of a hard-linked file frees nothing and is ambiguous")
+            }
+            match git_guard(path) {
+                .Some(why) => block(mut c, "git_guard", why),
+                .None => {},
+            }
+            out.push(move c)
+        }
+    }
+    out
+}
+
+priv fn detect_ai_models(
+    inv: Inventory,
+    entries: [bloodspace.core.InventoryEntry],
+    rule: bloodspace.config.RuleConfig,
+    home: str,
+) -> Vec<bloodspace.core.Candidate> {
+    let out: Vec<bloodspace.core.Candidate> = []
+    if home.is_empty() {
+        return out
+    }
+    let stores: Vec<str> = ["${home}/.cache/huggingface", "${home}/.ollama/models", "${home}/.cache/lm-studio"]
+    for store in stores {
+        let .Some(idx) = inv.by_path.lookup(store) else { continue }
+        if !(entries[idx].kind is .Dir) {
+            continue
+        }
+        let root = root_for(inv, entries, home, store)
+        let c = candidate_from_entry("ai_model_caches", rule.id, entries, idx, store, root)
+        let tree = summarize(inv, entries, store, false)
+        c.logical_bytes = tree.logical
+        c.allocated_bytes = tree.allocated
+        inform(mut c, "ai_model_store", "AI model weights and caches; redownloading them is costly.", "inventory only; remove models with the owning tool")
+        out.push(move c)
+    }
+    out
+}
+
+priv fn has_glob(pattern: str) -> bool {
+    pattern.contains("*") || pattern.contains("?") || pattern.contains("[")
+}
+
+/// Rule scope: size floor, explicit roots and prefix excludes.
+priv fn in_rule_scope(c: bloodspace.core.Candidate, rule: bloodspace.config.RuleConfig, home: str) -> bool {
+    if c.logical_bytes < rule.min_size_bytes {
+        return false
+    }
+    if !rule.roots.is_empty() {
+        let matched = false
+        for r in rule.roots {
+            match normalize_abs_path(expand_home(r, home)) {
+                .Some(root) => {
+                    if path_is_within(c.path, root) {
+                        matched = true
+                    }
+                },
+                .None => {},
+            }
+        }
+        if !matched {
+            return false
+        }
+    }
+    for x in rule.exclude {
+        if !has_glob(x) {
+            match normalize_abs_path(expand_home(x, home)) {
+                .Some(root) => {
+                    if path_is_within(c.path, root) {
+                        return false
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    true
+}
+
+/// Rules may only restrict what a detector proposes.
+priv fn apply_rule(mut c: bloodspace.core.Candidate, rule: bloodspace.config.RuleConfig, home: str) {
+    match rule.action {
+        .SuggestOnly => {},
+        .Trash => {},
+        .DeletePermanent => {
+            if c.proposed_action is .Trash {
+                c.proposed_action = .DeletePermanent
+                c.reversibility = .Irreversible
+                c.risk = .HighRisk
+                c.side_effects = "permanently deleted; this cannot be undone"
+            }
+        },
+        .ToolManaged => {
+            if c.proposed_action is .Trash {
+                c.proposed_action = .ToolManaged
+                c.reversibility = .NoneReadOnly
+            }
+        },
+        .Blocked => block(mut c, "rule_blocked", "blocked by rule ${rule.id}"),
+    }
+    for x in rule.exclude {
+        // Exclusions are path prefixes. Anything we cannot evaluate blocks.
+        if has_glob(x) {
+            block(mut c, "unsupported_exclude_pattern", "rule ${rule.id} uses a glob exclude that cannot be evaluated")
+            continue
+        }
+        match normalize_abs_path(expand_home(x, home)) {
+            .Some(root) => {
+                if path_is_within(root, c.path) {
+                    block(mut c, "contains_excluded_path", "directory contains a path excluded by rule ${rule.id}")
+                }
+            },
+            .None => block(mut c, "unsupported_exclude_pattern", "rule ${rule.id} has an exclude that cannot be evaluated"),
+        }
+    }
+}
+
+/// Configured protected roots plus their symlink-resolved forms.
+priv fn protected_roots_resolved(configured: [str], home: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for p in configured {
+        out.push(p.clone())
+        let expanded = expand_home(p, home)
+        if expanded.starts_with("/") {
+            let resolved: str = try {
+                std.sys.Fs.resolve(expanded)?
+            } catch {
+                std.sys.IoError { .. } => expanded.clone(),
+            }
+            if resolved != expanded {
+                out.push(resolved)
+            }
+        }
+    }
+    out
+}
+
+priv fn run_detector(
+    rule: bloodspace.config.RuleConfig,
+    inv: Inventory,
+    entries: [bloodspace.core.InventoryEntry],
+    duplicates: [bloodspace.core.DuplicateGroup],
+    home: str,
+    now_ns: i64,
+    include_tool_probes: bool,
+) -> Vec<bloodspace.core.Candidate> needs { std.sys.Fs, std.sys.Process } {
+    let name = rule.detector.clone()
+    if name == "large_old_files" {
+        detect_large_old(inv, entries, rule, home, now_ns)
+    } else if name == "node_dependencies" {
+        detect_node(inv, entries, rule, home, now_ns)
+    } else if name == "build_artifacts" {
+        detect_build(inv, entries, rule, home, now_ns)
+    } else if name == "pacman_cache" && include_tool_probes {
+        detect_pacman(rule)
+    } else if name == "docker_storage" && include_tool_probes {
+        detect_docker(rule)
+    } else if name == "browser_app_caches" {
+        detect_app_caches(inv, entries, rule, home, now_ns)
+    } else if name == "logs_coredumps" {
+        detect_logs(inv, entries, rule, home)
+    } else if name == "duplicates" {
+        detect_duplicates(inv, entries, duplicates, rule, home)
+    } else if name == "ai_model_caches" {
+        detect_ai_models(inv, entries, rule, home)
+    } else {
+        []
+    }
+}
+
+/// Evaluate every enabled rule, deterministically and strictly read-only.
+///
+/// Rules run in configuration order; the first rule to claim a
+/// (detector, path) pair wins. A rule naming an unknown detector yields one
+/// blocked diagnostic candidate. `logs_coredumps` is informational and runs
+/// with built-in settings when no rule mentions it. Hard protections are then
+/// applied to every filesystem candidate, independently of the rules.
+pub fn evaluate_detectors(
+    entries: [bloodspace.core.InventoryEntry],
+    duplicates: [bloodspace.core.DuplicateGroup],
+    cfg: bloodspace.config.Config,
+    home_dir: str,
+    now_ns: i64,
+    include_tool_probes: bool,
+) -> Vec<bloodspace.core.Candidate> needs { std.sys.Fs, std.sys.Process } {
+    let home: str = normalize_abs_path(home_dir) ?? ""
+    let inv = build_inventory(entries)
+    let user_roots = protected_roots_resolved(cfg.protected.paths, home)
+
+    let rules: Vec<bloodspace.config.RuleConfig> = []
+    let mentions_logs = false
+    for r in cfg.rules {
+        if r.detector == "logs_coredumps" {
+            mentions_logs = true
+        }
+        rules.push(r.clone())
+    }
+    if !mentions_logs {
+        rules.push(bloodspace.config.RuleConfig {
+            id: "builtin_logs_coredumps",
+            detector: "logs_coredumps",
+            description: "Informational inventory of logs and core dumps",
+            project_inactive_days: 0u64,
+        })
+    }
+
+    let out: Vec<bloodspace.core.Candidate> = []
+    let seen: Set<str> = Set.new()
+    for rule in rules {
+        if !rule.enabled {
+            continue
+        }
+        if !is_known_detector(rule.detector) {
+            let c = bloodspace.core.Candidate {
+                id: candidate_id("unknown_detector", rule.id),
+                detector: rule.detector.clone(),
+                rule_id: .Some(rule.id.clone()),
+                reason_code: "unknown_detector",
+                reason: "Rule names a detector this engine does not implement.",
+            }
+            block(mut c, "unknown_detector", "rule ${rule.id} names unknown detector '${rule.detector}'")
+            out.push(move c)
+            continue
+        }
+        let found = run_detector(rule, inv, entries, duplicates, home, now_ns, include_tool_probes)
+        for item in found {
+            let c = item.clone()
+            if !in_rule_scope(c, rule, home) {
+                continue
+            }
+            if !seen.insert("${c.detector}\n${c.path}") {
+                continue
+            }
+            apply_rule(mut c, rule, home)
+            if c.path.starts_with("/") {
+                let v = check_hard_protection(c.path, user_roots, home)
+                if v.is_protected {
+                    block(mut c, v.reason_code, v.reason)
+                }
+            }
+            out.push(move c)
+        }
+    }
+    out.sort_by(|a: bloodspace.core.Candidate, b: bloodspace.core.Candidate| -> std.Ordering {
+        let by_path = a.path.cmp(b.path)
+        if by_path is .Equal { a.detector.cmp(b.detector) } else { by_path }
+    })
+    out
+}
