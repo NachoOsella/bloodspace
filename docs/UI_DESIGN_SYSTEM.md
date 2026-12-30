@@ -20,7 +20,7 @@ The desktop GUI in `src/gui/` follows this document. Product principles live in 
 | Compact top bar, window at most 1120 wide | 48 high |
 | Workspace header | 44 high |
 | Banner | 36 high |
-| Inspector | 300 wide; docked when wide, a sheet when compact |
+| Inspector | 316 wide; docked when wide, a sheet when compact |
 | Gap between pane and window edge | 8 |
 | Navigation, file and column rows; buttons and fields | 28 high |
 | Column headings and group bars | 32 high |
@@ -34,16 +34,16 @@ In the dark theme, a lighter surface is closer to the reader. In the light theme
 
 | Token | Dark | Light | Use |
 | --- | --- | --- | --- |
-| `bg_base` | `#0B0C0E` | `#F4F5F7` | Window |
-| `bg_rail` | `#0D0E11` | `#F8F9FA` | Navigation |
-| `bg_pane` | `#101114` | `#FFFFFF` | Workspace |
-| `bg_well` | `#14161A` | `#F8F9FA` | Group bars |
-| `bg_float` | `#16181D` | `#FFFFFF` | Command bar, sheets, selection bar |
-| `bg_hover` | `#1A1D24` | `#F1F3F5` | Hover |
-| `bg_selected` | `#1F232C` | `#E8ECF2` | Selection |
-| `line_subtle` | `#1E1F22` | `#ECEDEE` | Dividers |
-| `line` | `#2A2B2E` | `#DDDFE1` | Borders |
-| `line_strong` | `#3B3C3F` | `#C6C9CE` | Keycaps, control edges |
+| `bg_base` | `#0A0A0C` | `#F5F5F7` | Window |
+| `bg_rail` | `#0C0C0E` | `#F7F7F9` | Navigation |
+| `bg_pane` | `#111113` | `#FFFFFF` | Workspace |
+| `bg_well` | `#161619` | `#F6F6F8` | Group bars, inputs |
+| `bg_float` | `#18181B` | `#FFFFFF` | Command bar, sheets, selection bar |
+| `bg_hover` | `#1F1F23` | `#EFEFF2` | Hover |
+| `bg_selected` | `#26262B` | `#E8E8EC` | Selection |
+| `line_subtle` | `#1F1F23` | `#ECECEF` | Dividers |
+| `line` | `#2C2C31` | `#DCDCE0` | Borders |
+| `line_strong` | `#3E3E45` | `#C4C4CC` | Keycaps, control edges |
 
 Hairlines are opaque. The renderer blends in linear light, so a 6% white line would come out much brighter than the same value in CSS. The scrim is the only translucent token.
 
@@ -51,33 +51,36 @@ Hairlines are opaque. The renderer blends in linear light, so a 6% white line wo
 
 | Token | Dark | Light | Use |
 | --- | --- | --- | --- |
-| `text_primary` | `#ECEEF2` | `#111318` | Names, values, headings |
-| `text_secondary` | `#9BA1AE` | `#4F5665` | Supporting text |
-| `text_muted` | `#868C9A` | `#5F6675` | Column headings, hints |
-| `faint` | `#666C7A` | `#8A91A0` | Chevrons and marks, never text |
+| `text_primary` | `#EFEFF1` | `#111114` | Names, values, headings |
+| `text_secondary` | `#A1A1AA` | `#52525B` | Supporting text |
+| `text_muted` | `#8E8E98` | `#63636E` | Column headings, hints |
+| `faint` | `#6A6A75` | `#8E8E98` | Chevrons and marks, never text |
 | `accent` | `#6E7BF2` | `#5E6AD2` | Focus and selection marks |
 | `accent_fill` | `#5E6AD2` | `#5E6AD2` | The one primary button |
 | `warning` | `#D9A441` | `#8A5A00` | Estimates that need care, partial results |
 | `danger` | `#E5484D` | `#D13238` | Permanent actions and errors, as marks |
 | `danger_ink` | `#F2757A` | `#BE262B` | The same, as text |
 
-Text targets 4.5:1 and meaningful marks target 3:1, following WCAG 1.4.3 and 1.4.11. `#666C7A` measures 3.59:1 on the pane, so it is kept for marks and text uses `#868C9A` (5.6:1 on the pane, 4.67:1 on a selected row).
+Text targets 4.5:1 and meaningful marks target 3:1, following WCAG 1.4.3 and 1.4.11. `#6A6A75` is kept for marks and text uses `#8E8E98` (passing 4.5:1 on every dark surface including `#26262B` selection).
 
 Treemap tints have low chroma and similar lightness, so area does the comparing. A tile's color comes from a hash of its path. It is stable between scans and matches the 6-unit dot in the list, but with eight colors two neighbors can share one.
 
 ## Typography
 
-| Style | Size | Weight | Use |
-| --- | --- | --- | --- |
-| Title | 24 | Semibold | One per screen |
-| Heading | 14 | Semibold | Sections |
-| Prose | 14, line height 20 | Regular | Sentences |
-| Strong | 13 | Medium | Row names, buttons |
-| Body | 13 | Regular | Rows |
-| Caption | 12 | Regular | Column headings, metadata |
-| Mono | 12 | Regular | Paths, IDs, digests, commands |
+Primary typeface: **OpenMono Nerd** (SIL OFL 1.1), registered into dedicated `ui.FACE_USER` slots via `gui_fonts()` with Regular, Medium, SemiBold and Bold weights. When OpenMono is not installed on a machine, `Window.font` resets each slot gracefully to the host's default face.
 
-DESIGN.md suggests 14 to 16 for body text as a starting point. Dense rows use 13 so a full folder and its columns fit at 1024 wide; anything written as a sentence uses 14.
+| Style | Size | Weight | Line height | Tracking | Use |
+| --- | --- | --- | --- | --- | --- |
+| Title | 22 | SemiBold | 28 | -0.4 | One per screen |
+| Heading | 13.5 | SemiBold | 19 | -0.15 | Sections |
+| Prose | 13.5 | Regular | 20 | 0 | Sentences |
+| Strong | 12.5 | Medium | 17.5 | -0.08 | Row names, buttons, totals |
+| Body | 12.5 | Regular | 17.5 | 0 | Rows |
+| Eyebrow | 11.5 | Medium | 16 | +0.2 | Column headings, section labels |
+| Caption | 11.5 | Regular | 16 | 0 | Metadata, hints, keycaps |
+| Mono | 11.5 | Regular | 16.5 | 0 | Paths, IDs, digests, commands |
+
+OpenMono's uniform 0.60 em advance keeps dense tables legible at 1024 wide and naturally aligns right-aligned numeric columns (sizes, counts, dates and signed deltas) on Linux as well as Android.
 
 Numbers are right-aligned under a right-aligned heading and request tabular digits.
 
@@ -142,9 +145,9 @@ Springs have no bounce: 0.12 s for hover and selection, 0.20 s for panels, 0.28 
 
 ## Limits of the pinned release (Blood 0.0.25, Linux)
 
-- Tabular digits are honored on Android only, so columns depend on right alignment.
-- Estimates use `~` and arrows are drawn as icons, because the default Linux fonts lacked `≈` and arrow glyphs.
-- With Noto Sans, a missing semibold face falls back to bold.
+- OpenType `tnum` is honored on Android only; on Linux, OpenMono's fixed-width digits and right-aligned cells keep columns aligned.
+- Estimates use `~` and arrows are drawn as icons, because fallback Linux fonts may lack `≈` and arrow glyphs.
+- Hosts that launch `draw_app` through `ui.app.Runner` should install `gui_fonts()` so OpenMono Nerd binds before the first frame; when absent, slots fall back to the host default face.
 - There is no system appearance query on Linux. "System" follows a value the host supplies.
 - Layout, contrast and canvas checks run on the headless shell. The live GPU window is not covered.
 

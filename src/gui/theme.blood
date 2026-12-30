@@ -65,7 +65,7 @@ pub const TOPBAR_H: f32 = 48.0
 pub const PANE_GAP: f32 = 8.0
 pub const HEADER_H: f32 = 44.0
 pub const BANNER_H: f32 = 36.0
-pub const INSPECTOR_W: f32 = 300.0
+pub const INSPECTOR_W: f32 = 316.0
 
 // Control and row heights.
 
@@ -142,24 +142,24 @@ priv fn rgb(hex: u32) -> ui.Color {
     ui.Color.from_rgb(hex, 1.0)
 }
 
-/// Monochrome graphite. The default.
+/// Neutral monochrome graphite. The default.
 pub fn Palette.dark() -> Palette {
     Palette {
         is_dark: true,
-        bg_base: rgb(0x0B0C0Eu32),
-        bg_rail: rgb(0x0D0E11u32),
-        bg_pane: rgb(0x101114u32),
-        bg_well: rgb(0x14161Au32),
-        bg_float: rgb(0x16181Du32),
-        bg_hover: rgb(0x1A1D24u32),
-        bg_selected: rgb(0x1F232Cu32),
-        text_primary: rgb(0xECEEF2u32),
-        text_secondary: rgb(0x9BA1AEu32),
-        text_muted: rgb(0x868C9Au32),
-        faint: rgb(0x666C7Au32),
-        line_subtle: rgb(0x1E1F22u32),
-        line: rgb(0x2A2B2Eu32),
-        line_strong: rgb(0x3B3C3Fu32),
+        bg_base: rgb(0x0A0A0Cu32),
+        bg_rail: rgb(0x0C0C0Eu32),
+        bg_pane: rgb(0x111113u32),
+        bg_well: rgb(0x161619u32),
+        bg_float: rgb(0x18181Bu32),
+        bg_hover: rgb(0x1F1F23u32),
+        bg_selected: rgb(0x26262Bu32),
+        text_primary: rgb(0xEFEFF1u32),
+        text_secondary: rgb(0xA1A1AAu32),
+        text_muted: rgb(0x8E8E98u32),
+        faint: rgb(0x6A6A75u32),
+        line_subtle: rgb(0x1F1F23u32),
+        line: rgb(0x2C2C31u32),
+        line_strong: rgb(0x3E3E45u32),
         accent: rgb(0x6E7BF2u32),
         accent_fill: rgb(0x5E6AD2u32),
         on_accent: rgb(0xFFFFFFu32),
@@ -170,19 +170,19 @@ pub fn Palette.dark() -> Palette {
         on_danger: rgb(0xFFFFFFu32),
         protected: rgb(0x93A4B8u32),
         success: rgb(0x4CB782u32),
-        track: rgb(0x23262Du32),
-        measure: rgb(0x7F8698u32),
+        track: rgb(0x242429u32),
+        measure: rgb(0x82828Eu32),
         scrim: ui.Color.from_rgb(0x000000u32, 0.56),
-        tile_other: rgb(0x1A1C20u32),
+        tile_other: rgb(0x1B1B1Fu32),
         tints: [
-            rgb(0x1C2333u32),
-            rgb(0x17282Cu32),
-            rgb(0x1B2A23u32),
-            rgb(0x27291Cu32),
-            rgb(0x2D251Eu32),
-            rgb(0x2C2126u32),
-            rgb(0x262036u32),
-            rgb(0x20262Eu32),
+            rgb(0x1E2330u32),
+            rgb(0x19272Au32),
+            rgb(0x1B2822u32),
+            rgb(0x26271Du32),
+            rgb(0x2B241Eu32),
+            rgb(0x2A2025u32),
+            rgb(0x252032u32),
+            rgb(0x20242Au32),
         ],
         dots: [
             rgb(0x7385D6u32),
@@ -197,24 +197,24 @@ pub fn Palette.dark() -> Palette {
     }
 }
 
-/// Cool alabaster with near-black ink.
+/// Neutral alabaster with near-black ink.
 pub fn Palette.light() -> Palette {
     Palette {
         is_dark: false,
-        bg_base: rgb(0xF4F5F7u32),
-        bg_rail: rgb(0xF8F9FAu32),
+        bg_base: rgb(0xF5F5F7u32),
+        bg_rail: rgb(0xF7F7F9u32),
         bg_pane: rgb(0xFFFFFFu32),
-        bg_well: rgb(0xF8F9FAu32),
+        bg_well: rgb(0xF6F6F8u32),
         bg_float: rgb(0xFFFFFFu32),
-        bg_hover: rgb(0xF1F3F5u32),
-        bg_selected: rgb(0xE8ECF2u32),
-        text_primary: rgb(0x111318u32),
-        text_secondary: rgb(0x4F5665u32),
-        text_muted: rgb(0x5F6675u32),
-        faint: rgb(0x8A91A0u32),
-        line_subtle: rgb(0xECEDEEu32),
-        line: rgb(0xDDDFE1u32),
-        line_strong: rgb(0xC6C9CEu32),
+        bg_hover: rgb(0xEFEFF2u32),
+        bg_selected: rgb(0xE8E8ECu32),
+        text_primary: rgb(0x111114u32),
+        text_secondary: rgb(0x52525Bu32),
+        text_muted: rgb(0x63636Eu32),
+        faint: rgb(0x8E8E98u32),
+        line_subtle: rgb(0xECECEFu32),
+        line: rgb(0xDCDCE0u32),
+        line_strong: rgb(0xC4C4CCu32),
         accent: rgb(0x5E6AD2u32),
         accent_fill: rgb(0x5E6AD2u32),
         on_accent: rgb(0xFFFFFFu32),
@@ -225,10 +225,10 @@ pub fn Palette.light() -> Palette {
         on_danger: rgb(0xFFFFFFu32),
         protected: rgb(0x475569u32),
         success: rgb(0x1C7347u32),
-        track: rgb(0xE6E8ECu32),
-        measure: rgb(0x6B7282u32),
-        scrim: ui.Color.from_rgb(0x111318u32, 0.32),
-        tile_other: rgb(0xEEF0F3u32),
+        track: rgb(0xE6E6EAu32),
+        measure: rgb(0x6E6E78u32),
+        scrim: ui.Color.from_rgb(0x111114u32, 0.32),
+        tile_other: rgb(0xEFEFF2u32),
         tints: [
             rgb(0xE3E8F7u32),
             rgb(0xDCEEF1u32),
@@ -273,28 +273,49 @@ pub fn Palette.dot(p: Palette, slot: u8) -> ui.Color {
     p.dots[slot.to_u64() % CATEGORY_COUNT]
 }
 
-// Typography. Hierarchy comes from ink before size, and from size before weight.
+// Typography. OpenMono Nerd is registered into dedicated user face slots via `gui_fonts()` with
+// graceful fallback to the host face when OpenMono is not installed. Hierarchy comes from ink
+// before size, and from size before weight, tuned for OpenMono's 0.60 em monospace proportions.
 
-priv fn font_at(size: f32, face: u8) -> ui.Font {
-    ui.Font { size_pt: size, face, explicit_face: true }
+/// User face slots bound to OpenMono Nerd weights by `gui_fonts()`.
+pub const FACE_OPENMONO_REGULAR: u8 = ui.FACE_USER
+pub const FACE_OPENMONO_MEDIUM: u8 = ui.FACE_USER + 1u8
+pub const FACE_OPENMONO_SEMIBOLD: u8 = ui.FACE_USER + 2u8
+pub const FACE_OPENMONO_BOLD: u8 = ui.FACE_USER + 3u8
+
+/// Registers OpenMono Nerd (SIL OFL 1.1) for all four UI weights. When OpenMono is not present on
+/// a machine, `Window.font` resets each slot gracefully to the host's default face.
+pub fn gui_fonts() -> ui.app.FontSet {
+    let fs = ui.app.FontSet.new()
+    fs.add(FACE_OPENMONO_REGULAR, "OpenMono Nerd", ui.FACE_REGULAR)
+    fs.add(FACE_OPENMONO_MEDIUM, "OpenMono Nerd Medium", ui.FACE_MEDIUM)
+    fs.add(FACE_OPENMONO_SEMIBOLD, "OpenMono Nerd SemiBold", ui.FACE_SEMIBOLD)
+    fs.add(FACE_OPENMONO_BOLD, "OpenMono Nerd", ui.FACE_BOLD)
+    fs
 }
 
-pub fn font_caption() -> ui.Font { font_at(12.0, ui.FACE_REGULAR) }
-pub fn font_body() -> ui.Font { font_at(13.0, ui.FACE_REGULAR) }
-pub fn font_strong() -> ui.Font { font_at(13.0, ui.FACE_MEDIUM) }
-/// Sentences meant to be read, not scanned.
-pub fn font_prose() -> ui.Font { ui.Font { line_height: 20.0, ..font_at(14.0, ui.FACE_REGULAR) } }
-pub fn font_heading() -> ui.Font { font_at(14.0, ui.FACE_SEMIBOLD) }
-pub fn font_title() -> ui.Font { font_at(24.0, ui.FACE_SEMIBOLD) }
+priv fn font_at(size: f32, face: u8, line_height: f32, letter_spacing: f32) -> ui.Font {
+    ui.Font { size_pt: size, face, explicit_face: true, line_height, letter_spacing }
+}
 
-/// `f` with equal-width digits, for every size, count, percentage and date. The pinned release
-/// honors this on Android only; on Linux the columns also rely on right alignment.
+pub fn font_caption() -> ui.Font { font_at(11.5, FACE_OPENMONO_REGULAR, 16.0, 0.0) }
+/// Column headers and quiet section eyebrows.
+pub fn font_eyebrow() -> ui.Font { font_at(11.5, FACE_OPENMONO_MEDIUM, 16.0, 0.2) }
+pub fn font_body() -> ui.Font { font_at(12.5, FACE_OPENMONO_REGULAR, 17.5, 0.0) }
+pub fn font_strong() -> ui.Font { font_at(12.5, FACE_OPENMONO_MEDIUM, 17.5, -0.08) }
+/// Sentences meant to be read, not scanned.
+pub fn font_prose() -> ui.Font { font_at(13.5, FACE_OPENMONO_REGULAR, 20.0, 0.0) }
+pub fn font_heading() -> ui.Font { font_at(13.5, FACE_OPENMONO_SEMIBOLD, 19.0, -0.15) }
+pub fn font_title() -> ui.Font { font_at(22.0, FACE_OPENMONO_SEMIBOLD, 28.0, -0.4) }
+
+/// `f` with equal-width digits, for every size, count, percentage and date. OpenMono's fixed
+/// advance naturally aligns numeric columns on Linux as well.
 pub fn figures(f: ui.Font) -> ui.Font {
     ui.Font { tabular_digits: true, ..f }
 }
 
-/// Paths, digests, plan IDs and commands only.
-pub fn font_mono() -> ui.Font { font_at(12.0, ui.FACE_MONO) }
+/// Paths, digests, plan IDs and commands.
+pub fn font_mono() -> ui.Font { font_at(11.5, FACE_OPENMONO_REGULAR, 16.5, 0.0) }
 
 /// A text style: one font, one ink, nothing else.
 pub fn ink(font: ui.Font, color: ui.Color) -> ui.Style {
@@ -341,9 +362,13 @@ pub fn button_style(p: Palette, kind: ButtonKind) -> ui.Style {
     let step = if p.is_dark { ui.Color.from_rgb(0xFFFFFFu32, 1.0) } else { ui.Color.from_rgb(0x000000u32, 1.0) }
     match kind {
         .Primary => ui.Style {
+            pad: ui.Insets.xy(14.0, SP_4),
             bg: .Some(p.accent_fill),
-            hover_bg: .Some(ui.Color.over_srgb(p.accent_fill, ui.Color.from_rgb(0x000000u32, 1.0), 0.10)),
-            pressed_bg: .Some(ui.Color.over_srgb(p.accent_fill, ui.Color.from_rgb(0x000000u32, 1.0), 0.18)),
+            hover_bg: .Some(ui.Color.over_srgb(p.accent_fill, ui.Color.from_rgb(0xFFFFFFu32, 1.0), 0.08)),
+            pressed_bg: .Some(ui.Color.over_srgb(p.accent_fill, ui.Color.from_rgb(0x000000u32, 1.0), 0.14)),
+            border_w: 1.0,
+            border: .Some(ui.Color.over_srgb(p.accent_fill, ui.Color.from_rgb(0xFFFFFFu32, 1.0), 0.18)),
+            hover_border: .Some(ui.Color.over_srgb(p.accent_fill, ui.Color.from_rgb(0xFFFFFFu32, 1.0), 0.24)),
             color: .Some(p.on_accent),
             ..base
         },
@@ -366,9 +391,13 @@ pub fn button_style(p: Palette, kind: ButtonKind) -> ui.Style {
             ..base
         },
         .Danger => ui.Style {
+            pad: ui.Insets.xy(14.0, SP_4),
             bg: .Some(p.danger_fill),
-            hover_bg: .Some(ui.Color.over_srgb(p.danger_fill, ui.Color.from_rgb(0x000000u32, 1.0), 0.10)),
-            pressed_bg: .Some(ui.Color.over_srgb(p.danger_fill, ui.Color.from_rgb(0x000000u32, 1.0), 0.18)),
+            hover_bg: .Some(ui.Color.over_srgb(p.danger_fill, ui.Color.from_rgb(0xFFFFFFu32, 1.0), 0.08)),
+            pressed_bg: .Some(ui.Color.over_srgb(p.danger_fill, ui.Color.from_rgb(0x000000u32, 1.0), 0.14)),
+            border_w: 1.0,
+            border: .Some(ui.Color.over_srgb(p.danger_fill, ui.Color.from_rgb(0xFFFFFFu32, 1.0), 0.16)),
+            hover_border: .Some(ui.Color.over_srgb(p.danger_fill, ui.Color.from_rgb(0xFFFFFFu32, 1.0), 0.22)),
             color: .Some(p.on_danger),
             ..base
         },
@@ -406,16 +435,16 @@ pub fn field_style(p: Palette, empty: bool) -> ui.Style {
     }
 }
 
-/// Palettes, sheets and the floating bar: one step up the ladder, one hairline, one soft shadow.
+/// Palettes, sheets and the floating bar: one step up the ladder, one crisp hairline, one soft shadow.
 pub fn float_style(p: Palette, radius: f32) -> ui.Style {
     ui.Style {
         radius,
         bg: .Some(p.bg_float),
         border_w: 1.0,
-        border: .Some(p.line),
+        border: .Some(if p.is_dark { rgb(0x303036u32) } else { p.line }),
         shadow_blur: 28.0,
         shadow_dy: 10.0,
-        shadow_alpha: if p.is_dark { 0.42 } else { 0.16 },
+        shadow_alpha: if p.is_dark { 0.46 } else { 0.14 },
         ..ui.Style {}
     }
 }

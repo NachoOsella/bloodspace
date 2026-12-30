@@ -45,7 +45,7 @@ pub fn fit<Msg>(mut v: ui.View<Msg>, text: str, font: ui.Font, max_w: f32, keep_
     }
     let chars = starts.len()
     // One measurement per string: scale by the average advance, with room for the ellipsis.
-    let room = (chars.to_f32() * (max_w / full) * 0.96).to_u64()
+    let room = (chars.to_f32() * (max_w / full) * 0.95).to_u64()
     if room <= 2u64 { return "…" }
     let keep = std.num.min<u64>(room - 1u64, chars - 1u64)
     let tail = if keep_end { keep * 3u64 / 5u64 } else { 0u64 }
@@ -64,7 +64,7 @@ pub fn heading<Msg>(mut v: ui.View<Msg>, key: str, label: str, p: Palette) {
 
 /// A quiet label over a group of facts or controls.
 pub fn eyebrow<Msg>(mut v: ui.View<Msg>, key: str, label: str, p: Palette) {
-    line(mut v, key, label, ink(font_caption(), p.text_muted))
+    line(mut v, key, label, ink(font_eyebrow(), p.text_muted))
     v.describe_heading()
 }
 
