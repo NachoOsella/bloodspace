@@ -185,6 +185,9 @@ priv fn check_token(
     if !bloodspace.plan.verify_plan_integrity(plan) {
         fail bloodspace.core.AppError.StalePlan { message: "plan digest does not match its contents" }
     }
+    if !(plan.status is .Ready) {
+        fail bloodspace.core.AppError.StalePlan { message: "plan is no longer ready for execution" }
+    }
     if now_ns >= plan.expires_at_ns {
         fail bloodspace.core.AppError.StalePlan { message: "plan has expired" }
     }

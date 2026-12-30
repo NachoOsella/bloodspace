@@ -162,6 +162,29 @@ test "apply refuses missing, revoked, expired, drifted and forged authorization"
     }
 }
 
+test "a non-ready plan is rejected even with an otherwise valid approval" {
+    provide { std.sys.Host, std.os.Libc, bloodspace.platform.linux.LinuxSys } {
+        let tmp = std.test.TempDir.with_prefix("bs-reuse-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let home = "${tmp.path()}/home"
+        let target = "${home}/work/ready.bin"
+        bloodspace.detect.fixture_write(target, "payload")?
+        let ctx = context(home)
+        let t0 = now()
+        let cands: Vec<bloodspace.core.Candidate> = [candidate(target, "${home}/work")?]
+        let plan = plan_of(cands, "conservative", ctx, t0)?
+        let token = approve(plan, ctx, t0)?
+        let statuses: Vec<bloodspace.core.PlanStatus> = [.Applied, .Partial, .Blocked, .Stale, .Expired]
+        for st in statuses {
+            let reused = plan.clone()
+            reused.status = st
+            assert outcome(try apply_plan(reused, .Some(token.clone()), ctx, t0)) == "stale_plan"
+        }
+        assert read(target) == "payload"
+        assert !exists("${ctx.trash_dir}/files/ready.bin")
+    }
+}
+
 test "authorization key is private and stable" {
     provide { std.sys.Host } {
         let tmp = std.test.TempDir.with_prefix("bs-key-")?
