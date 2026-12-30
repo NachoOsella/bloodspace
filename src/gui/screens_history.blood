@@ -1,0 +1,367 @@
+/// History and Settings: what changed over time, and how the engine is configured.
+namespace bloodspace.gui
+
+pub fn draw_history(s: GuiState, p: Palette, compact: bool, mut v: ui.View<GuiMsg>) {
+    page(mut v, "history", s, compact, 1280.0) { mut v, w =>
+        growth(s, p, w, mut v)
+        if w >= 900.0 {
+            let left = ((w - SP_48) * 0.4).round()
+            v.row("columns", ui.Box { gap: SP_48, align: .Start }) { mut v =>
+                v.col("scans", ui.Box { w: .Fixed { pt: left } }) { mut v => snapshots(s, p, left, mut v) }
+                v.col("work", ui.Box { w: .Fixed { pt: w - SP_48 - left } }) { mut v => operations(s, p, w - SP_48 - left, mut v) }
+            }
+        } else {
+            operations(s, p, w, mut v)
+            snapshots(s, p, w, mut v)
+        }
+    }
+}
+
+/// The answer first (how much, over which dates), then the places that explain it. The rows always
+/// add up to the headline.
+priv fn growth(s: GuiState, p: Palette, w: f32, mut v: ui.View<GuiMsg>) {
+    v.col("growth", ui.Box { gap: SP_16 }) { mut v =>
+        if s.data.snapshots.len() < 2u64 {
+            para(mut v, "none", g(s.locale, .GrowthEmpty), ink(font_body(), p.text_secondary))
+            return
+        }
+        let now = s.data.snapshots[0u64]
+        let then = s.data.snapshots[1u64]
+        let alloc = s.use_allocated_size
+        let a = if alloc { now.stats.total_allocated_bytes } else { now.stats.total_logical_bytes }
+        let b = if alloc { then.stats.total_allocated_bytes } else { then.stats.total_logical_bytes }
+        let grew = a >= b
+        let amount = if grew { a - b } else { b - a }
+        v.col("answer", ui.Box { gap: SP_4 }) { mut v =>
+            let title = if amount == 0u64 { same_text(s.locale, now.root_path) } else { change_text(s.locale, now.root_path, grew, bytes_text(s, amount)) }
+            para(mut v, "title", title, ink(font_tabular_title(), p.text_primary))
+            v.describe_heading()
+            para(mut v, "span", between_text(s.locale, date_text(then.started_at_ns), date_text(now.started_at_ns)), ink(font_tabular(), p.text_secondary))
+        }
+        if !(now.status is .Complete) || !(then.status is .Complete) { para(mut v, "partial", g(s.locale, .GrowthPartial), ink(font_body(), p.warning)) }
+        if s.data.growth.is_empty() { return }
+        let table_w = std.num.min<f32>(w, 800.0)
+        let cell: f32 = 96.0
+        v.col("table", ui.Box { w: .Fixed { pt: table_w } }) { mut v =>
+            let head = ink(font_caption(), p.text_muted)
+            v.row("head", ui.Box { h: .Fixed { pt: 28.0 }, gap: SP_12, align: .Center }) { mut v =>
+                para(mut v, "path", g(s.locale, .Location), head)
+                num_cell(mut v, "before", g(s.locale, .GrowthBefore), cell, head)
+                num_cell(mut v, "after", g(s.locale, .GrowthAfter), cell, head)
+                num_cell(mut v, "delta", g(s.locale, .GrowthChange), cell, head)
+            }
+            let listed: i64 = 0i64
+            for i in 0u64..s.data.growth.len() {
+                let e = s.data.growth[i]
+                let delta = if alloc { e.delta_allocated_bytes } else { e.delta_logical_bytes }
+                listed += delta
+                v.row_ix(i, ui.Box { h: .Fixed { pt: ROW_H }, gap: SP_12, align: .Center }) { mut v =>
+                    let path = fit(mut v, e.path, font_body(), table_w - (cell + SP_12) * 3.0, true)
+                    para(mut v, "path", path, ink(font_body(), p.text_primary))
+                    num_cell(mut v, "before", bytes_text(s, if alloc { e.before_allocated_bytes } else { e.before_logical_bytes }), cell, ink(font_tabular(), p.text_secondary))
+                    num_cell(mut v, "after", bytes_text(s, if alloc { e.after_allocated_bytes } else { e.after_logical_bytes }), cell, ink(font_tabular(), p.text_secondary))
+                    // The sign carries the direction; growth is not a fault, so it gets no alarm color.
+                    num_cell(mut v, "delta", bloodspace.core.format_signed_bytes(delta, s.unit_base), cell, ink(font_tabular_strong(), p.text_primary))
+                }
+            }
+            let rest = a.to_i64() - b.to_i64() - listed
+            if rest != 0i64 {
+                v.row("rest", ui.Box { h: .Fixed { pt: ROW_H }, gap: SP_12, align: .Center }) { mut v =>
+                    para(mut v, "path", g(s.locale, .GrowthRest), ink(font_body(), p.text_secondary))
+                    num_cell(mut v, "delta", bloodspace.core.format_signed_bytes(rest, s.unit_base), cell, ink(font_tabular_strong(), p.text_primary))
+                }
+            }
+        }
+    }
+}
+
+/// Finished scans need no mark. Anything else says what it is.
+priv fn snapshot_word(st: bloodspace.core.SnapshotStatus) -> Option<GuiText> {
+    match st {
+        .Complete => .None,
+        .Partial => .Some(.SnapPartial),
+        .Cancelled => .Some(.SnapCancelled),
+        .Invalidated => .Some(.SnapInvalid),
+        .InProgress => .Some(.SnapRunning),
+    }
+}
+
+priv fn snapshots(s: GuiState, p: Palette, w: f32, mut v: ui.View<GuiMsg>) {
+    v.col("snapshots", ui.Box { gap: SP_4 }) { mut v =>
+        heading(mut v, "title", g(s.locale, .Snapshots), p)
+        if s.data.snapshots.is_empty() { para(mut v, "none", g(s.locale, .SnapshotsEmpty), ink(font_body(), p.text_secondary)) }
+        for i in 0u64..s.data.snapshots.len() {
+            let snap = s.data.snapshots[i]
+            v.row_ix(i, ui.Box { gap: SP_12, align: .Start, pad: ui.Insets.xy(0.0, SP_8) }) { mut v =>
+                v.col("when", ui.Box { gap: 2.0 }) { mut v =>
+                    para(mut v, "date", moment_text(snap.completed_at_ns ?? snap.started_at_ns), ink(font_tabular(), p.text_primary))
+                    let root = fit(mut v, snap.root_path, font_caption(), w - 208.0, true)
+                    para(mut v, "root", root, ink(font_caption(), p.text_muted))
+                }
+                if snapshot_word(snap.status) is .Some(word) { tag(mut v, "status", .Alert, g(s.locale, word), p.warning) }
+                num_cell(mut v, "bytes", bytes_text(s, snap.stats.total_allocated_bytes), 88.0, ink(font_tabular(), p.text_primary))
+            }
+        }
+    }
+}
+
+priv fn operations(s: GuiState, p: Palette, w: f32, mut v: ui.View<GuiMsg>) {
+    v.col("operations", ui.Box { gap: SP_4 }) { mut v =>
+        heading(mut v, "title", bloodspace.i18n.t(s.locale, .NavCleanup), p)
+        if s.data.operations.is_empty() { para(mut v, "none", g(s.locale, .OperationsEmpty), ink(font_body(), p.text_secondary)) }
+        for i in 0u64..s.data.operations.len() {
+            let op = s.data.operations[i]
+            let open = match s.selected_operation_id { .Some(id) => id == op.operation_id, .None => false }
+            v.col_bytes(std.bytes.of_str(op.operation_id), ui.Box { gap: SP_8 }) { mut v => operation(s, p, w, op, open, mut v) }
+        }
+    }
+}
+
+priv fn operation(s: GuiState, p: Palette, w: f32, op: bloodspace.core.OperationRecord, open: bool, mut v: ui.View<GuiMsg>) {
+    let word: GuiText = match outcome_kind(op) {
+        .Running => .OutcomeRunning,
+        .Success => .OutcomeSuccess,
+        .Partial => .OutcomePartial,
+        .NothingChanged => .OutcomeFailed,
+    }
+    v.row("line", ui.Box { gap: SP_12, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(0.0, SP_8), ..row_style(p, false, s.reduced_motion) }) }) { mut v =>
+        v.on_click(.SelectOperation { id: op.operation_id.clone() })
+        v.describe(if open { ui.EXPANDED } else { 0u8 }, "")
+        v.col("when", ui.Box { gap: 2.0 }) { mut v =>
+            para(mut v, "date", moment_text(op.started_at_ns), ink(font_tabular(), p.text_primary))
+            para(mut v, "state", "${g(s.locale, word)}, ${done_text(s.locale, op.items_succeeded, op.items.len())}", ink(font_tabular_caption(), p.text_secondary))
+        }
+        v.col("change", ui.Box { w: .Fixed { pt: 176.0 }, gap: 2.0 }) { mut v =>
+            num_cell(mut v, "delta", observed_text(s, op), 176.0, ink(font_tabular(), p.text_primary))
+            num_cell(mut v, "label", g(s.locale, .ObservedLabel), 176.0, ink(font_caption(), p.text_muted))
+        }
+        draw_icon(mut v, "open", if open { .ChevronUp } else { .ChevronDown }, 16.0, p.text_muted)
+    }
+    if open {
+        v.col("detail", ui.Box { gap: SP_8, pad: ui.Insets { left: SP_16, top: 0.0, right: 0.0, bottom: SP_16 } }) { mut v =>
+            journal_items(s, p, w - SP_16, op, mut v)
+            restore_line(s, p, op, mut v)
+        }
+    }
+}
+
+/// Restore is offered only while something in the operation is still in Trash. Otherwise the reason
+/// is written out instead of showing a dead button.
+priv fn restore_line(s: GuiState, p: Palette, op: bloodspace.core.OperationRecord, mut v: ui.View<GuiMsg>) {
+    let deleted = false
+    for it in op.items { if it.state is .Deleted { deleted = true } }
+    v.row("restore", ui.Box { gap: SP_16, align: .Center }) { mut v =>
+        if operation_restorable(op) {
+            btn(mut v, "restore", bloodspace.i18n.t(s.locale, .ActionRestore), .Secondary, p, .RestoreOperation { id: op.operation_id.clone() })
+            if deleted { para(mut v, "final", g(s.locale, .RestorePartial), ink(font_caption(), p.text_secondary)) }
+        } else {
+            para(mut v, "final", g(s.locale, if deleted { .NothingDeletedBack } else { .NotRestorable }), ink(font_body(), p.text_secondary))
+        }
+    }
+}
+
+// Settings: a two-column form. The left column names the subject, the right column holds controls.
+
+priv const FORM_LABEL_W: f32 = 176.0
+
+pub fn draw_settings(s: GuiState, p: Palette, compact: bool, mut v: ui.View<GuiMsg>) {
+    page(mut v, "settings", s, compact, 840.0) { mut v, w =>
+        let cw = w - FORM_LABEL_W - SP_32
+        diagnostics(s, p, mut v)
+        section(mut v, "look", g(s.locale, .Appearance), cw, p) { mut v => appearance(s, p, mut v) }
+        section(mut v, "scan", g(s.locale, .Scanning), cw, p) { mut v =>
+            path_editor(s, p, "roots", s.data.config.scan.roots, s.root_draft, g(s.locale, .AddFolder), false, cw, mut v)
+            if s.data.config.scan.roots.is_empty() { para(mut v, "none", g(s.locale, .ScanRootsEmpty), ink(font_body(), p.text_secondary)) }
+            switch_row(mut v, "mounts", g(s.locale, .CrossMounts), on_word(s, s.data.config.scan.cross_mounts), s.data.config.scan.cross_mounts, p, s.reduced_motion, .ToggleCrossMounts)
+            para(mut v, "links", g(s.locale, .SymlinksNever), ink(font_caption(), p.text_muted))
+        }
+        section(mut v, "protect", g(s.locale, .ProtectedPaths), cw, p) { mut v =>
+            path_editor(s, p, "paths", s.data.config.protected.paths, s.protected_draft, g(s.locale, .AddProtected), true, cw, mut v)
+            para(mut v, "note", g(s.locale, .ProtectedNote), ink(font_caption(), p.text_muted))
+        }
+        section(mut v, "clean", g(s.locale, .Profile), cw, p) { mut v => profiles(s, p, mut v) }
+        section(mut v, "expert", "", cw, p) { mut v =>
+            v.row("line", ui.Box {}) { mut v =>
+                btn(mut v, "toggle", if s.settings_expert_open { g(s.locale, .ExpertHide) } else { g(s.locale, .ExpertShow) }, .Secondary, p, .ToggleExpert)
+                v.describe(if s.settings_expert_open { ui.EXPANDED } else { 0u8 }, "")
+            }
+        }
+        if s.settings_expert_open {
+            section(mut v, "rules", g(s.locale, .Rules), cw, p) { mut v => rules(s, p, mut v) }
+            section(mut v, "limits", g(s.locale, .IndexLimits), cw, p) { mut v =>
+                stepper(s, p, "days", g(s.locale, .LimRetention), s.data.config.history.retention_days, .RetentionDays, mut v)
+                stepper(s, p, "snaps", g(s.locale, .LimSnapshots), s.data.config.history.max_snapshots, .MaxSnapshots, mut v)
+                stepper(s, p, "size", g(s.locale, .LimIndex), s.data.config.history.max_index_mb, .MaxIndexMb, mut v)
+                stepper(s, p, "workers", g(s.locale, .LimWorkers), s.data.config.scan.max_workers, .MaxWorkers, mut v)
+            }
+        }
+    }
+}
+
+priv fn on_word(s: GuiState, on: bool) -> str { g(s.locale, if on { .On } else { .Off }) }
+
+priv fn section(mut v: ui.View<GuiMsg>, key: str, title: str, content_w: f32, p: Palette, body: |mut ui.View<GuiMsg>| -> ()) {
+    v.row(key, ui.Box { gap: SP_32, align: .Start }) { mut v =>
+        v.col("name", ui.Box { w: .Fixed { pt: FORM_LABEL_W }, pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            if !title.is_empty() { heading(mut v, "title", title, p) }
+        }
+        v.col("controls", ui.Box { w: .Fixed { pt: content_w }, gap: SP_8 }) { mut v => body(mut v) }
+    }
+}
+
+/// Configuration problems first, each with the place to fix.
+priv fn diagnostics(s: GuiState, p: Palette, mut v: ui.View<GuiMsg>) {
+    if s.data.config_diagnostics.is_empty() { return }
+    v.col("diagnostics", ui.Box { gap: SP_8 }) { mut v =>
+        notice(mut v, "title", .Danger, g(s.locale, .ConfigInvalid), "", p)
+        for i in 0u64..s.data.config_diagnostics.len() {
+            let d = s.data.config_diagnostics[i]
+            v.row_ix(i, ui.Box { gap: SP_16, align: .Start, pad: ui.Insets { left: 28.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                let place = if d.line > 0u64 { "${d.location}:${d.line}:${d.col}" } else { d.location.clone() }
+                v.text_box("place", place, .Fixed { pt: 220.0 }, .Hug, v.style(ink(font_mono(), p.text_secondary)))
+                para(mut v, "why", d.reason, ink(font_body(), p.text_primary))
+            }
+        }
+    }
+}
+
+priv fn choice_row(mut v: ui.View<GuiMsg>, key: str, label: str, p: Palette, body: |mut ui.View<GuiMsg>| -> ()) {
+    v.row(key, ui.Box { h: .Fixed { pt: 40.0 }, gap: SP_16, align: .Center }) { mut v =>
+        para(mut v, "label", label, ink(font_body(), p.text_primary))
+        segment_group(mut v, "choices", p, body)
+    }
+}
+
+priv fn appearance(s: GuiState, p: Palette, mut v: ui.View<GuiMsg>) {
+    v.row("theme", ui.Box { gap: SP_16, align: .Start, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: SP_8 } }) { mut v =>
+        theme_choice(s, p, "light", g(s.locale, .ThemeLight), .Light, mut v)
+        theme_choice(s, p, "dark", g(s.locale, .ThemeDark), .Dark, mut v)
+        theme_choice(s, p, "system", g(s.locale, .ThemeSystem), .System, mut v)
+    }
+    choice_row(mut v, "language", g(s.locale, .Language), p) { mut v =>
+        segment(mut v, "en", "English", s.locale is .En, p, .SetLocale { locale: .En })
+        segment(mut v, "es", "Español", s.locale is .Es, p, .SetLocale { locale: .Es })
+    }
+    // Each unit choice shows the same real size written its way.
+    let sample: u64 = match active_volume(s.data) { .Some(vol) => vol.total_bytes, .None => 512110190592u64 }
+    choice_row(mut v, "units", g(s.locale, .SizeUnits), p) { mut v =>
+        segment(mut v, "binary", "${g(s.locale, .UnitBinary)}, ${bloodspace.core.format_bytes(sample, .Binary)}", s.unit_base is .Binary, p, .SetUnitBase { base: .Binary })
+        segment(mut v, "decimal", "${g(s.locale, .UnitDecimal)}, ${bloodspace.core.format_bytes(sample, .Decimal)}", s.unit_base is .Decimal, p, .SetUnitBase { base: .Decimal })
+    }
+    switch_row(mut v, "motion", g(s.locale, .ReducedMotion), on_word(s, s.reduced_motion), s.reduced_motion, p, s.reduced_motion, .SetReducedMotion { on: !s.reduced_motion })
+}
+
+/// A theme drawn with its own colors: rail, map and ink, so the choice shows the real difference.
+priv fn theme_choice(s: GuiState, p: Palette, key: str, label: str, mode: ThemeMode, mut v: ui.View<GuiMsg>) {
+    let on = s.theme_mode == mode
+    v.col(key, ui.Box { w: .Fixed { pt: 136.0 }, gap: SP_8 }) { mut v =>
+        v.on_click(.SetTheme { mode })
+        v.describe_radio(on)
+        v.describe_click_label(label)
+        let edge = v.style(ui.Style { radius: 8.0, bg: .Some(ui.Color.clear()), border_w: 2.0, border: .Some(if on { p.accent } else { p.border_subtle }), pad: ui.Insets.all(4.0), ..ui.Style {} })
+        v.row("frame", ui.Box { w: .Fixed { pt: 136.0 }, h: .Fixed { pt: 88.0 }, style: edge }) { mut v =>
+            v.decorative()
+            match mode {
+                .System => { mini_window(mut v, "a", Palette.light(), 64.0); mini_window(mut v, "b", Palette.dark(), 64.0) }
+                _ => mini_window(mut v, "a", Palette.resolve(mode, false), 128.0),
+            }
+        }
+        txt(mut v, "name", label, ink(if on { font_body_strong() } else { font_body() }, if on { p.text_primary } else { p.text_secondary }))
+    }
+}
+
+priv fn mini_window(mut v: ui.View<GuiMsg>, key: str, q: Palette, w: f32) {
+    v.row(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 80.0 }, style: v.style(ui.Style { bg: .Some(q.bg_canvas), ..ui.Style {} }) }) { mut v =>
+        v.col("rail", ui.Box { w: .Fixed { pt: 18.0 }, h: .Fill, gap: 4.0, style: v.style(ui.Style { bg: .Some(q.bg_rail), pad: ui.Insets { left: 4.0, top: 8.0, right: 4.0, bottom: 0.0 }, ..ui.Style {} }) }) { mut v =>
+            for i in 0u64..3u64 { v.row_ix(i, ui.Box { h: .Fixed { pt: 3.0 }, style: v.style(ui.Style { radius: 1.5, bg: .Some(if i == 0u64 { q.text_primary } else { q.text_muted }), ..ui.Style {} }) }) { mut _v => } }
+        }
+        let inner = w - 18.0 - 12.0
+        v.col("body", ui.Box { h: .Fill, gap: 6.0, pad: ui.Insets.xy(6.0, 8.0) }) { mut v =>
+            v.rect("line", ui.Box { w: .Fixed { pt: inner * 0.6 }, h: .Fixed { pt: 4.0 }, style: v.style(ui.Style { radius: 2.0, bg: .Some(q.text_primary), ..ui.Style {} }) })
+            v.row("map", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+                v.rect("one", ui.Box { w: .Fixed { pt: inner * 0.45 }, h: .Fill, style: v.style(ui.Style { radius: 2.0, bg: .Some(q.category(0u8)), ..ui.Style {} }) })
+                v.rect("two", ui.Box { w: .Fixed { pt: inner * 0.25 }, h: .Fill, style: v.style(ui.Style { radius: 2.0, bg: .Some(q.category(1u8)), ..ui.Style {} }) })
+                v.rect("three", ui.Box { h: .Fill, style: v.style(ui.Style { radius: 2.0, bg: .Some(q.category(2u8)), ..ui.Style {} }) })
+            }
+        }
+    }
+}
+
+priv fn path_editor(s: GuiState, p: Palette, key: str, paths: [str], draft: str, hint: str, protect: bool, w: f32, mut v: ui.View<GuiMsg>) {
+    v.col(key, ui.Box { gap: SP_4 }) { mut v =>
+        for i in 0u64..paths.len() {
+            v.row_ix(i, ui.Box { h: .Fixed { pt: CONTROL_H }, gap: SP_12, align: .Center }) { mut v =>
+                let shown = fit(mut v, paths[i], font_mono(), w - 110.0, true)
+                para(mut v, "path", shown, ink(font_mono(), p.text_primary))
+                let msg: GuiMsg = if protect { .RemoveProtectedPath { path: paths[i].clone() } } else { .RemoveScanRoot { path: paths[i].clone() } }
+                btn(mut v, "remove", g(s.locale, .Remove), .Quiet, p, move msg)
+            }
+        }
+        v.row("add", ui.Box { gap: SP_8, align: .Center }) { mut v =>
+            v.field("draft", hint, draft, ui.FieldSpec { h: .Fixed { pt: CONTROL_H }, style: v.style(ui.Style { font: font_mono(), ..field_style(p, draft.is_empty()) }), ..ui.FieldSpec {} }) { move text =>
+                if protect { GuiMsg.EditProtectedDraft { text: move text } } else { GuiMsg.EditRootDraft { text: move text } }
+            }
+            v.on_key(.Enter, ui.Mods {}, if protect { .AddProtectedPath } else { .AddScanRoot })
+            if draft.trim().is_empty() { btn_disabled(mut v, "button", g(s.locale, .Add), p) }
+            else { btn(mut v, "button", g(s.locale, .Add), .Secondary, p, if protect { .AddProtectedPath } else { .AddScanRoot }) }
+        }
+    }
+}
+
+priv fn profiles(s: GuiState, p: Palette, mut v: ui.View<GuiMsg>) {
+    for prof in s.data.config.profiles {
+        let on = prof.name == s.active_profile
+        v.row_bytes(std.bytes.of_str(prof.name), ui.Box { gap: SP_12, align: .Start, style: v.style(ui.Style { pad: ui.Insets.xy(0.0, SP_4), ..row_style(p, false, s.reduced_motion) }) }) { mut v =>
+            v.on_click(.SetProfile { name: prof.name.clone() })
+            v.describe_radio(on)
+            v.col("mark", ui.Box { w: .Hug, pad: ui.Insets { left: 0.0, top: 2.0, right: 0.0, bottom: 0.0 } }) { mut v => radio_dot(mut v, "dot", on, p) }
+            v.col("what", ui.Box { gap: 2.0 }) { mut v =>
+                para(mut v, "name", profile_text(s.locale, prof.name), ink(font_body(), p.text_primary))
+                let acts = ""
+                for a in prof.allowed_actions {
+                    if !acts.is_empty() { acts.push(", ") }
+                    acts.push(action_text(s.locale, a))
+                }
+                acts.push(". ${g(s.locale, .MaxRiskLabel)}: ${risk_label(s.locale, prof.max_risk)}")
+                para(mut v, "acts", acts, ink(font_caption(), p.text_muted))
+            }
+        }
+    }
+}
+
+/// Highest risk a rule can propose, from its action alone.
+priv fn rule_risk(r: bloodspace.config.RuleConfig) -> bloodspace.core.RiskLevel {
+    match r.action {
+        .SuggestOnly => .Informational,
+        .Trash => .Review,
+        .DeletePermanent | .ToolManaged => .HighRisk,
+        .Blocked => .Protected,
+    }
+}
+
+priv fn rules(s: GuiState, p: Palette, mut v: ui.View<GuiMsg>) {
+    v.col("list", ui.Box { gap: SP_16 }) { mut v =>
+        for r in s.data.config.rules {
+            v.col_bytes(std.bytes.of_str(r.id), ui.Box { gap: 2.0 }) { mut v =>
+                switch_row(mut v, "enabled", detector_text(s.locale, r.detector), on_word(s, r.enabled), r.enabled, p, s.reduced_motion, .ToggleRule { id: r.id.clone() })
+                para(mut v, "what", rule_text(s.locale, r), ink(font_body(), p.text_secondary))
+                let scope = if r.roots.is_empty() { g(s.locale, .RuleScopeAll) } else { std.text.join(r.roots, ", ") }
+                if r.min_size_bytes > 0u64 { scope.push(", ${g(s.locale, .RuleMinSize)} ${bytes_text(s, r.min_size_bytes)}") }
+                if r.project_inactive_days > 0u64 { scope.push(", ${r.project_inactive_days} ${g(s.locale, .RuleInactive)}") }
+                let source: GuiText = match r.source { .BuiltIn => .RuleBuiltIn, .User => .RuleUser, .Profile => .RuleProfile }
+                let found = for m in s.data.rule_matches { if m.rule_id == r.id { break matches_text(s.locale, count_text(s.locale, m.match_count), bytes_text(s, m.matched_bytes)) } } else { g(s.locale, .RuleNoPreview) }
+                para(mut v, "scope", "${g(s.locale, .RuleScope)}: ${scope}", ink(font_tabular_caption(), p.text_muted))
+                para(mut v, "terms", "${g(s.locale, .RiskLabel)}: ${risk_label(s.locale, rule_risk(r))}. ${action_text(s.locale, r.action)}, ${g(s.locale, source)}, ${found}", ink(font_tabular_caption(), p.text_muted))
+            }
+        }
+    }
+}
+
+priv fn stepper(s: GuiState, p: Palette, key: str, label: str, value: u64, field: LimitField, mut v: ui.View<GuiMsg>) {
+    v.row(key, ui.Box { h: .Fixed { pt: 36.0 }, gap: SP_4, align: .Center }) { mut v =>
+        para(mut v, "label", label, ink(font_body(), p.text_primary))
+        icon_btn(mut v, "down", .Minus, "${g(s.locale, .Decrease)}: ${label}", p, .AdjustLimit { field, up: false })
+        num_cell(mut v, "value", count_text(s.locale, value), 48.0, ink(font_tabular_strong(), p.text_primary))
+        icon_btn(mut v, "up", .Plus, "${g(s.locale, .Increase)}: ${label}", p, .AdjustLimit { field, up: true })
+    }
+}
