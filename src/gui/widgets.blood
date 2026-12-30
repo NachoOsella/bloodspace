@@ -1,0 +1,329 @@
+/// Small controls and the original stroke icon set shared by every screen.
+///
+/// Icons are drawn on a 16-unit grid with round caps, so they scale with the display and carry no
+/// third-party assets.
+namespace bloodspace.gui
+
+@derive(Copy, Eq, Show)
+pub enum Icon {
+    Overview,
+    Explorer,
+    Cleanup,
+    Duplicates,
+    History,
+    Settings,
+    Folder,
+    File,
+    Info,
+    Eye,
+    Alert,
+    Lock,
+    Check,
+    Cross,
+    ChevronDown,
+    ChevronUp,
+    Shared,
+    More,
+    Plus,
+    Minus,
+}
+
+priv const TAU: f32 = 6.2831855
+
+priv struct Pen {
+    k: f32
+    st: ui.canvas.StrokeStyle
+}
+
+priv fn seg(mut c: ui.canvas.Ctx, pen: Pen, x0: f32, y0: f32, x1: f32, y1: f32) {
+    c.line(ui.canvas.Pt.new(x0 * pen.k, y0 * pen.k), ui.canvas.Pt.new(x1 * pen.k, y1 * pen.k), pen.st)
+}
+
+priv fn frame_rect(mut c: ui.canvas.Ctx, pen: Pen, x: f32, y: f32, w: f32, h: f32) {
+    seg(mut c, pen, x, y, x + w, y)
+    seg(mut c, pen, x + w, y, x + w, y + h)
+    seg(mut c, pen, x + w, y + h, x, y + h)
+    seg(mut c, pen, x, y + h, x, y)
+}
+
+priv fn ring(mut c: ui.canvas.Ctx, pen: Pen, x: f32, y: f32, r: f32, a0: f32, a1: f32) {
+    c.arc(ui.canvas.Pt.new(x * pen.k, y * pen.k), r * pen.k, a0, a1, pen.st)
+}
+
+priv fn paint_icon(mut c: ui.canvas.Ctx, icon: Icon, size: f32, color: ui.Color) {
+    let pen = Pen {
+        k: size / 16.0,
+        st: ui.canvas.StrokeStyle { width: 1.4 * size / 16.0, ink: color, caps: ui.CAP_ROUND, ..ui.canvas.StrokeStyle {} },
+    }
+    match icon {
+        .Overview => {
+            ring(mut c, pen, 8.0, 8.0, 5.6, 0.0, TAU)
+            seg(mut c, pen, 8.0, 8.0, 8.0, 2.4)
+            seg(mut c, pen, 8.0, 8.0, 12.6, 11.0)
+        }
+        .Explorer => {
+            frame_rect(mut c, pen, 2.4, 2.8, 11.2, 10.4)
+            seg(mut c, pen, 8.6, 2.8, 8.6, 13.2)
+            seg(mut c, pen, 8.6, 8.4, 13.6, 8.4)
+        }
+        .Cleanup => {
+            seg(mut c, pen, 2.8, 4.4, 13.2, 4.4)
+            seg(mut c, pen, 6.2, 2.4, 9.8, 2.4)
+            seg(mut c, pen, 4.2, 4.4, 4.9, 13.4)
+            seg(mut c, pen, 11.8, 4.4, 11.1, 13.4)
+            seg(mut c, pen, 4.9, 13.4, 11.1, 13.4)
+        }
+        .Duplicates => {
+            frame_rect(mut c, pen, 2.4, 2.4, 7.8, 7.8)
+            seg(mut c, pen, 5.8, 13.6, 13.6, 13.6)
+            seg(mut c, pen, 13.6, 13.6, 13.6, 5.8)
+        }
+        .History => {
+            ring(mut c, pen, 8.0, 8.0, 5.6, 0.0, TAU)
+            seg(mut c, pen, 8.0, 4.8, 8.0, 8.2)
+            seg(mut c, pen, 8.0, 8.2, 10.4, 9.6)
+        }
+        .Settings => {
+            seg(mut c, pen, 2.4, 5.0, 8.2, 5.0)
+            seg(mut c, pen, 12.0, 5.0, 13.6, 5.0)
+            ring(mut c, pen, 10.1, 5.0, 1.9, 0.0, TAU)
+            seg(mut c, pen, 2.4, 11.0, 4.0, 11.0)
+            seg(mut c, pen, 7.8, 11.0, 13.6, 11.0)
+            ring(mut c, pen, 5.9, 11.0, 1.9, 0.0, TAU)
+        }
+        .Folder => {
+            seg(mut c, pen, 2.2, 4.0, 6.2, 4.0)
+            seg(mut c, pen, 6.2, 4.0, 7.6, 5.6)
+            seg(mut c, pen, 7.6, 5.6, 13.8, 5.6)
+            seg(mut c, pen, 13.8, 5.6, 13.8, 12.8)
+            seg(mut c, pen, 13.8, 12.8, 2.2, 12.8)
+            seg(mut c, pen, 2.2, 12.8, 2.2, 4.0)
+        }
+        .File => {
+            seg(mut c, pen, 4.0, 2.4, 9.4, 2.4)
+            seg(mut c, pen, 9.4, 2.4, 12.2, 5.2)
+            seg(mut c, pen, 12.2, 5.2, 12.2, 13.6)
+            seg(mut c, pen, 12.2, 13.6, 4.0, 13.6)
+            seg(mut c, pen, 4.0, 13.6, 4.0, 2.4)
+        }
+        .Info => {
+            ring(mut c, pen, 8.0, 8.0, 5.8, 0.0, TAU)
+            seg(mut c, pen, 8.0, 7.4, 8.0, 11.0)
+            seg(mut c, pen, 8.0, 5.0, 8.0, 5.1)
+        }
+        .Eye => {
+            c.quad_bezier(ui.canvas.Pt.new(1.8 * pen.k, 8.0 * pen.k), ui.canvas.Pt.new(8.0 * pen.k, 1.0 * pen.k), ui.canvas.Pt.new(14.2 * pen.k, 8.0 * pen.k), pen.st)
+            c.quad_bezier(ui.canvas.Pt.new(1.8 * pen.k, 8.0 * pen.k), ui.canvas.Pt.new(8.0 * pen.k, 15.0 * pen.k), ui.canvas.Pt.new(14.2 * pen.k, 8.0 * pen.k), pen.st)
+            ring(mut c, pen, 8.0, 8.0, 1.7, 0.0, TAU)
+        }
+        .Alert => {
+            seg(mut c, pen, 8.0, 2.4, 14.0, 13.2)
+            seg(mut c, pen, 14.0, 13.2, 2.0, 13.2)
+            seg(mut c, pen, 2.0, 13.2, 8.0, 2.4)
+            seg(mut c, pen, 8.0, 6.6, 8.0, 9.4)
+            seg(mut c, pen, 8.0, 11.3, 8.0, 11.4)
+        }
+        .Lock => {
+            frame_rect(mut c, pen, 3.4, 7.2, 9.2, 6.2)
+            ring(mut c, pen, 8.0, 5.4, 2.8, 3.1415927, TAU)
+            seg(mut c, pen, 5.2, 5.4, 5.2, 7.2)
+            seg(mut c, pen, 10.8, 5.4, 10.8, 7.2)
+        }
+        .Check => {
+            seg(mut c, pen, 3.2, 8.4, 6.6, 11.8)
+            seg(mut c, pen, 6.6, 11.8, 12.8, 4.6)
+        }
+        .Cross => {
+            seg(mut c, pen, 4.2, 4.2, 11.8, 11.8)
+            seg(mut c, pen, 11.8, 4.2, 4.2, 11.8)
+        }
+        .ChevronDown => {
+            seg(mut c, pen, 4.2, 6.2, 8.0, 10.0)
+            seg(mut c, pen, 8.0, 10.0, 11.8, 6.2)
+        }
+        .ChevronUp => {
+            seg(mut c, pen, 4.2, 9.8, 8.0, 6.0)
+            seg(mut c, pen, 8.0, 6.0, 11.8, 9.8)
+        }
+        .Shared => {
+            ring(mut c, pen, 5.8, 8.0, 3.6, 0.0, TAU)
+            ring(mut c, pen, 10.2, 8.0, 3.6, 0.0, TAU)
+        }
+        .Plus => {
+            seg(mut c, pen, 3.6, 8.0, 12.4, 8.0)
+            seg(mut c, pen, 8.0, 3.6, 8.0, 12.4)
+        }
+        .Minus => seg(mut c, pen, 3.6, 8.0, 12.4, 8.0),
+        .More => {
+            ring(mut c, pen, 3.6, 8.0, 0.6, 0.0, TAU)
+            ring(mut c, pen, 8.0, 8.0, 0.6, 0.0, TAU)
+            ring(mut c, pen, 12.4, 8.0, 0.6, 0.0, TAU)
+        }
+    }
+}
+
+/// An ornamental icon: the control or label next to it carries the accessible name.
+pub fn draw_icon<Msg>(mut v: ui.View<Msg>, key: str, icon: Icon, size: f32, color: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }) { mut c => paint_icon(mut c, icon, size, color) }
+    v.decorative()
+}
+
+/// Text sized to its content.
+pub fn txt<Msg>(mut v: ui.View<Msg>, key: str, text: str, st: ui.Style) {
+    v.text(key, text, v.style(st))
+}
+
+/// Text that takes the available width and wraps.
+pub fn para<Msg>(mut v: ui.View<Msg>, key: str, text: str, st: ui.Style) {
+    v.text_box(key, text, .Fill, .Hug, v.style(st))
+}
+
+/// A fixed-width, right-aligned numeric cell.
+pub fn num_cell<Msg>(mut v: ui.View<Msg>, key: str, text: str, w: f32, st: ui.Style) {
+    v.text_box(key, text, .Fixed { pt: w }, .Hug, v.style(ui.Style { text_align: .Some(.Right), ..st }))
+}
+
+/// Shortens `text` to `max_w` points with an ellipsis. Paths lose their middle so that both the
+/// root and the file name stay visible. The inspector always shows the full value.
+pub fn fit<Msg>(mut v: ui.View<Msg>, text: str, font: ui.Font, max_w: f32, keep_end: bool) -> str {
+    if max_w <= 0.0 { return "…" }
+    let full = v.measure_text(text, font)
+    if full <= max_w { return text.clone() }
+    let starts: Vec<u64> = []
+    let at: u64 = 0u64
+    let n = text.len()
+    while at < n {
+        starts.push(at)
+        at += 1u64
+        while at < n && !text.is_char_boundary(at) { at += 1u64 }
+    }
+    let chars = starts.len()
+    // One measurement per string: scale by the average advance, with room for the ellipsis.
+    let room = (chars.to_f32() * (max_w / full) * 0.97).to_u64()
+    if room <= 2u64 { return "…" }
+    let keep = std.num.min<u64>(room - 1u64, chars - 1u64)
+    let tail = if keep_end { keep * 3u64 / 5u64 } else { 0u64 }
+    let head = keep - tail
+    let out = text[0u64..starts[head]].clone()
+    out.push("…")
+    if tail > 0u64 { out.push(text[starts[chars - tail]..n]) }
+    out
+}
+
+/// A one-point separator.
+pub fn hairline<Msg>(mut v: ui.View<Msg>, key: str, p: Palette) {
+    v.rect(key, ui.Box { h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(p.border_subtle), ..ui.Style {} }) })
+    v.decorative()
+}
+
+pub fn btn<Msg>(mut v: ui.View<Msg>, key: str, label: str, kind: ButtonKind, p: Palette, move msg: Msg) {
+    v.button_box(key, label, .Hug, .Fixed { pt: CONTROL_H }, v.style(button_style(p, kind)), move msg)
+}
+
+/// A button that is visibly unavailable: it is announced as disabled and sends nothing.
+pub fn btn_disabled<Msg>(mut v: ui.View<Msg>, key: str, label: str, p: Palette) {
+    v.text_box(key, label, .Hug, .Fixed { pt: CONTROL_H }, v.style(ui.Style { pad: ui.Insets.xy(SP_12, 7.0), ..button_disabled_style(p) }))
+    v.describe(ui.DISABLED, "")
+}
+
+/// A square icon button with an accessible name.
+pub fn icon_btn<Msg>(mut v: ui.View<Msg>, key: str, icon: Icon, label: str, p: Palette, move msg: Msg) {
+    let st = v.style(ui.Style {
+        radius: RADIUS_CONTROL,
+        bg: .Some(ui.Color.clear()),
+        hover_bg: .Some(p.bg_hover),
+        pressed_bg: .Some(p.bg_hover),
+        ..ui.Style {}
+    })
+    v.row(key, ui.Box { w: .Fixed { pt: CONTROL_H }, h: .Fixed { pt: CONTROL_H }, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.describe_click_label(label)
+        draw_icon(mut v, "glyph", icon, 16.0, p.text_secondary)
+    }
+}
+
+/// One choice of a segmented control. Lay the choices out in `segment_group`.
+pub fn segment<Msg>(mut v: ui.View<Msg>, key: str, label: str, on: bool, p: Palette, move msg: Msg) {
+    let st = v.style(ui.Style {
+        pad: ui.Insets.xy(SP_12, SP_4),
+        radius: SP_4,
+        font: ui.Font { align: .Center, ..(if on { font_body_strong() } else { font_body() }) },
+        bg: .Some(if !on { ui.Color.clear() } else if p.is_dark { p.border_subtle } else { p.bg_elevated }),
+        hover_bg: .Some(if !on { p.bg_hover } else if p.is_dark { p.border_subtle } else { p.bg_elevated }),
+        pressed_bg: .Some(p.bg_hover),
+        color: .Some(if on { p.text_primary } else { p.text_secondary }),
+        ..ui.Style {}
+    })
+    v.button_box(key, label, .Hug, .Fixed { pt: 26.0 }, st, move msg)
+    v.describe_radio(on)
+}
+
+pub fn segment_group<Msg>(mut v: ui.View<Msg>, key: str, p: Palette, body: |mut ui.View<Msg>| -> ()) {
+    let st = v.style(ui.Style { radius: RADIUS_CONTROL, bg: .Some(p.track), pad: ui.Insets.all(3.0), ..ui.Style {} })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: CONTROL_H }, gap: 2.0, align: .Center, style: st }) { mut v => body(mut v) }
+}
+
+/// A labelled on/off setting. The state is also written out, not only drawn.
+pub fn switch_row<Msg>(mut v: ui.View<Msg>, key: str, label: str, state_word: str, on: bool, p: Palette, reduced: bool, move msg: Msg) {
+    v.row(key, ui.Box { h: .Fixed { pt: 40.0 }, gap: SP_12, align: .Center, style: v.style(row_style(p, false, reduced)) }) { mut v =>
+        v.on_click(move msg)
+        v.describe_switch(on)
+        para(mut v, "label", label, ink(font_body(), p.text_primary))
+        txt(mut v, "state", state_word, ink(font_caption(), p.text_muted))
+        let knob_x: f32 = if on { 18.0 } else { 2.0 }
+        v.row("track", ui.Box {
+            w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 20.0 }, pad: ui.Insets { left: knob_x, top: 2.0, right: 2.0, bottom: 2.0 },
+            style: v.style(ui.Style { corners: .Capsule, bg: .Some(if on { p.accent } else { p.track }), border_w: 1.0, border: .Some(if on { p.accent } else { p.text_muted }), transition: motion_or_snap(MOTION_QUICK, reduced), ..ui.Style {} }),
+        }) { mut v =>
+            v.decorative()
+            v.rect("knob", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style: v.style(ui.Style { corners: .Circle, bg: .Some(if on { p.on_accent } else { p.text_secondary }), transition: motion_or_snap(MOTION_QUICK, reduced), ..ui.Style {} }) })
+        }
+    }
+}
+
+/// Symbol and word on one line, both in the tone's ink.
+pub fn tag<Msg>(mut v: ui.View<Msg>, key: str, icon: Icon, label: str, color: ui.Color) {
+    v.row(key, ui.Box { w: .Hug, gap: SP_4, align: .Center }) { mut v =>
+        draw_icon(mut v, "mark", icon, 14.0, color)
+        txt(mut v, "word", label, ink(font_caption(), color))
+    }
+}
+
+pub fn risk_tag<Msg>(mut v: ui.View<Msg>, key: str, loc: bloodspace.i18n.Locale, risk: bloodspace.core.RiskLevel, p: Palette) {
+    tag(mut v, key, risk_symbol(risk), risk_label(loc, risk), p.tone(risk_tone(risk)))
+}
+
+/// A plain-language message with an optional second line. Announced politely when it appears.
+pub fn notice<Msg>(mut v: ui.View<Msg>, key: str, tone: Tone, title: str, body: str, p: Palette) {
+    let icon: Icon = match tone {
+        .Success => .Check,
+        .Warning | .Danger => .Alert,
+        .Protected => .Lock,
+        .Neutral | .Accent => .Info,
+    }
+    let color = p.tone(tone)
+    v.row(key, ui.Box { gap: SP_12, align: .Start }) { mut v =>
+        v.describe_live_polite()
+        v.col("mark", ui.Box { w: .Hug, pad: ui.Insets { left: 0.0, top: 1.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            draw_icon(mut v, "glyph", icon, 16.0, color)
+        }
+        v.col("copy", ui.Box { gap: SP_4 }) { mut v =>
+            para(mut v, "title", title, ink(font_body_strong(), color))
+            if !body.is_empty() { para(mut v, "body", body, ink(font_body(), p.text_primary)) }
+        }
+    }
+}
+
+/// A section heading, exposed to assistive technology as a heading.
+pub fn heading<Msg>(mut v: ui.View<Msg>, key: str, label: str, p: Palette) {
+    para(mut v, key, label, ink(font_heading(), p.text_primary))
+    v.describe_heading()
+}
+
+/// Label beside value, so a column of facts reads as sentences rather than stacked captions.
+pub fn fact<Msg>(mut v: ui.View<Msg>, key: str, label: str, value: str, value_font: ui.Font, label_w: f32, p: Palette) {
+    v.row(key, ui.Box { gap: SP_16, align: .Start }) { mut v =>
+        v.text_box("k", label, .Fixed { pt: label_w }, .Hug, v.style(ink(font_body(), p.text_muted)))
+        para(mut v, "v", value, ink(value_font, p.text_primary))
+    }
+}

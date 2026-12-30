@@ -1,0 +1,480 @@
+/// GUI-only messages and formatting.
+///
+/// The shared catalog in `bloodspace.i18n` covers wording common to the CLI and GUI. This file
+/// externalizes the rest of the desktop copy in the same way: one key per message, English and
+/// Spanish side by side so a missing translation cannot compile.
+namespace bloodspace.gui
+
+@derive(Copy, Eq, Show)
+pub enum GuiText {
+    // Shell
+    Dismiss, Close, ShowInspector, HideInspector,
+    StatusScanning, StatusStale, StatusPartial, StatusError, StatusCancelled, On, Off,
+    BannerCopyRequested, BannerApplyRequested, BannerRestoreRequested, BannerSaveRequested,
+    BannerKeeperRequired, BannerNothingToRestore,
+    // Overview
+    FolderToScan, EmptyPromise, EstimateNote, NoEstimate, ReviewAll,
+    NoSuggestions, ScanTotalUnknown,
+    StaleBody, ErrorKeepsData, NoVolume, Review, Reserved, ItemsWord,
+    FreeSpace, OutsideScan, UsedSpace, NotScannedYet,
+    // Explorer
+    SearchName, ClearSearch, ColName, ColSize, ColItems, ColModified, NoMatches,
+    FolderEmpty, FolderLoading, TreemapLabel, OtherExplain, UncertainShort, Folder, File, Symlink, Special,
+    ExplorerEmpty, ChooseFolder, OnDisk, FileSize,
+    // Inspector
+    NothingSelected, Kind, Items, Modified, Coverage, Filesystem, RelatedCandidates,
+    NoRelated, NotACandidate, CoverageComplete, CoverageDenied, CoverageMount, CoverageLink, CoverageSpecial,
+    CoverageError,
+    OnDiskShort, FileSizeShort,
+    // Cleanup
+    CandidatesEmpty, SideEffects, Limitations, Evidence, Reversibility,
+    ReportOnly, ExcludedMark, IncludeItem, ActTrash, ActDelete, ActTool, ActSuggest, ActBlocked,
+    RevTrash, RevIrreversible, RevNone, Location,
+    EffTrash, EffDelete, EffKept, RiskLabel, MaxRiskLabel,
+    // Plan review
+    PlanTitle, PlanExcluded, PlanBuilding, PlanBuildingBody, PlanStale, PlanStaleBody,
+    PlanExpired, PlanExpiredBody, PlanBlocked, PlanBlockedBody, PlanOutdated, PlanOutdatedBody, PlanEmpty,
+    PlanApplied, PlanInFlight, PlanRebuild, PlanAuthorize,
+    PlanNeedsAuthorization, KeepReviewing,
+    GroupTrash, GroupTrashNote, GroupDelete, GroupDeleteNote, GroupTool, GroupToolNote,
+    // Outcome
+    OutcomeSuccess, OutcomePartial, OutcomeFailed, OutcomeRunning,
+    ObservedUnknown, ObservedNote, Trashed, Deleted, Skipped, Failed,
+    StPlanned, StExecuting, StTrashed, StDeleted, StSkipped, StFailed, StReconciled, StRestored,
+    ObservedLabel, NothingDeletedBack,
+    // Duplicates
+    DupEmpty, DupVerified, DupUnverified, DupHardlink, DupExtra,
+    DupKept, DupChoose, CopyShort,
+    // History
+    Snapshots, SnapshotsEmpty, GrowthEmpty, GrowthBefore, GrowthAfter, GrowthChange,
+    OperationsEmpty, Restorable, NotRestorable, RestorePartial, UndoUnavailable, SnapPartial, SnapCancelled,
+    SnapInvalid, SnapRunning,
+    GrowthRest, GrowthPartial,
+    // Settings
+    Appearance, ThemeLight, ThemeDark, ThemeSystem, ReducedMotion, Language, SizeUnits, UnitDecimal,
+    UnitBinary, Scanning, ScanRootsEmpty, AddFolder, Add, Remove, CrossMounts, Profile, ProtectedPaths,
+    ProtectedNote, AddProtected, ExpertShow, ExpertHide, Rules, RuleScopeAll, RuleBuiltIn, RuleUser, RuleProfile,
+    RuleNoPreview, RuleMinSize, RuleInactive, IndexLimits, LimRetention, LimSnapshots, LimIndex, LimWorkers,
+    RuleScope, Increase, Decrease, SaveChanges, ConfigInvalid, SymlinksNever,
+}
+
+priv fn pick(loc: bloodspace.i18n.Locale, en: str, es: str) -> str {
+    match loc {
+        .En => en.clone(),
+        .Es => es.clone(),
+    }
+}
+
+/// GUI message for `key`.
+pub fn g(loc: bloodspace.i18n.Locale, key: GuiText) -> str {
+    match key {
+        .Dismiss => pick(loc, "Dismiss", "Descartar"),
+        .Close => pick(loc, "Close", "Cerrar"),
+        .ShowInspector => pick(loc, "Details", "Detalles"),
+        .HideInspector => pick(loc, "Hide details", "Ocultar detalles"),
+        .StatusScanning => pick(loc, "Scanning", "Escaneando"),
+        .StatusStale => pick(loc, "May be out of date", "Puede estar desactualizado"),
+        .StatusPartial => pick(loc, "Partial", "Parcial"),
+        .StatusError => pick(loc, "Scan failed", "Falló el escaneo"),
+        .StatusCancelled => pick(loc, "Cancelled", "Cancelado"),
+        .On => pick(loc, "On", "Sí"),
+        .Off => pick(loc, "Off", "No"),
+        .BannerCopyRequested => pick(loc, "Copying path", "Copiando ruta"),
+        .BannerApplyRequested => pick(loc, "Cleanup started. Each item is checked again before it is touched.", "Limpieza iniciada. Cada elemento se verifica otra vez antes de tocarlo."),
+        .BannerRestoreRequested => pick(loc, "Restoring from Trash. Existing files are never overwritten.", "Restaurando desde la Papelera. Nunca se sobrescriben archivos."),
+        .BannerSaveRequested => pick(loc, "Saving settings", "Guardando la configuración"),
+        .BannerKeeperRequired => pick(loc, "One copy always stays. Choose another one to keep instead.", "Siempre queda una copia. Elegí otra para conservar."),
+        .BannerNothingToRestore => pick(loc, "Nothing here can be restored", "No hay nada para restaurar"),
+        .FolderToScan => pick(loc, "Folder to scan", "Carpeta a escanear"),
+        .EmptyPromise => pick(loc, "Choose a folder to see what is using the space. Scanning reads names, sizes and dates. It changes nothing and sends nothing.", "Elegí una carpeta para ver qué ocupa el espacio. El escaneo lee nombres, tamaños y fechas. No cambia ni envía nada."),
+        .EstimateNote => pick(loc, "Estimated from the last scan. Nothing is removed until you approve a plan.", "Estimado con el último escaneo. No se elimina nada hasta que apruebes un plan."),
+        .NoEstimate => pick(loc, "Not estimated yet", "Sin estimación todavía"),
+        .ReviewAll => pick(loc, "Review cleanup", "Revisar limpieza"),
+        .NoSuggestions => pick(loc, "The last scan found nothing to clean up", "El último escaneo no encontró nada para limpiar"),
+        .ScanTotalUnknown => pick(loc, "The total is unknown until the scan ends.", "El total no se conoce hasta que termine el escaneo."),
+        .StaleBody => pick(loc, "Files changed after this scan. Rescan before planning a cleanup.", "Hubo cambios después de este escaneo. Reescaneá antes de planificar una limpieza."),
+        .ErrorKeepsData => pick(loc, "Results from the last successful scan are still shown.", "Se muestran los resultados del último escaneo correcto."),
+        .NoVolume => pick(loc, "Capacity could not be read for this location.", "No se pudo leer la capacidad de esta ubicación."),
+        .Review => pick(loc, "Review", "Revisar"),
+        .Reserved => pick(loc, "Reserved", "Reservado"),
+        .ItemsWord => pick(loc, "items", "elementos"),
+        .SearchName => pick(loc, "Filter this folder", "Filtrar esta carpeta"),
+        .ClearSearch => pick(loc, "Clear filter", "Quitar filtro"),
+        .ColName => pick(loc, "Name", "Nombre"),
+        .ColSize => pick(loc, "Size", "Tamaño"),
+        .ColItems => pick(loc, "Items", "Elementos"),
+        .ColModified => pick(loc, "Changed", "Cambió"),
+        .NoMatches => pick(loc, "No names match this filter", "Ningún nombre coincide con el filtro"),
+        .FolderEmpty => pick(loc, "This folder is empty", "Esta carpeta está vacía"),
+        .FolderLoading => pick(loc, "Loading the contents of this folder", "Cargando el contenido de esta carpeta"),
+        .TreemapLabel => pick(loc, "Click to select, click again to open", "Clic para elegir, otro clic para abrir"),
+        .OtherExplain => pick(loc, "Items too small to draw on their own. Every one of them is in the list.", "Elementos demasiado pequeños para dibujarlos. Todos están en la lista."),
+        .UncertainShort => pick(loc, "Size on disk is uncertain", "El tamaño en disco es incierto"),
+        .Folder => pick(loc, "Folder", "Carpeta"),
+        .File => pick(loc, "File", "Archivo"),
+        .Symlink => pick(loc, "Symbolic link", "Enlace simbólico"),
+        .Special => pick(loc, "Special file", "Archivo especial"),
+        .NothingSelected => pick(loc, "Select a folder or file to see its details.", "Seleccioná una carpeta o un archivo para ver sus detalles."),
+        .Kind => pick(loc, "Kind", "Tipo"),
+        .Items => pick(loc, "Contains", "Contiene"),
+        .Modified => pick(loc, "Changed", "Cambió"),
+        .Coverage => pick(loc, "Scan", "Escaneo"),
+        .Filesystem => pick(loc, "Disk", "Disco"),
+        .RelatedCandidates => pick(loc, "Cleanup suggestions here", "Sugerencias de limpieza acá"),
+        .NoRelated => pick(loc, "None for this item.", "Ninguna para este elemento."),
+        .NotACandidate => pick(loc, "Selecting something here never marks it for cleanup.", "Seleccionar algo acá nunca lo marca para limpieza."),
+        .CoverageComplete => pick(loc, "Fully read", "Leído por completo"),
+        .CoverageDenied => pick(loc, "No permission, contents not counted", "Sin permiso, contenido sin contar"),
+        .CoverageMount => pick(loc, "Another filesystem, not scanned", "Otro sistema de archivos, sin escanear"),
+        .CoverageLink => pick(loc, "Link, target not followed", "Enlace, destino sin seguir"),
+        .CoverageSpecial => pick(loc, "Special file, not counted", "Archivo especial, sin contar"),
+        .CoverageError => pick(loc, "Could not be read", "No se pudo leer"),
+        .CandidatesEmpty => pick(loc, "Nothing to clean up. Scan a folder to look for something.", "Nada para limpiar. Escaneá una carpeta para buscar."),
+        .SideEffects => pick(loc, "What it costs", "Qué cuesta"),
+        .Limitations => pick(loc, "Not certain", "No es seguro"),
+        .Evidence => pick(loc, "Checked", "Verificado"),
+        .Reversibility => pick(loc, "Undo", "Deshacer"),
+        .ReportOnly => pick(loc, "For your information", "Solo informativo"),
+        .ExcludedMark => pick(loc, "Left out of the plan", "Fuera del plan"),
+        .IncludeItem => pick(loc, "Include item", "Incluir elemento"),
+        .ActTrash => pick(loc, "Move to Trash", "Mover a la Papelera"),
+        .ActDelete => pick(loc, "Delete permanently", "Eliminar definitivamente"),
+        .ActTool => pick(loc, "Handled by its own tool", "Lo gestiona su propia herramienta"),
+        .ActSuggest => pick(loc, "Suggestion only", "Solo sugerencia"),
+        .ActBlocked => pick(loc, "No action allowed", "Sin acción permitida"),
+        .RevTrash => pick(loc, "Restore it from Trash", "Restauralo desde la Papelera"),
+        .RevIrreversible => pick(loc, "Not possible", "No es posible"),
+        .RevNone => pick(loc, "Nothing changes", "No cambia nada"),
+        .Location => pick(loc, "Location", "Ubicación"),
+        .PlanTitle => pick(loc, "Review before cleaning up", "Revisá antes de limpiar"),
+        .PlanExcluded => pick(loc, "Left out", "Quedan afuera"),
+        .PlanBuilding => pick(loc, "Making the plan", "Creando el plan"),
+        .PlanBuildingBody => pick(loc, "Each item is being checked. Nothing has changed.", "Se está verificando cada elemento. No cambió nada."),
+        .PlanStale => pick(loc, "Something changed since this plan was made", "Algo cambió desde que se creó este plan"),
+        .PlanStaleBody => pick(loc, "This plan can no longer be used. Make a new plan and review it again.", "Este plan ya no se puede usar. Creá un plan nuevo y revisalo otra vez."),
+        .PlanExpired => pick(loc, "This plan has expired", "Este plan venció"),
+        .PlanExpiredBody => pick(loc, "Plans are valid for a short time. Make a new one to continue.", "Los planes valen por poco tiempo. Creá uno nuevo para continuar."),
+        .PlanBlocked => pick(loc, "A safety check stopped this plan", "Un control de seguridad detuvo este plan"),
+        .PlanBlockedBody => pick(loc, "The items it refused are listed below with the reason.", "Los elementos rechazados están abajo con el motivo."),
+        .PlanOutdated => pick(loc, "Your selection changed", "Cambió tu selección"),
+        .PlanOutdatedBody => pick(loc, "This plan was made before that. Make a new one to continue.", "Este plan es anterior a ese cambio. Creá uno nuevo para continuar."),
+        .PlanEmpty => pick(loc, "This plan has no items. Select at least one.", "Este plan no tiene elementos. Seleccioná al menos uno."),
+        .PlanApplied => pick(loc, "This plan was already applied", "Este plan ya se aplicó"),
+        .PlanInFlight => pick(loc, "This plan is being applied", "Este plan se está aplicando"),
+        .PlanRebuild => pick(loc, "Make a new plan", "Crear un plan nuevo"),
+        .PlanAuthorize => pick(loc, "I checked every item above. Clean up exactly these.", "Revisé cada elemento de arriba. Limpiá exactamente estos."),
+        .PlanNeedsAuthorization => pick(loc, "Tick the box to continue", "Marcá la casilla para continuar"),
+        .KeepReviewing => pick(loc, "Cancel", "Cancelar"),
+        .OutcomeSuccess => pick(loc, "Cleanup finished", "Limpieza terminada"),
+        .OutcomePartial => pick(loc, "Cleanup finished in part", "La limpieza terminó en parte"),
+        .OutcomeFailed => pick(loc, "The cleanup changed nothing", "La limpieza no cambió nada"),
+        .OutcomeRunning => pick(loc, "Cleanup in progress", "Limpieza en curso"),
+        .ObservedUnknown => pick(loc, "Could not be measured", "No se pudo medir"),
+        .ObservedNote => pick(loc, "Measured before and after. Other programs also use this disk.", "Medido antes y después. Otros programas también usan este disco."),
+        .Trashed => pick(loc, "Moved to Trash", "Movido a la Papelera"),
+        .Deleted => pick(loc, "Deleted for good", "Eliminado para siempre"),
+        .Skipped => pick(loc, "Skipped", "Omitidos"),
+        .Failed => pick(loc, "Failed", "Fallidos"),
+        .StPlanned => pick(loc, "Not started", "Sin empezar"),
+        .StExecuting => pick(loc, "In progress", "En curso"),
+        .StTrashed => pick(loc, "In Trash", "En la Papelera"),
+        .StDeleted => pick(loc, "Deleted", "Eliminado"),
+        .StSkipped => pick(loc, "Skipped", "Omitido"),
+        .StFailed => pick(loc, "Failed", "Falló"),
+        .StReconciled => pick(loc, "Checked after an interruption", "Verificado tras una interrupción"),
+        .StRestored => pick(loc, "Restored", "Restaurado"),
+        .DupEmpty => pick(loc, "No identical files found in this scan.", "No se encontraron archivos idénticos en este escaneo."),
+        .DupVerified => pick(loc, "Compared byte for byte", "Comparados byte a byte"),
+        .DupUnverified => pick(loc, "Not compared byte for byte yet, so nothing is offered for removal", "Sin comparar byte a byte todavía, así que no se ofrece quitar nada"),
+        .DupHardlink => pick(loc, "Same file under two names, removing it frees nothing", "Es el mismo archivo con dos nombres, quitarlo no libera nada"),
+        .DupExtra => pick(loc, "Extra copy", "Copia de más"),
+        .Snapshots => pick(loc, "Scans", "Escaneos"),
+        .SnapshotsEmpty => pick(loc, "Finished scans are kept here.", "Los escaneos terminados se guardan acá."),
+        .GrowthEmpty => pick(loc, "Scan the same folder twice to see what changed.", "Escaneá la misma carpeta dos veces para ver qué cambió."),
+        .GrowthBefore => pick(loc, "Before", "Antes"),
+        .GrowthAfter => pick(loc, "After", "Después"),
+        .GrowthChange => pick(loc, "Change", "Cambio"),
+        .OperationsEmpty => pick(loc, "No cleanups yet.", "Todavía no hay limpiezas."),
+        .Restorable => pick(loc, "You can restore this from Trash", "Podés restaurarlo desde la Papelera"),
+        .NotRestorable => pick(loc, "Nothing left to restore", "No queda nada para restaurar"),
+        .RestorePartial => pick(loc, "Brings back what is still in Trash. Deleted items are gone.", "Recupera lo que sigue en la Papelera. Lo eliminado no vuelve."),
+        .UndoUnavailable => pick(loc, "Deleted for good. It cannot be restored.", "Eliminado para siempre. No se puede restaurar."),
+        .SnapPartial => pick(loc, "Partial", "Parcial"),
+        .SnapCancelled => pick(loc, "Cancelled", "Cancelada"),
+        .SnapInvalid => pick(loc, "No longer valid", "Ya no es válida"),
+        .SnapRunning => pick(loc, "In progress", "En curso"),
+        .Appearance => pick(loc, "Appearance", "Apariencia"),
+        .ThemeLight => pick(loc, "Light", "Claro"),
+        .ThemeDark => pick(loc, "Dark", "Oscuro"),
+        .ThemeSystem => pick(loc, "Match system", "Como el sistema"),
+        .ReducedMotion => pick(loc, "Reduce motion", "Reducir movimiento"),
+        .Language => pick(loc, "Language", "Idioma"),
+        .SizeUnits => pick(loc, "Size units", "Unidades de tamaño"),
+        .UnitDecimal => pick(loc, "Decimal", "Decimal"),
+        .UnitBinary => pick(loc, "Binary", "Binario"),
+        .Scanning => pick(loc, "Scanning", "Escaneo"),
+        .ScanRootsEmpty => pick(loc, "No default folder. You choose one for each scan.", "Sin carpeta predeterminada. La elegís en cada escaneo."),
+        .AddFolder => pick(loc, "Add a folder path", "Agregar una carpeta"),
+        .Add => pick(loc, "Add", "Agregar"),
+        .Remove => pick(loc, "Remove", "Quitar"),
+        .CrossMounts => pick(loc, "Include other mounted disks", "Incluir otros discos montados"),
+        .Profile => pick(loc, "Cleanup", "Limpieza"),
+        .ProtectedPaths => pick(loc, "Protected", "Protegido"),
+        .ProtectedNote => pick(loc, "Never cleaned up. Credentials, system files and source code are protected even when they are not listed.", "Nunca se limpia. Las credenciales, los archivos del sistema y el código están protegidos aunque no figuren."),
+        .AddProtected => pick(loc, "Add a path to protect", "Agregar una ruta a proteger"),
+        .ExpertShow => pick(loc, "Show advanced settings", "Mostrar opciones avanzadas"),
+        .ExpertHide => pick(loc, "Hide advanced settings", "Ocultar opciones avanzadas"),
+        .Rules => pick(loc, "Rules", "Reglas"),
+        .RuleScopeAll => pick(loc, "every scanned folder", "todas las carpetas escaneadas"),
+        .RuleBuiltIn => pick(loc, "built in", "incorporada"),
+        .RuleUser => pick(loc, "added by you", "agregada por vos"),
+        .RuleProfile => pick(loc, "from the profile", "del perfil"),
+        .RuleNoPreview => pick(loc, "not checked yet", "sin comprobar todavía"),
+        .RuleMinSize => pick(loc, "at least", "al menos"),
+        .RuleInactive => pick(loc, "days without changes", "días sin cambios"),
+        .IndexLimits => pick(loc, "History limits", "Límites del historial"),
+        .LimRetention => pick(loc, "Keep scans for (days)", "Conservar escaneos (días)"),
+        .LimSnapshots => pick(loc, "Scans to keep", "Escaneos a conservar"),
+        .LimIndex => pick(loc, "Largest history size (MB)", "Tamaño máximo del historial (MB)"),
+        .LimWorkers => pick(loc, "Folders read at once", "Carpetas leídas a la vez"),
+        .ExplorerEmpty => pick(loc, "Scan a folder to see its contents here.", "Escaneá una carpeta para ver su contenido acá."),
+        .ChooseFolder => pick(loc, "Choose a folder", "Elegir una carpeta"),
+        .FreeSpace => pick(loc, "Free", "Libre"),
+        .OutsideScan => pick(loc, "Outside this scan", "Fuera de este escaneo"),
+        .UsedSpace => pick(loc, "Used", "Usado"),
+        .OnDisk => pick(loc, "Space on disk", "Espacio en disco"),
+        .FileSize => pick(loc, "File size", "Tamaño del archivo"),
+        .EffTrash => pick(loc, "Goes to Trash", "Va a la Papelera"),
+        .EffDelete => pick(loc, "Deleted for good", "Se elimina para siempre"),
+        .EffKept => pick(loc, "Stays where it is", "Se queda donde está"),
+        .NotScannedYet => pick(loc, "Not scanned yet", "Sin escanear"),
+        .MaxRiskLabel => pick(loc, "Highest risk", "Riesgo máximo"),
+        .RiskLabel => pick(loc, "Risk", "Riesgo"),
+        .GroupTrash => pick(loc, "Move to Trash", "Mover a la Papelera"),
+        .GroupTrashNote => pick(loc, "You can restore these. They keep using the disk until you empty Trash.", "Podés restaurarlos. Siguen ocupando el disco hasta que vacíes la Papelera."),
+        .GroupDelete => pick(loc, "Delete for good", "Eliminar para siempre"),
+        .GroupDeleteNote => pick(loc, "This frees space now and cannot be undone.", "Libera espacio ahora y no se puede deshacer."),
+        .GroupTool => pick(loc, "Clean with their own tool", "Limpiar con su propia herramienta"),
+        .GroupToolNote => pick(loc, "The tool decides exactly what goes. Its own rules apply.", "La herramienta decide qué se elimina, con sus propias reglas."),
+        .ObservedLabel => pick(loc, "Free space changed by", "El espacio libre cambió"),
+        .NothingDeletedBack => pick(loc, "Everything here was deleted for good, so it cannot be restored.", "Todo se eliminó para siempre, así que no se puede restaurar."),
+        .DupKept => pick(loc, "Kept. One copy always stays.", "Se conserva. Siempre queda una copia."),
+        .DupChoose => pick(loc, "Choose the copy to keep", "Elegí la copia que querés conservar"),
+        .GrowthRest => pick(loc, "Everything else", "Todo lo demás"),
+        .GrowthPartial => pick(loc, "One of these scans was incomplete, so part of the change may be missing files.", "Uno de estos escaneos quedó incompleto, así que parte del cambio puede ser archivos sin leer."),
+        .RuleScope => pick(loc, "Looks in", "Busca en"),
+        .OnDiskShort => pick(loc, "On disk", "En disco"),
+        .FileSizeShort => pick(loc, "File size", "Tamaño"),
+        .CopyShort => pick(loc, "Copy path", "Copiar ruta"),
+        .Increase => pick(loc, "Increase", "Aumentar"),
+        .Decrease => pick(loc, "Decrease", "Reducir"),
+        .SaveChanges => pick(loc, "Save changes", "Guardar cambios"),
+        .ConfigInvalid => pick(loc, "These settings have a problem", "Estas opciones tienen un problema"),
+        .SymlinksNever => pick(loc, "Symbolic links are never followed.", "Nunca se siguen los enlaces simbólicos."),
+    }
+}
+
+/// Whole numbers with locale grouping: `1,200` in English, `1.200` in Spanish.
+pub fn count_text(loc: bloodspace.i18n.Locale, n: u64) -> str {
+    let digits = "${n}"
+    let len = digits.len()
+    let sep = pick(loc, ",", ".")
+    let out = ""
+    for i in 0u64..len {
+        if i > 0u64 && (len - i) % 3u64 == 0u64 { out.push(sep) }
+        out.push(digits[i..i + 1u64])
+    }
+    out
+}
+
+/// A share with one decimal, or `<0.1%` so that something present never reads as zero.
+pub fn percent_text(loc: bloodspace.i18n.Locale, pct: f32) -> str {
+    if pct > 0.0 && pct < 0.1 { return pick(loc, "<0.1%", "<0,1%") }
+    let tenths = (pct * 10.0 + 0.5).to_u64()
+    let dot = pick(loc, ".", ",")
+    "${tenths / 10u64}${dot}${tenths % 10u64}%"
+}
+
+/// Calendar date in UTC, e.g. `2026-12-30`.
+pub fn date_text(ns: i64) -> str {
+    let full = std.time.format_rfc3339(std.time.Timestamp { ns })
+    if full.len() < 10u64 { return full }
+    full[0u64..10u64].clone()
+}
+
+/// Date and minute in UTC, labelled because the GUI has no time-zone data.
+pub fn moment_text(ns: i64) -> str {
+    let full = std.time.format_rfc3339(std.time.Timestamp { ns })
+    if full.len() < 16u64 { return full }
+    "${full[0u64..10u64]} ${full[11u64..16u64]} UTC"
+}
+
+/// How long before `now_ns` something happened, in words, falling back to a date after a month.
+pub fn age_text(loc: bloodspace.i18n.Locale, now_ns: i64, then_ns: i64) -> str {
+    if now_ns < then_ns || now_ns <= 0i64 { return date_text(then_ns) }
+    let mins = (now_ns - then_ns) / 60000000000i64
+    if mins < 1i64 { return pick(loc, "just now", "recién") }
+    if mins < 60i64 { return pick(loc, "${mins} min ago", "hace ${mins} min") }
+    let hours = mins / 60i64
+    if hours < 24i64 { return pick(loc, "${hours} h ago", "hace ${hours} h") }
+    let days = hours / 24i64
+    if days == 1i64 { return pick(loc, "yesterday", "ayer") }
+    if days <= 30i64 { return pick(loc, "${days} days ago", "hace ${days} días") }
+    date_text(then_ns)
+}
+
+pub fn kind_text(loc: bloodspace.i18n.Locale, k: bloodspace.core.EntryKind) -> str {
+    match k {
+        .File => g(loc, .File),
+        .Dir => g(loc, .Folder),
+        .Symlink => g(loc, .Symlink),
+        .Special => g(loc, .Special),
+    }
+}
+
+pub fn coverage_text(loc: bloodspace.i18n.Locale, c: bloodspace.core.CoverageState) -> str {
+    match c {
+        .Complete => g(loc, .CoverageComplete),
+        .Denied => g(loc, .CoverageDenied),
+        .SkippedMount | .SkippedPseudoFs => g(loc, .CoverageMount),
+        .SkippedSymlink => g(loc, .CoverageLink),
+        .SkippedSpecial => g(loc, .CoverageSpecial),
+        .Error => g(loc, .CoverageError),
+    }
+}
+
+pub fn action_text(loc: bloodspace.i18n.Locale, a: bloodspace.core.ActionKind) -> str {
+    match a {
+        .SuggestOnly => g(loc, .ActSuggest),
+        .Trash => g(loc, .ActTrash),
+        .DeletePermanent => g(loc, .ActDelete),
+        .ToolManaged => g(loc, .ActTool),
+        .Blocked => g(loc, .ActBlocked),
+    }
+}
+
+pub fn reversibility_text(loc: bloodspace.i18n.Locale, r: bloodspace.core.Reversibility) -> str {
+    match r {
+        .TrashRecoverable => g(loc, .RevTrash),
+        .Irreversible => g(loc, .RevIrreversible),
+        .NoneReadOnly => g(loc, .RevNone),
+    }
+}
+
+pub fn journal_text(loc: bloodspace.i18n.Locale, st: bloodspace.core.JournalState) -> str {
+    match st {
+        .Planned => g(loc, .StPlanned),
+        .Executing => g(loc, .StExecuting),
+        .Trashed => g(loc, .StTrashed),
+        .Deleted => g(loc, .StDeleted),
+        .Skipped => g(loc, .StSkipped),
+        .Failed => g(loc, .StFailed),
+        .Reconciled => g(loc, .StReconciled),
+        .Restored => g(loc, .StRestored),
+    }
+}
+
+/// Plain name for a detector id; unknown ids are shown as they are.
+pub fn detector_text(loc: bloodspace.i18n.Locale, id: str) -> str {
+    if id == "node_dependencies" { return pick(loc, "Node dependencies", "Dependencias de Node") }
+    if id == "build_artifacts" { return pick(loc, "Build outputs", "Resultados de compilación") }
+    if id == "large_old_files" { return pick(loc, "Large, old files", "Archivos grandes y antiguos") }
+    if id == "duplicates" { return pick(loc, "Exact duplicates", "Duplicados exactos") }
+    if id == "pacman_cache" { return pick(loc, "Pacman package cache", "Caché de paquetes de Pacman") }
+    if id == "docker_storage" { return pick(loc, "Docker storage", "Almacenamiento de Docker") }
+    if id == "browser_app_caches" { return pick(loc, "App and browser caches", "Cachés de apps y navegadores") }
+    if id == "ai_model_caches" { return pick(loc, "AI model files", "Archivos de modelos de IA") }
+    id.clone()
+}
+
+/// What a built-in rule looks for. Rules written by the user keep the user's own words.
+pub fn rule_text(loc: bloodspace.i18n.Locale, r: bloodspace.config.RuleConfig) -> str {
+    if !(r.source is .BuiltIn) { return r.description.clone() }
+    if r.detector == "node_dependencies" { return pick(loc, "node_modules folders in projects you have not touched. The lockfile must be intact.", "Carpetas node_modules de proyectos sin actividad. El lockfile debe estar intacto.") }
+    if r.detector == "build_artifacts" { return pick(loc, "Cargo, Gradle, CMake and Blood output that can be built again.", "Resultados de Cargo, Gradle, CMake y Blood que se pueden volver a compilar.") }
+    if r.detector == "large_old_files" { return pick(loc, "Big files that have not changed for a long time. Shown to you, never picked for removal.", "Archivos grandes sin cambios hace mucho tiempo. Solo se muestran, nunca se eligen para eliminar.") }
+    if r.detector == "duplicates" { return pick(loc, "Files with the same content, compared byte for byte. One copy always stays.", "Archivos con el mismo contenido, comparados byte a byte. Siempre queda una copia.") }
+    if r.detector == "pacman_cache" { return pick(loc, "Old package versions kept by pacman.", "Versiones viejas de paquetes que guarda pacman.") }
+    if r.detector == "docker_storage" { return pick(loc, "Space used by Docker, as Docker reports it.", "Espacio que usa Docker, según lo informa Docker.") }
+    if r.detector == "browser_app_caches" { return pick(loc, "Cache folders of apps and browsers. Profiles, cookies and sessions are left alone.", "Carpetas de caché de apps y navegadores. No se tocan perfiles, cookies ni sesiones.") }
+    if r.detector == "ai_model_caches" { return pick(loc, "Downloaded AI models. Large, and slow to download again.", "Modelos de IA descargados. Son grandes y tardan en volver a descargarse.") }
+    r.description.clone()
+}
+
+pub fn profile_text(loc: bloodspace.i18n.Locale, name: str) -> str {
+    if name == "conservative" { return pick(loc, "Conservative", "Conservador") }
+    if name == "developer" { return pick(loc, "Developer", "Desarrollo") }
+    if name == "readonly" { return pick(loc, "Read-only", "Solo lectura") }
+    name.clone()
+}
+
+// Sentences with figures. Each is written out per language because word order differs.
+
+pub fn free_text(loc: bloodspace.i18n.Locale, free: str) -> str { pick(loc, "${free} free", "${free} libres") }
+
+pub fn used_text(loc: bloodspace.i18n.Locale, used: str, total: str) -> str { pick(loc, "${used} used of ${total}", "${used} usados de ${total}") }
+
+pub fn reclaim_text(loc: bloodspace.i18n.Locale, est: str) -> str { pick(loc, "About ${est} could be cleaned up", "Se podrían limpiar unos ${est}") }
+
+pub fn scan_text(loc: bloodspace.i18n.Locale, entries: str, bytes: str) -> str { pick(loc, "${entries} items read, ${bytes} so far", "${entries} elementos leídos, ${bytes} hasta ahora") }
+
+pub fn scanned_text(loc: bloodspace.i18n.Locale, age: str) -> str { pick(loc, "Scanned ${age}", "Escaneado ${age}") }
+
+pub fn partial_text(loc: bloodspace.i18n.Locale, missed: u64) -> str {
+    let n = count_text(loc, missed)
+    if missed == 0u64 { return pick(loc, "Some folders could not be read. Real usage is higher than shown.", "Algunas carpetas no se pudieron leer. El uso real es mayor.") }
+    pick(loc, "${n} items could not be read. Real usage is higher than shown.", "${n} elementos no se pudieron leer. El uso real es mayor.")
+}
+
+pub fn total_text(loc: bloodspace.i18n.Locale, n: str, bytes: str) -> str { pick(loc, "${n} items, ${bytes}", "${n} elementos, ${bytes}") }
+
+pub fn filtered_text(loc: bloodspace.i18n.Locale, n: str, all: str, part: str, bytes: str) -> str {
+    pick(loc, "${n} of ${all} items, ${part} of ${bytes}", "${n} de ${all} elementos, ${part} de ${bytes}")
+}
+
+/// What is selected for cleanup. `est` is always an estimate.
+pub fn selected_text(loc: bloodspace.i18n.Locale, n: u64, all: u64, est: str) -> str {
+    if n == 0u64 { return pick(loc, "Nothing selected", "Nada seleccionado") }
+    pick(loc, "${n} of ${all} selected, about ${est}", "${n} de ${all} seleccionados, unos ${est}")
+}
+
+/// Where the selected bytes would go. Trash is never counted as freed space.
+pub fn split_text(loc: bloodspace.i18n.Locale, trash: u64, trash_size: str, gone: u64, gone_size: str) -> str {
+    let out = ""
+    if gone > 0u64 { out.push(pick(loc, "${gone_size} is deleted for good and frees space now.", "${gone_size} se elimina para siempre y libera espacio ahora.")) }
+    if trash > 0u64 {
+        if gone > 0u64 { out.push(" ") }
+        out.push(pick(loc, "${trash_size} goes to Trash and keeps using the disk until you empty it.", "${trash_size} va a la Papelera y sigue ocupando el disco hasta que la vacíes."))
+    }
+    if out.is_empty() { out.push(pick(loc, "Tick an item to add it to the plan.", "Marcá un elemento para sumarlo al plan.")) }
+    out
+}
+
+/// Button that carries out the plan, naming both effects.
+pub fn apply_text(loc: bloodspace.i18n.Locale, trash: u64, gone: u64, tool: u64) -> str {
+    if tool > 0u64 || trash + gone == 0u64 { return pick(loc, "Clean up ${trash + gone + tool} items", "Limpiar ${trash + gone + tool} elementos") }
+    if gone == 0u64 { return pick(loc, "Move ${trash} to Trash", "Mover ${trash} a la Papelera") }
+    if trash == 0u64 { return pick(loc, "Delete ${gone} for good", "Eliminar ${gone} para siempre") }
+    pick(loc, "Move ${trash} to Trash, delete ${gone}", "Mover ${trash} a la Papelera, eliminar ${gone}")
+}
+
+pub fn plan_scope_text(loc: bloodspace.i18n.Locale, digest: str, until: str) -> str {
+    pick(loc, "Applies only to plan ${digest}, until ${until}.", "Solo vale para el plan ${digest}, hasta ${until}.")
+}
+
+pub fn done_text(loc: bloodspace.i18n.Locale, done: u64, all: u64) -> str { pick(loc, "${done} of ${all} items done", "${done} de ${all} elementos listos") }
+
+pub fn copies_text(loc: bloodspace.i18n.Locale, n: u64, each: str) -> str { pick(loc, "${n} copies of ${each}", "${n} copias de ${each}") }
+
+pub fn extra_text(loc: bloodspace.i18n.Locale, est: str) -> str { pick(loc, "Extra copies use about ${est}.", "Las copias de más ocupan unos ${est}.") }
+
+/// Direction and size of the change between two scans, in words.
+pub fn change_text(loc: bloodspace.i18n.Locale, path: str, grew: bool, amount: str) -> str {
+    if grew { pick(loc, "${path} grew by ${amount}", "${path} creció ${amount}") } else { pick(loc, "${path} shrank by ${amount}", "${path} se redujo ${amount}") }
+}
+
+pub fn same_text(loc: bloodspace.i18n.Locale, path: str) -> str { pick(loc, "${path} did not change in size", "${path} no cambió de tamaño") }
+
+pub fn between_text(loc: bloodspace.i18n.Locale, from: str, to: str) -> str { pick(loc, "From ${from} to ${to}", "Del ${from} al ${to}") }
+
+pub fn matches_text(loc: bloodspace.i18n.Locale, n: str, bytes: str) -> str { pick(loc, "matches now: ${n}, about ${bytes}", "coincidencias ahora: ${n}, unos ${bytes}") }
