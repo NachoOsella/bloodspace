@@ -1,0 +1,9 @@
+{
+  "blood_version": "0.0.25",
+  "store_vintage": "#e480e909",
+  "blood_sha256": "1b4f8035447afe307ce1c48239579948ddab8b0014e09f44661e7eafd63192de",
+  "sysroot_sha256": "5e55cc267da52fbc17e7158882d713a93feb3ca865fb4b65ffd3a9dddb9ae86a",
+  "min_clang_major": 19,
+  "requires_lld": true,
+  "platform": "linux-x86_64"
+}
