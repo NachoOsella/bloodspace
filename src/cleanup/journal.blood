@@ -1,0 +1,171 @@
+namespace bloodspace.cleanup
+
+// Durable operation journal. One JSON document per operation, rewritten
+// atomically before and after every mutation.
+
+priv const MAX_JOURNAL_BYTES: u64 = 16777216u64
+
+@derive(std.Json)
+priv struct JournalItemDoc {
+    item_id: str,
+    path: str,
+    action: str,
+    state: str,
+    dev: u64,
+    ino: u64,
+    logical_bytes: u64,
+    allocated_bytes: u64,
+    trash_file_path: Option<str>,
+    trash_info_path: Option<str>,
+    restorable: bool,
+    message: Option<str>,
+    updated_at_ns: i64,
+}
+
+@derive(std.Json)
+priv struct OperationDoc {
+    journal_version: u64,
+    operation_id: str,
+    plan_id: str,
+    plan_digest: str,
+    started_at_ns: i64,
+    completed_at_ns: Option<i64>,
+    status: str,
+    observed_avail_before_bytes: Option<u64>,
+    observed_avail_after_bytes: Option<u64>,
+    observed_freed_delta_bytes: Option<i64>,
+    trashed_bytes: u64,
+    deleted_bytes: u64,
+    items_succeeded: u64,
+    items_skipped: u64,
+    items_failed: u64,
+    items: Vec<JournalItemDoc>,
+}
+
+priv fn item_to_doc(i: bloodspace.core.JournalItem) -> JournalItemDoc {
+    JournalItemDoc {
+        item_id: i.item_id.clone(),
+        path: i.path.clone(),
+        action: i.action.code(),
+        state: i.state.code(),
+        dev: i.dev,
+        ino: i.ino,
+        logical_bytes: i.logical_bytes,
+        allocated_bytes: i.allocated_bytes,
+        trash_file_path: i.trash_file_path.clone(),
+        trash_info_path: i.trash_info_path.clone(),
+        restorable: i.restorable,
+        message: i.message.clone(),
+        updated_at_ns: i.updated_at_ns,
+    }
+}
+
+priv fn is_known_state(code: str) -> bool {
+    let states: Vec<str> = ["planned", "executing", "trashed", "deleted", "skipped", "failed", "reconciled", "restored"]
+    states.contains(code)
+}
+
+/// Unknown codes are corruption, never silently mapped to a permissive value.
+priv fn item_from_doc(d: JournalItemDoc) -> bloodspace.core.JournalItem fails { bloodspace.core.AppError } {
+    let .Some(action) = bloodspace.core.ActionKind.from_code(d.action) else {
+        fail bloodspace.core.AppError.Db { message: "journal has an unknown action" }
+    }
+    if !is_known_state(d.state) {
+        fail bloodspace.core.AppError.Db { message: "journal has an unknown item state" }
+    }
+    bloodspace.core.JournalItem {
+        item_id: d.item_id.clone(),
+        path: d.path.clone(),
+        action: action,
+        state: bloodspace.core.JournalState.from_code(d.state),
+        dev: d.dev,
+        ino: d.ino,
+        logical_bytes: d.logical_bytes,
+        allocated_bytes: d.allocated_bytes,
+        trash_file_path: d.trash_file_path.clone(),
+        trash_info_path: d.trash_info_path.clone(),
+        restorable: d.restorable,
+        message: d.message.clone(),
+        updated_at_ns: d.updated_at_ns,
+    }
+}
+
+priv fn journal_path(state_dir: str, operation_id: str) -> str {
+    "${state_dir}/journal/${operation_id}.json"
+}
+
+/// Atomically and durably persist an operation record (mode 0600).
+pub fn save_operation(state_dir: str, op: bloodspace.core.OperationRecord) needs { std.sys.Fs } fails { bloodspace.core.AppError } {
+    if !is_safe_id(op.operation_id) {
+        fail bloodspace.core.AppError.InvalidInput { message: "invalid operation identifier" }
+    }
+    ensure_private_dir(state_dir)?
+    ensure_private_dir("${state_dir}/journal")?
+    let items: Vec<JournalItemDoc> = []
+    for i in 0u64..op.items.len() {
+        items.push(item_to_doc(op.items[i]))
+    }
+    let doc = OperationDoc {
+        journal_version: 1u64,
+        operation_id: op.operation_id.clone(),
+        plan_id: op.plan_id.clone(),
+        plan_digest: op.plan_digest.clone(),
+        started_at_ns: op.started_at_ns,
+        completed_at_ns: op.completed_at_ns,
+        status: op.status.clone(),
+        observed_avail_before_bytes: op.observed_avail_before_bytes,
+        observed_avail_after_bytes: op.observed_avail_after_bytes,
+        observed_freed_delta_bytes: op.observed_freed_delta_bytes,
+        trashed_bytes: op.trashed_bytes,
+        deleted_bytes: op.deleted_bytes,
+        items_succeeded: op.items_succeeded,
+        items_skipped: op.items_skipped,
+        items_failed: op.items_failed,
+        items: items,
+    }
+    let text = std.json.encode(doc)
+    try {
+        std.sys.Fs.write_durable(journal_path(state_dir, op.operation_id), text, .Stable)?
+    } catch {
+        std.sys.IoError { .. } => fail bloodspace.core.AppError.Io { message: "cannot persist the operation journal" },
+    }
+}
+
+/// Load a persisted operation for history, undo or crash reconciliation.
+pub fn load_operation(state_dir: str, operation_id: str) -> bloodspace.core.OperationRecord needs { std.sys.Fs } fails { bloodspace.core.AppError } {
+    if !is_safe_id(operation_id) {
+        fail bloodspace.core.AppError.InvalidInput { message: "invalid operation identifier" }
+    }
+    let doc: OperationDoc = try {
+        let raw = std.sys.Fs.read_regular_bounded_nofollow(journal_path(state_dir, operation_id), MAX_JOURNAL_BYTES)?
+        std.json.decode_bytes<OperationDoc>(raw.view_of())?
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => fail bloodspace.core.AppError.NotFound { message: "no such operation" },
+        std.sys.IoError { .. } => fail bloodspace.core.AppError.Io { message: "cannot read the operation journal" },
+        std.json.Bad { .. } => fail bloodspace.core.AppError.Db { message: "operation journal is corrupt" },
+    }
+    if doc.journal_version != 1u64 || doc.operation_id != operation_id {
+        fail bloodspace.core.AppError.Db { message: "operation journal version or identity mismatch" }
+    }
+    let items: Vec<bloodspace.core.JournalItem> = []
+    for i in 0u64..doc.items.len() {
+        items.push(item_from_doc(doc.items[i])?)
+    }
+    bloodspace.core.OperationRecord {
+        operation_id: doc.operation_id.clone(),
+        plan_id: doc.plan_id.clone(),
+        plan_digest: doc.plan_digest.clone(),
+        started_at_ns: doc.started_at_ns,
+        completed_at_ns: doc.completed_at_ns,
+        status: doc.status.clone(),
+        observed_avail_before_bytes: doc.observed_avail_before_bytes,
+        observed_avail_after_bytes: doc.observed_avail_after_bytes,
+        observed_freed_delta_bytes: doc.observed_freed_delta_bytes,
+        trashed_bytes: doc.trashed_bytes,
+        deleted_bytes: doc.deleted_bytes,
+        items_succeeded: doc.items_succeeded,
+        items_skipped: doc.items_skipped,
+        items_failed: doc.items_failed,
+        items: items,
+    }
+}

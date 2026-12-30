@@ -1,0 +1,302 @@
+namespace bloodspace.cleanup
+
+// Descriptor-relative filesystem primitives for the executor. Every path below
+// an authorized root is resolved with openat2 so that symlinks, magic links,
+// `..` escapes and mount crossings are refused by the kernel.
+
+priv const S_IFMT: u64 = 61440u64
+priv const S_IFDIR: u64 = 16384u64
+priv const S_IFREG: u64 = 32768u64
+priv const S_IFLNK: u64 = 40960u64
+priv const MAX_TREE_DEPTH: u64 = 200u64
+priv const COMPARE_CHUNK: u64 = 65536u64
+
+@derive(Copy)
+priv struct Ident {
+    dev: u64 = 0u64,
+    ino: u64 = 0u64,
+    mode: u64 = 0u64,
+    nlink: u64 = 0u64,
+    uid: u64 = 0u64,
+    size: u64 = 0u64,
+    mtime_ns: i64 = 0i64,
+    ctime_ns: i64 = 0i64,
+}
+
+priv fn ident_is_dir(i: Ident) -> bool {
+    (i.mode & S_IFMT) == S_IFDIR
+}
+
+priv fn ident_is_file(i: Ident) -> bool {
+    (i.mode & S_IFMT) == S_IFREG
+}
+
+priv fn ident_same(i: Ident, dev: u64, ino: u64) -> bool {
+    i.dev == dev && i.ino == ino
+}
+
+priv fn close_raw(fd: i32) needs { bloodspace.platform.linux.LinuxSys } {
+    let _ = bloodspace.platform.linux.LinuxSys.close_fd(fd)
+}
+
+priv fn sync_quiet(fd: i32) needs { bloodspace.platform.linux.LinuxSys } {
+    let _ = try bloodspace.platform.linux.LinuxSys.fsync_fd(fd)
+}
+
+/// `fstatat(AT_SYMLINK_NOFOLLOW)` of one entry relative to `dirfd`.
+priv fn stat_at(dirfd: i32, rel: str) -> Ident needs { bloodspace.platform.linux.LinuxSys } fails { std.os.Errno } {
+    let dev: u64 = 0u64
+    let ino: u64 = 0u64
+    let mode: u64 = 0u64
+    let nlink: u64 = 0u64
+    let uid: u64 = 0u64
+    let gid: u64 = 0u64
+    let size: u64 = 0u64
+    let blocks: u64 = 0u64
+    let mtime_ns: i64 = 0i64
+    let ctime_ns: i64 = 0i64
+    let _ = bloodspace.platform.linux.LinuxSys.fstatat_full(
+        dirfd, rel, bloodspace.platform.linux.AT_SYMLINK_NOFOLLOW_U32,
+        mut dev, mut ino, mut mode, mut nlink, mut uid, mut gid, mut size, mut blocks, mut mtime_ns, mut ctime_ns,
+    )?
+    Ident { dev: dev, ino: ino, mode: mode, nlink: nlink, uid: uid, size: size, mtime_ns: mtime_ns, ctime_ns: ctime_ns }
+}
+
+priv fn stat_open(fd: i32) -> Ident needs { bloodspace.platform.linux.LinuxSys } fails { std.os.Errno } {
+    let dev: u64 = 0u64
+    let ino: u64 = 0u64
+    let mode: u64 = 0u64
+    let nlink: u64 = 0u64
+    let uid: u64 = 0u64
+    let gid: u64 = 0u64
+    let size: u64 = 0u64
+    let blocks: u64 = 0u64
+    let mtime_ns: i64 = 0i64
+    let ctime_ns: i64 = 0i64
+    let _ = bloodspace.platform.linux.LinuxSys.fstat_full(
+        fd, mut dev, mut ino, mut mode, mut nlink, mut uid, mut gid, mut size, mut blocks, mut mtime_ns, mut ctime_ns,
+    )?
+    Ident { dev: dev, ino: ino, mode: mode, nlink: nlink, uid: uid, size: size, mtime_ns: mtime_ns, ctime_ns: ctime_ns }
+}
+
+/// Open an absolute directory refusing a symlink in any component.
+priv fn open_dir_strict(path: str, read: bool) -> i32 needs { bloodspace.platform.linux.LinuxSys } fails { std.os.Errno } {
+    let access = if read { bloodspace.platform.linux.O_RDONLY_U64 } else { bloodspace.platform.linux.O_PATH_U64 }
+    bloodspace.platform.linux.LinuxSys.openat2(
+        std.os.AT_FDCWD,
+        path,
+        access | bloodspace.platform.linux.O_DIRECTORY_U64,
+        bloodspace.platform.linux.RESOLVE_NO_SYMLINKS | bloodspace.platform.linux.RESOLVE_NO_MAGICLINKS,
+    )?
+}
+
+/// Resolve `rel` strictly beneath `rootfd`: no symlinks, no escape, no mounts.
+priv fn open_beneath(rootfd: i32, rel: str, flags: u64) -> i32 needs { bloodspace.platform.linux.LinuxSys } fails { std.os.Errno } {
+    bloodspace.platform.linux.LinuxSys.openat2(
+        rootfd,
+        rel,
+        flags,
+        bloodspace.platform.linux.RESOLVE_BENEATH | bloodspace.platform.linux.RESOLVE_NO_SYMLINKS | bloodspace.platform.linux.RESOLVE_NO_MAGICLINKS | bloodspace.platform.linux.RESOLVE_NO_XDEV,
+    )?
+}
+
+priv fn dir_read_flags() -> u64 {
+    bloodspace.platform.linux.O_RDONLY_U64 | bloodspace.platform.linux.O_DIRECTORY_U64 | bloodspace.platform.linux.O_NOFOLLOW_U64
+}
+
+priv fn file_read_flags() -> u64 {
+    bloodspace.platform.linux.O_RDONLY_U64 | bloodspace.platform.linux.O_NONBLOCK_U64 | bloodspace.platform.linux.O_NOFOLLOW_U64
+}
+
+/// Path of `path` relative to the authorized `root` it is strictly inside.
+priv fn relative_to(root: str, path: str) -> str {
+    path[root.len() + 1u64..path.len()].clone()
+}
+
+priv fn relative_parent(rel: str) -> str {
+    let i = rel.len()
+    while i > 0u64 {
+        i -= 1u64
+        if rel.byte(i) == '/' {
+            return rel[0u64..i].clone()
+        }
+    }
+    "."
+}
+
+/// Open the directory holding `rel`, for descriptor-relative mutation.
+priv fn open_parent(rootfd: i32, rel: str) -> i32 needs { bloodspace.platform.linux.LinuxSys } fails { std.os.Errno } {
+    open_beneath(rootfd, relative_parent(rel), dir_read_flags())?
+}
+
+priv fn drain_names(dir: std.os.DirFd) -> Option<Vec<str>> needs { std.os.Libc } {
+    let cursor = std.os.DirCursor.new()
+    let buf = std.bytes.Bytes.with_capacity(16384u64)
+    let names: Vec<str> = []
+    while true {
+        let entry: Option<std.os.RawDirent> = try {
+            cursor.next(dir, mut buf, 16384u64)?
+        } catch {
+            std.os.Errno { .. } => return .None,
+        }
+        let .Some(d) = entry else { break }
+        let view = buf.view_of()
+        let name: str = try {
+            std.text.from_utf8_slice(view[d.name_off..d.name_off + d.name_len])?
+        } catch {
+            std.Malformed { .. } => return .None,
+        }
+        names.push(name)
+    }
+    .Some(names)
+}
+
+/// Entry names of an open directory; `.None` when unreadable or not UTF-8.
+/// The descriptor stays owned by the caller.
+priv fn list_names(fd: i32) -> Option<Vec<str>> needs { std.os.Libc } {
+    let dir = std.os.DirFd.from_raw(fd)
+    let names = drain_names(dir)
+    let _ = std.os.DirFd.into_raw(move dir)
+    names
+}
+
+priv struct Inspection {
+    logical: u64 = 0u64,
+    max_ctime_ns: i64 = 0i64,
+    problem: str = "",
+}
+
+/// Walk a directory without following links and record anything that makes
+/// removing it unsafe. `logical` matches the detector's size semantics.
+priv fn inspect_tree(
+    rootfd: i32,
+    rel: str,
+    root_dev: u64,
+    depth: u64,
+    allow_packaged_keys: bool,
+    protected: Set<str>,
+    mut out: Inspection,
+) needs { std.os.Libc, bloodspace.platform.linux.LinuxSys } {
+    if depth > MAX_TREE_DEPTH {
+        out.problem = "directory is nested too deeply to verify"
+        return
+    }
+    let fd: i32 = try {
+        open_beneath(rootfd, rel, dir_read_flags())?
+    } catch {
+        std.os.Errno { .. } => {
+            out.problem = "a subdirectory is unreadable, changed, or is a mount point"
+            return
+        },
+    }
+    defer close_raw(fd)
+    let .Some(names) = list_names(fd) else {
+        out.problem = "a subdirectory could not be listed completely"
+        return
+    }
+    for name in names {
+        if !out.problem.is_empty() {
+            return
+        }
+        let st: Ident = try {
+            stat_at(fd, name)?
+        } catch {
+            std.os.Errno { .. } => {
+                out.problem = "contents changed while being verified"
+                return
+            },
+        }
+        if st.ctime_ns > out.max_ctime_ns {
+            out.max_ctime_ns = st.ctime_ns
+        }
+        let lower = std.text.ascii_lower_str(name)
+        if st.dev != root_dev {
+            out.problem = "contains a mount point"
+        } else if bloodspace.detect.is_vcs_name(name) {
+            out.problem = "contains version-control metadata"
+        } else if protected.contains("${st.dev}:${st.ino}") {
+            out.problem = "contains a protected location"
+        } else if ident_is_dir(st) {
+            if name == ".ssh" || name == ".gnupg" || name == ".aws" || name == ".kube" || name == ".password-store" {
+                out.problem = "contains a credential store"
+            } else {
+                inspect_tree(rootfd, "${rel}/${name}", root_dev, depth + 1u64, allow_packaged_keys, protected, mut out)
+            }
+        } else {
+            let packaged_key = lower.ends_with(".pem") || lower.ends_with(".key")
+            if bloodspace.detect.is_credential_file_name(lower) && !(allow_packaged_keys && packaged_key) {
+                out.problem = "contains credential or secret files"
+            } else if ident_is_file(st) {
+                out.logical += st.size
+            } else if (st.mode & S_IFMT) != S_IFLNK {
+                out.problem = "contains sockets, FIFOs or device files"
+            }
+        }
+    }
+}
+
+/// Remove the contents of one directory, never following links or crossing
+/// devices. Stops at the first failure.
+priv fn delete_contents(
+    parentfd: i32,
+    name: str,
+    dev: u64,
+    depth: u64,
+) -> bool needs { std.os.Libc, bloodspace.platform.linux.LinuxSys } {
+    if depth > MAX_TREE_DEPTH {
+        return false
+    }
+    let fd: i32 = try {
+        open_beneath(parentfd, name, dir_read_flags())?
+    } catch {
+        std.os.Errno { .. } => return false,
+    }
+    defer close_raw(fd)
+    let .Some(names) = list_names(fd) else { return false }
+    for child in names {
+        try {
+            let st = stat_at(fd, child)?
+            if st.dev != dev {
+                return false
+            }
+            if ident_is_dir(st) {
+                if !delete_contents(fd, child, dev, depth + 1u64) {
+                    return false
+                }
+                let _ = bloodspace.platform.linux.LinuxSys.unlinkat(fd, child, bloodspace.platform.linux.AT_REMOVEDIR_U32)?
+            } else {
+                let _ = bloodspace.platform.linux.LinuxSys.unlinkat(fd, child, 0u32)?
+            }
+        } catch {
+            std.os.Errno { .. } => return false,
+        }
+    }
+    true
+}
+
+/// Byte-for-byte comparison of two open regular files of `size` bytes.
+priv fn same_contents(a: i32, b: i32, size: u64) -> bool needs { std.os.Libc } {
+    let left: Vec<u8> = Vec.filled(COMPARE_CHUNK, 0u8)
+    let right: Vec<u8> = Vec.filled(COMPARE_CHUNK, 0u8)
+    let offset: u64 = 0u64
+    while offset < size {
+        try {
+            let n = std.os.Libc.pread(a, mut left, offset.to_i64())?
+            let m = std.os.Libc.pread(b, mut right, offset.to_i64())?
+            if n <= 0i64 || m <= 0i64 {
+                return false
+            }
+            // Short reads may differ between files: compare the common prefix.
+            let common = std.num.min(n, m).to_u64()
+            let lv = left.view_of()
+            let rv = right.view_of()
+            if !std.bytes.eq(lv[0u64..common], rv[0u64..common]) {
+                return false
+            }
+            offset += common
+        } catch {
+            std.os.Errno { .. } => return false,
+        }
+    }
+    true
+}

@@ -1,0 +1,1015 @@
+namespace bloodspace.cleanup
+
+/// Everything an execution needs from the host application.
+pub struct ExecuteContext {
+    pub state_dir: str,
+    pub trash_dir: str,
+    pub home_dir: str,
+    pub config: bloodspace.config.Config,
+    pub auth_secret: [u8; 32],
+    pub allow_root_in_test: bool = false,
+}
+
+priv const MAX_TRASH_NAME_BYTES: u64 = 180u64
+priv const MAX_TRASH_NAME_ATTEMPTS: u64 = 1000u64
+
+// ---------------------------------------------------------------- revalidation
+
+priv fn identity_key(path: str) -> Option<str> needs { std.os.Libc } {
+    try {
+        let st = std.os.stat_bytes(path)?
+        .Some("${std.sys.stat_dev(st)}:${std.sys.stat_ino(st)}")
+    } catch {
+        std.os.Errno { .. } => .None,
+    }
+}
+
+/// Device/inode identities of protected locations, so that an alias (bind
+/// mount or symlinked parent) of a protected directory is still recognized.
+priv fn protected_identities(user_protected: [str], home_dir: str) -> Set<str> needs { std.os.Libc } {
+    let paths: Vec<str> = []
+    for p in user_protected {
+        paths.push(bloodspace.detect.expand_home(p, home_dir))
+    }
+    if !home_dir.is_empty() {
+        let stores: Vec<str> = [".ssh", ".gnupg", ".aws", ".kube", ".password-store", ".config/gh"]
+        for s in stores {
+            paths.push("${home_dir}/${s}")
+        }
+    }
+    let out: Set<str> = Set.new()
+    for p in paths {
+        if p.starts_with("/") {
+            match identity_key(p) {
+                .Some(key) => {
+                    let _ = out.insert(key.clone())
+                },
+                .None => {},
+            }
+        }
+    }
+    out
+}
+
+priv fn alias_of_protected(path: str, identities: Set<str>) -> bool needs { std.os.Libc } {
+    let cur = path.clone()
+    while cur != "/" && !cur.is_empty() {
+        match identity_key(cur) {
+            .Some(key) => {
+                if identities.contains(key) {
+                    return true
+                }
+            },
+            .None => return true,
+        }
+        cur = bloodspace.detect.parent_dir(cur)
+    }
+    false
+}
+
+/// Checks that need no filesystem access.
+priv fn static_reason(
+    item: bloodspace.core.PlanItem,
+    user_protected: [str],
+    home_dir: str,
+) -> Option<str> {
+    if item.excluded || item.blocked_reason.is_some() {
+        return .Some("item is excluded from the plan")
+    }
+    if item.risk is .Protected || item.risk is .Informational {
+        return .Some("item risk level is not eligible for cleanup")
+    }
+    let path: str = bloodspace.detect.normalize_abs_path(item.path) ?? ""
+    let root: str = bloodspace.detect.normalize_abs_path(item.root_path) ?? ""
+    if path.is_empty() || path != item.path || root != item.root_path {
+        return .Some("target or root is not a normalized absolute path")
+    }
+    if root == "/" || root == path || !bloodspace.detect.path_is_within(path, root) {
+        return .Some("target is not strictly inside an authorized root")
+    }
+    if !item.raw_path.is_empty() && !std.bytes.eq(item.raw_path, item.path) {
+        return .Some("raw path and display path disagree")
+    }
+    let v = bloodspace.detect.check_hard_protection(item.path, user_protected, home_dir)
+    if v.is_protected {
+        return .Some("protected (${v.reason_code}): ${v.reason}")
+    }
+    if item.kind is .Symlink || item.kind is .Special {
+        return .Some("symlinks and special files are never removed")
+    }
+    .None
+}
+
+priv fn verify_target(
+    item: bloodspace.core.PlanItem,
+    rootfd: i32,
+    identities: Set<str>,
+    not_after_ns: Option<i64>,
+) -> Option<str> needs { std.os.Libc, bloodspace.platform.linux.LinuxSys } {
+    let rel = relative_to(item.root_path, item.path)
+    let st: Ident = try {
+        let fd = open_beneath(rootfd, rel, bloodspace.platform.linux.O_PATH_U64 | bloodspace.platform.linux.O_NOFOLLOW_U64)?
+        defer close_raw(fd)
+        stat_open(fd)?
+    } catch {
+        std.os.Errno { .. } => return .Some("target is missing, or its path now crosses a symlink or mount point"),
+    }
+    let type_ok = if item.kind is .Dir { ident_is_dir(st) } else { ident_is_file(st) }
+    if !type_ok {
+        return .Some("target type changed or is a symlink")
+    }
+    if !ident_same(st, item.dev, item.ino) {
+        return .Some("target was replaced (device or inode differs)")
+    }
+    if st.uid != bloodspace.platform.linux.LinuxSys.geteuid().to_u64() {
+        return .Some("target is owned by another user")
+    }
+    if st.nlink != item.nlink {
+        return .Some("link count changed")
+    }
+    if st.mtime_ns != item.mtime_ns || st.ctime_ns != item.ctime_ns {
+        return .Some("target was modified since it was scanned")
+    }
+    if ident_is_file(st) && st.size != item.logical_bytes {
+        return .Some("file size changed")
+    }
+    if alias_of_protected(item.path, identities) {
+        return .Some("target aliases a protected location")
+    }
+    if ident_is_dir(st) {
+        let seen = Inspection {}
+        inspect_tree(rootfd, rel, st.dev, 0u64, bloodspace.detect.base_name(item.path) == "node_modules", identities, mut seen)
+        if !seen.problem.is_empty() {
+            return .Some(seen.problem.clone())
+        }
+        if seen.logical != item.logical_bytes {
+            return .Some("directory contents changed since it was scanned")
+        }
+        match not_after_ns {
+            .Some(limit) => {
+                if seen.max_ctime_ns > limit {
+                    return .Some("directory contents were modified after the plan was created")
+                }
+            },
+            .None => {},
+        }
+    }
+    .None
+}
+
+priv fn revalidate_at(
+    item: bloodspace.core.PlanItem,
+    user_protected: [str],
+    home_dir: str,
+    not_after_ns: Option<i64>,
+) -> Option<str> needs { std.os.Libc, bloodspace.platform.linux.LinuxSys } {
+    match static_reason(item, user_protected, home_dir) {
+        .Some(why) => return .Some(why.clone()),
+        .None => {},
+    }
+    let identities = protected_identities(user_protected, home_dir)
+    let rootfd: i32 = try {
+        open_dir_strict(item.root_path, false)?
+    } catch {
+        std.os.Errno { .. } => return .Some("authorized root is unavailable or now traverses a symlink"),
+    }
+    defer close_raw(rootfd)
+    verify_target(item, rootfd, identities, not_after_ns)
+}
+
+/// Fail-closed check that a planned target is still exactly what was scanned.
+/// Returns the reason for any mismatch.
+pub fn revalidate_item(
+    item: bloodspace.core.PlanItem,
+    user_protected: [str],
+    home_dir: str,
+) -> Option<str> needs { std.os.Libc, bloodspace.platform.linux.LinuxSys } {
+    revalidate_at(item, user_protected, home_dir, .None)
+}
+
+priv fn has_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.lstat(path)?.kind is .File
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn manifest_present(item: bloodspace.core.PlanItem) -> bool needs { std.sys.Fs } {
+    let project = bloodspace.detect.parent_dir(item.path)
+    let name = bloodspace.detect.base_name(item.path)
+    let manifests: Vec<str> = if item.detector == "node_dependencies" {
+        ["package.json"]
+    } else if name == "target" {
+        ["Cargo.toml", "pom.xml"]
+    } else if name == ".gradle" {
+        ["build.gradle", "build.gradle.kts"]
+    } else if name == "build" {
+        ["build.gradle", "build.gradle.kts", "CMakeLists.txt"]
+    } else if name == ".blood" {
+        ["package.blood", "workspace.blood"]
+    } else {
+        []
+    }
+    for m in manifests {
+        if has_file("${project}/${m}") {
+            return true
+        }
+    }
+    false
+}
+
+/// The keeper must still exist, be a different file, survive this operation and
+/// be byte-identical to the copy about to be removed.
+priv fn verify_keeper(
+    item: bloodspace.core.PlanItem,
+    scheduled: Set<str>,
+) -> Option<str> needs { std.os.Libc, bloodspace.platform.linux.LinuxSys } {
+    let .Some(keeper) = bloodspace.detect.duplicate_keeper_path(item.reason) else {
+        return .Some("duplicate has no identifiable keeper")
+    }
+    if keeper == item.path {
+        return .Some("the target is its own keeper")
+    }
+    let cur = keeper.clone()
+    while cur != "/" && !cur.is_empty() {
+        if scheduled.contains(cur) {
+            return .Some("the keeper is also scheduled for removal")
+        }
+        cur = bloodspace.detect.parent_dir(cur)
+    }
+    try {
+        let kfd = bloodspace.platform.linux.LinuxSys.openat2(
+            std.os.AT_FDCWD, keeper, file_read_flags(),
+            bloodspace.platform.linux.RESOLVE_NO_SYMLINKS | bloodspace.platform.linux.RESOLVE_NO_MAGICLINKS,
+        )?
+        defer close_raw(kfd)
+        let kst = stat_open(kfd)?
+        if !ident_is_file(kst) || ident_same(kst, item.dev, item.ino) || kst.size != item.logical_bytes {
+            return .Some("the keeper is no longer a distinct file of the same size")
+        }
+        let rootfd = open_dir_strict(item.root_path, false)?
+        defer close_raw(rootfd)
+        let tfd = open_beneath(rootfd, relative_to(item.root_path, item.path), file_read_flags())?
+        defer close_raw(tfd)
+        let tst = stat_open(tfd)?
+        if !ident_same(tst, item.dev, item.ino) {
+            return .Some("target was replaced (device or inode differs)")
+        }
+        if !same_contents(kfd, tfd, item.logical_bytes) {
+            return .Some("target is no longer identical to the keeper")
+        }
+        .None
+    } catch {
+        std.os.Errno { .. } => .Some("the keeper is missing or cannot be verified"),
+    }
+}
+
+/// Environment checks: project state, app state, manifests and keepers.
+priv fn environment_reason(
+    item: bloodspace.core.PlanItem,
+    home_dir: str,
+    scheduled: Set<str>,
+) -> Option<str> needs { std.sys.Fs, std.os.Libc, bloodspace.platform.linux.LinuxSys } {
+    match bloodspace.detect.git_guard(item.path) {
+        .Some(why) => return .Some("git: ${why}"),
+        .None => {},
+    }
+    if item.detector == "node_dependencies" || item.detector == "build_artifacts" {
+        if !manifest_present(item) {
+            return .Some("the project manifest that justified this item is gone")
+        }
+    } else if item.detector == "browser_app_caches" {
+        match bloodspace.detect.app_cache_in_use(item.path, home_dir) {
+            .Some(why) => return .Some(why.clone()),
+            .None => {},
+        }
+    } else if item.detector == "duplicates" {
+        return verify_keeper(item, scheduled)
+    }
+    .None
+}
+
+priv fn precheck(
+    item: bloodspace.core.PlanItem,
+    user_protected: [str],
+    home_dir: str,
+    scheduled: Set<str>,
+    created_at_ns: i64,
+) -> Option<str> needs { std.sys.Fs, std.os.Libc, bloodspace.platform.linux.LinuxSys } {
+    match revalidate_at(item, user_protected, home_dir, .Some(created_at_ns)) {
+        .Some(why) => .Some(why.clone()),
+        .None => environment_reason(item, home_dir, scheduled),
+    }
+}
+
+// ----------------------------------------------------------------------- trash
+
+priv fn make_private_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        std.sys.Fs.create_dir_mode(path, MODE_PRIVATE_DIR)?
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.Exists, .. } => {},
+        _ => ?,
+    }
+}
+
+priv fn prepare_trash(trash_dir: str) -> Option<str> needs { std.sys.Fs, std.os.Libc, bloodspace.platform.linux.LinuxSys } {
+    try {
+        std.sys.Fs.make_dir_all(bloodspace.detect.parent_dir(trash_dir))?
+        make_private_dir(trash_dir)?
+        make_private_dir("${trash_dir}/files")?
+        make_private_dir("${trash_dir}/info")?
+    } catch {
+        std.sys.IoError { .. } => return .Some("Trash directory cannot be created"),
+    }
+    let euid = bloodspace.platform.linux.LinuxSys.geteuid().to_u64()
+    let parts: Vec<str> = [trash_dir.clone(), "${trash_dir}/files", "${trash_dir}/info"]
+    for dir in parts {
+        try {
+            let fd = open_dir_strict(dir, false)?
+            defer close_raw(fd)
+            if stat_open(fd)?.uid != euid {
+                return .Some("Trash directory is owned by another user")
+            }
+        } catch {
+            std.os.Errno { .. } => return .Some("Trash path is unavailable or traverses a symlink"),
+        }
+    }
+    .None
+}
+
+/// Percent-encode a path for the `Path=` key of a `.trashinfo` file.
+priv fn encode_trash_path(path: str) -> str {
+    let hex = b"0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(path.len() + 16u64)
+    for i in 0u64..path.len() {
+        let c = path.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~' || c == '/'
+        if plain {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex[(c >> 4u8).to_u64()])
+            out.push_byte(hex[(c & 15u8).to_u64()])
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// `YYYY-MM-DDThh:mm:ss`. Recorded in UTC (the spec suggests local time).
+priv fn trash_date(now_ns: i64) -> str {
+    let full = std.time.format_rfc3339(std.time.Timestamp { ns: now_ns })
+    if full.len() < 19u64 {
+        return full
+    }
+    full[0u64..19u64].clone()
+}
+
+priv struct TrashSlot {
+    name: str,
+    file_path: str,
+    info_path: str,
+}
+
+priv fn name_is_free(dir: str, name: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.lstat("${dir}/${name}")?
+        false
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => true,
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Reserve a unique Trash name by creating its info file exclusively first.
+priv fn reserve_trash_slot(
+    path: str,
+    trash_dir: str,
+    now_ns: i64,
+) -> Option<TrashSlot> needs { std.sys.Fs } {
+    let base = bloodspace.detect.base_name(path)
+    if base.len() > MAX_TRASH_NAME_BYTES {
+        let end = base.floor_char_boundary(MAX_TRASH_NAME_BYTES)
+        base = base[0u64..end].clone()
+    }
+    let content = "[Trash Info]\nPath=${encode_trash_path(path)}\nDeletionDate=${trash_date(now_ns)}\n"
+    for n in 1u64..=MAX_TRASH_NAME_ATTEMPTS {
+        let name = if n == 1u64 { base.clone() } else { "${base}.${n}" }
+        if !name_is_free("${trash_dir}/files", name) {
+            continue
+        }
+        let info = "${trash_dir}/info/${name}.trashinfo"
+        try {
+            write_new_private(info, content)?
+        } catch {
+            std.sys.IoError { kind: std.sys.IoKind.Exists, .. } => continue,
+            std.sys.IoError { .. } => return .None,
+        }
+        return .Some(TrashSlot { name: name.clone(), file_path: "${trash_dir}/files/${name}", info_path: info.clone() })
+    }
+    .None
+}
+
+/// Atomically move a verified target into Trash without overwriting. Never
+/// falls back to deletion.
+priv fn move_to_trash(
+    item: bloodspace.core.PlanItem,
+    trash_dir: str,
+    name: str,
+) -> Option<str> needs { std.os.Libc, bloodspace.platform.linux.LinuxSys } {
+    let rel = relative_to(item.root_path, item.path)
+    let leaf = bloodspace.detect.base_name(item.path)
+    try {
+        let rootfd = open_dir_strict(item.root_path, false)?
+        defer close_raw(rootfd)
+        let parent = open_parent(rootfd, rel)?
+        defer close_raw(parent)
+        let files = open_dir_strict("${trash_dir}/files", true)?
+        defer close_raw(files)
+        let before = stat_at(parent, leaf)?
+        if !ident_same(before, item.dev, item.ino) || before.mtime_ns != item.mtime_ns || before.ctime_ns != item.ctime_ns {
+            return .Some("target changed immediately before the move")
+        }
+        let _ = bloodspace.platform.linux.LinuxSys.renameat2_noreplace(parent, leaf, files, name)?
+        // The name could have been swapped between the check and the rename.
+        let moved = stat_at(files, name)?
+        if !ident_same(moved, item.dev, item.ino) {
+            let _ = try bloodspace.platform.linux.LinuxSys.renameat2_noreplace(files, name, parent, leaf)
+            return .Some("target was swapped during the move; the swapped object was put back")
+        }
+        sync_quiet(files)
+        sync_quiet(parent)
+        .None
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.EXDEV {
+                .Some("Trash is unavailable: target is on another filesystem (not deleting instead)")
+            } else if code == std.os.EEXIST {
+                .Some("Trash name collision; nothing was overwritten")
+            } else {
+                .Some("move to Trash failed (errno ${code})")
+            }
+        },
+    }
+}
+
+// ------------------------------------------------------------ permanent delete
+
+/// Permanently remove one verified target. The entry is first renamed to a
+/// private name in the same directory, so a concurrent swap of the original
+/// name cannot redirect the unlink.
+priv fn delete_permanently(
+    item: bloodspace.core.PlanItem,
+    quarantine: str,
+) -> Option<str> needs { std.os.Libc, bloodspace.platform.linux.LinuxSys } {
+    let rel = relative_to(item.root_path, item.path)
+    let leaf = bloodspace.detect.base_name(item.path)
+    try {
+        let rootfd = open_dir_strict(item.root_path, false)?
+        defer close_raw(rootfd)
+        let parent = open_parent(rootfd, rel)?
+        defer close_raw(parent)
+        let _ = bloodspace.platform.linux.LinuxSys.renameat2_noreplace(parent, leaf, parent, quarantine)?
+        let moved = stat_at(parent, quarantine)?
+        let unchanged = ident_same(moved, item.dev, item.ino) && moved.mtime_ns == item.mtime_ns && (!ident_is_file(moved) || (moved.size == item.logical_bytes && moved.nlink == item.nlink))
+        if !unchanged {
+            let _ = try bloodspace.platform.linux.LinuxSys.renameat2_noreplace(parent, quarantine, parent, leaf)
+            return .Some("target changed immediately before deletion; it was put back")
+        }
+        if ident_is_dir(moved) {
+            if !delete_contents(parent, quarantine, moved.dev, 0u64) {
+                let _ = try bloodspace.platform.linux.LinuxSys.renameat2_noreplace(parent, quarantine, parent, leaf)
+                return .Some("deletion stopped partway; remaining contents were left in place")
+            }
+            let _ = bloodspace.platform.linux.LinuxSys.unlinkat(parent, quarantine, bloodspace.platform.linux.AT_REMOVEDIR_U32)?
+        } else {
+            let _ = bloodspace.platform.linux.LinuxSys.unlinkat(parent, quarantine, 0u32)?
+        }
+        sync_quiet(parent)
+        .None
+    } catch {
+        std.os.Errno { code } => .Some("deletion failed (errno ${code})"),
+    }
+}
+
+// ----------------------------------------------------------------------- apply
+
+priv fn mutates(a: bloodspace.core.ActionKind) -> bool {
+    a is .Trash || a is .DeletePermanent
+}
+
+priv fn available_bytes(path: str) -> Option<u64> needs { bloodspace.platform.linux.LinuxSys } {
+    let bsize: u64 = 0u64
+    let frsize: u64 = 0u64
+    let blocks: u64 = 0u64
+    let bfree: u64 = 0u64
+    let bavail: u64 = 0u64
+    let files: u64 = 0u64
+    let ffree: u64 = 0u64
+    let flag: u64 = 0u64
+    try {
+        let _ = bloodspace.platform.linux.LinuxSys.statvfs(
+            path, mut bsize, mut frsize, mut blocks, mut bfree, mut bavail, mut files, mut ffree, mut flag,
+        )?
+        .Some(bavail * frsize)
+    } catch {
+        std.os.Errno { .. } => .None,
+    }
+}
+
+/// Sum of available bytes over the distinct volumes holding the targets.
+priv fn observed_available(
+    plan: bloodspace.core.CleanupPlan,
+) -> Option<u64> needs { bloodspace.platform.linux.LinuxSys } {
+    let seen: Set<u64> = Set.new()
+    let total: u64 = 0u64
+    for i in 0u64..plan.items.len() {
+        if !mutates(plan.items[i].action) || !seen.insert(plan.items[i].dev) {
+            continue
+        }
+        match available_bytes(plan.items[i].root_path) {
+            .Some(v) => {
+                total += v
+            },
+            .None => return .None,
+        }
+    }
+    if seen.len() == 0u64 {
+        return .None
+    }
+    .Some(total)
+}
+
+priv fn now_wall() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns
+}
+
+priv fn new_journal_item(item: bloodspace.core.PlanItem, now_ns: i64) -> bloodspace.core.JournalItem {
+    bloodspace.core.JournalItem {
+        item_id: item.id.clone(),
+        path: item.path.clone(),
+        action: item.action,
+        state: .Planned,
+        dev: item.dev,
+        ino: item.ino,
+        logical_bytes: item.logical_bytes,
+        allocated_bytes: item.allocated_bytes,
+        updated_at_ns: now_ns,
+    }
+}
+
+priv fn finish_item(
+    mut op: bloodspace.core.OperationRecord,
+    k: u64,
+    state: bloodspace.core.JournalState,
+    message: str,
+    at_ns: i64,
+) {
+    op.items[k].state = state
+    op.items[k].message = .Some(message.clone())
+    op.items[k].updated_at_ns = at_ns
+    match state {
+        .Trashed => {
+            op.items[k].restorable = true
+            op.items_succeeded += 1u64
+            op.trashed_bytes += op.items[k].allocated_bytes
+        },
+        .Deleted => {
+            op.items_succeeded += 1u64
+            op.deleted_bytes += op.items[k].allocated_bytes
+        },
+        .Skipped => {
+            op.items_skipped += 1u64
+        },
+        .Failed => {
+            op.items_failed += 1u64
+        },
+        _ => {},
+    }
+}
+
+priv fn journal_written(state_dir: str, op: bloodspace.core.OperationRecord) -> bool needs { std.sys.Fs } {
+    try {
+        save_operation(state_dir, op)?
+        true
+    } catch {
+        bloodspace.core.AppError.InvalidInput { .. } | bloodspace.core.AppError.Denied { .. } | bloodspace.core.AppError.Io { .. } => false,
+        _ => false,
+    }
+}
+
+/// Act on one item that has just passed revalidation. The intent is journaled
+/// before the filesystem is touched; if that write fails, nothing happens.
+priv fn execute_item(
+    item: bloodspace.core.PlanItem,
+    ctx: ExecuteContext,
+    mut op: bloodspace.core.OperationRecord,
+    k: u64,
+    now_ns: i64,
+) needs { std.sys.Fs, std.os.Libc, std.sys.Clock, bloodspace.platform.linux.LinuxSys } {
+    if item.action is .Trash {
+        if bloodspace.detect.path_is_within(ctx.trash_dir, item.path) || bloodspace.detect.path_is_within(item.path, ctx.trash_dir) {
+            finish_item(mut op, k, .Skipped, "target overlaps the Trash directory", now_wall())
+            return
+        }
+        match prepare_trash(ctx.trash_dir) {
+            .Some(why) => {
+                finish_item(mut op, k, .Failed, why, now_wall())
+                return
+            },
+            .None => {},
+        }
+        let .Some(slot) = reserve_trash_slot(item.path, ctx.trash_dir, now_ns) else {
+            finish_item(mut op, k, .Failed, "could not reserve a Trash entry", now_wall())
+            return
+        }
+        op.items[k].state = .Executing
+        op.items[k].trash_file_path = .Some(slot.file_path.clone())
+        op.items[k].trash_info_path = .Some(slot.info_path.clone())
+        if !journal_written(ctx.state_dir, op) {
+            remove_quiet(slot.info_path)
+            finish_item(mut op, k, .Failed, "journal could not be written; nothing was moved", now_wall())
+            return
+        }
+        match move_to_trash(item, ctx.trash_dir, slot.name) {
+            .Some(why) => {
+                // Drop our reservation only when nothing ended up under it.
+                if name_is_free("${ctx.trash_dir}/files", slot.name) {
+                    remove_quiet(slot.info_path)
+                    op.items[k].trash_file_path = .None
+                    op.items[k].trash_info_path = .None
+                }
+                finish_item(mut op, k, .Failed, why, now_wall())
+            },
+            .None => finish_item(mut op, k, .Trashed, "moved to Trash", now_wall()),
+        }
+    } else {
+        let quarantine = ".bloodspace-delete-${op.operation_id}-${k}"
+        op.items[k].state = .Executing
+        op.items[k].trash_file_path = .Some("${bloodspace.detect.parent_dir(item.path)}/${quarantine}")
+        if !journal_written(ctx.state_dir, op) {
+            finish_item(mut op, k, .Failed, "journal could not be written; nothing was deleted", now_wall())
+            return
+        }
+        match delete_permanently(item, quarantine) {
+            .Some(why) => finish_item(mut op, k, .Failed, why, now_wall()),
+            .None => finish_item(mut op, k, .Deleted, "permanently deleted", now_wall()),
+        }
+    }
+}
+
+priv fn profile_for(
+    config: bloodspace.config.Config,
+    name: str,
+) -> Option<bloodspace.config.ProfileConfig> {
+    for p in config.profiles {
+        if p.name == name {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+priv fn token_id_of(auth: Option<bloodspace.core.AuthToken>) -> str {
+    match auth {
+        .Some(t) => t.token_id.clone(),
+        .None => "",
+    }
+}
+
+/// Execute an authorized plan. Each item is revalidated before the first
+/// mutation and again right before its own; anything that fails is skipped.
+/// Partial outcomes are possible and reported per item.
+pub fn apply_plan(
+    plan: bloodspace.core.CleanupPlan,
+    auth: Option<bloodspace.core.AuthToken>,
+    ctx: ExecuteContext,
+    now_ns: i64,
+) -> bloodspace.core.OperationRecord needs { std.sys.Fs, std.os.Libc, std.sys.Clock, bloodspace.platform.linux.LinuxSys } fails { bloodspace.core.AppError } {
+    if bloodspace.platform.linux.LinuxSys.geteuid() == 0u32 && !ctx.allow_root_in_test {
+        fail bloodspace.core.AppError.RootForbidden { message: "cleanup never runs as root" }
+    }
+    verify_authorization(plan, auth, ctx.config.fingerprint, now_ns, ctx.auth_secret)?
+    let dirs: Vec<str> = [ctx.state_dir.clone(), ctx.trash_dir.clone()]
+    for d in dirs {
+        let norm: str = bloodspace.detect.normalize_abs_path(d) ?? ""
+        if norm.is_empty() || norm != d || d == "/" {
+            fail bloodspace.core.AppError.InvalidInput { message: "state and Trash directories must be normalized absolute paths" }
+        }
+    }
+    if is_authorization_revoked(ctx.state_dir, token_id_of(auth)) {
+        fail bloodspace.core.AppError.AuthRequired { message: "authorization was revoked" }
+    }
+    let .Some(profile) = profile_for(ctx.config, plan.profile) else {
+        fail bloodspace.core.AppError.StalePlan { message: "the plan's profile no longer exists" }
+    }
+    ensure_private_dir(ctx.state_dir)?
+    let lock: std.sys.Fs.Lock = try {
+        std.sys.Fs.lock_path("${ctx.state_dir}/apply.lock")?
+    } catch {
+        std.sys.IoError { .. } => fail bloodspace.core.AppError.Io { message: "cannot acquire the cleanup lock" },
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+
+    let protected: Vec<str> = []
+    for p in ctx.config.protected.paths {
+        protected.push(p.clone())
+    }
+    protected.push(ctx.state_dir.clone())
+    protected.push(ctx.trash_dir.clone())
+
+    let scheduled: Set<str> = Set.new()
+    for i in 0u64..plan.items.len() {
+        if mutates(plan.items[i].action) && profile.allowed_actions.contains(plan.items[i].action) {
+            let _ = scheduled.insert(plan.items[i].path.clone())
+        }
+    }
+
+    // Pre-flight every mutating item; refuse the plan outright if none survives.
+    let actionable: u64 = 0u64
+    let passing: u64 = 0u64
+    let first_reason = ""
+    for i in 0u64..plan.items.len() {
+        if !mutates(plan.items[i].action) || !profile.allowed_actions.contains(plan.items[i].action) {
+            continue
+        }
+        actionable += 1u64
+        match precheck(plan.items[i], protected, ctx.home_dir, scheduled, plan.created_at_ns) {
+            .Some(why) => {
+                if first_reason.is_empty() {
+                    first_reason = why.clone()
+                }
+            },
+            .None => {
+                passing += 1u64
+            },
+        }
+    }
+    if actionable > 0u64 && passing == 0u64 {
+        fail bloodspace.core.AppError.StalePlan { message: "no item passed revalidation; first reason: ${first_reason}" }
+    }
+
+    let seed = bloodspace.core.sha256_hex("${plan.plan_id}|${now_ns}|${now_wall()}")
+    let short = seed[0u64..24u64].clone()
+    let journal: Vec<bloodspace.core.JournalItem> = []
+    for i in 0u64..plan.items.len() {
+        journal.push(new_journal_item(plan.items[i], now_ns))
+    }
+    let op = bloodspace.core.OperationRecord {
+        operation_id: "op_${short}",
+        plan_id: plan.plan_id.clone(),
+        plan_digest: plan.plan_digest.clone(),
+        started_at_ns: now_ns,
+        status: "in_progress",
+        observed_avail_before_bytes: observed_available(plan),
+        items: journal,
+    }
+    save_operation(ctx.state_dir, op)?
+
+    let journal_ok = true
+    for k in 0u64..plan.items.len() {
+        if !journal_ok {
+            finish_item(mut op, k, .Skipped, "stopped: the journal is no longer writable", now_wall())
+            continue
+        }
+        if !mutates(plan.items[k].action) {
+            finish_item(mut op, k, .Skipped, "read-only action; the filesystem is not touched", now_wall())
+        } else if !profile.allowed_actions.contains(plan.items[k].action) {
+            finish_item(mut op, k, .Skipped, "action is not allowed by the current profile", now_wall())
+        } else {
+            match precheck(plan.items[k], protected, ctx.home_dir, scheduled, plan.created_at_ns) {
+                .Some(why) => finish_item(mut op, k, .Skipped, "revalidation failed: ${why}", now_wall()),
+                .None => execute_item(plan.items[k], ctx, mut op, k, now_ns),
+            }
+        }
+        journal_ok = journal_written(ctx.state_dir, op)
+    }
+
+    op.observed_avail_after_bytes = observed_available(plan)
+    op.observed_freed_delta_bytes = match (op.observed_avail_before_bytes, op.observed_avail_after_bytes) {
+        (.Some(before), .Some(after)) => .Some(after.to_i64() - before.to_i64()),
+        _ => .None,
+    }
+    op.completed_at_ns = .Some(now_wall())
+    op.status = if op.items_succeeded == op.items.len() && journal_ok {
+        "completed"
+    } else if op.items_succeeded > 0u64 {
+        "partial"
+    } else {
+        "failed"
+    }
+    if !journal_written(ctx.state_dir, op) && op.status == "completed" {
+        op.status = "partial"
+    }
+    op
+}
+
+// ------------------------------------------------------------------------ undo
+
+/// Validate that journaled Trash paths have the expected shape before use.
+priv fn trash_layout_ok(file_path: str, info_path: str) -> bool {
+    let norm: str = bloodspace.detect.normalize_abs_path(file_path) ?? ""
+    if norm != file_path {
+        return false
+    }
+    let files = bloodspace.detect.parent_dir(file_path)
+    if bloodspace.detect.base_name(files) != "files" {
+        return false
+    }
+    let trash = bloodspace.detect.parent_dir(files)
+    let name = bloodspace.detect.base_name(file_path)
+    info_path == "${trash}/info/${name}.trashinfo"
+}
+
+priv fn restore_item(
+    item: bloodspace.core.JournalItem,
+    file_path: str,
+    info_path: str,
+) -> Option<str> needs { std.sys.Fs, std.os.Libc, bloodspace.platform.linux.LinuxSys } {
+    if !trash_layout_ok(file_path, info_path) {
+        return .Some("journaled Trash paths are not a valid Trash entry")
+    }
+    let norm: str = bloodspace.detect.normalize_abs_path(item.path) ?? ""
+    if norm != item.path {
+        return .Some("original path is not normalized")
+    }
+    // The journal is untrusted: never restore into a protected location.
+    if bloodspace.detect.check_hard_protection(item.path, [], "").is_protected {
+        return .Some("original path is protected; restore it manually")
+    }
+    try {
+        let parent = open_dir_strict(bloodspace.detect.parent_dir(item.path), true)?
+        defer close_raw(parent)
+        let files = open_dir_strict(bloodspace.detect.parent_dir(file_path), true)?
+        defer close_raw(files)
+        let name = bloodspace.detect.base_name(file_path)
+        if !ident_same(stat_at(files, name)?, item.dev, item.ino) {
+            return .Some("the trashed object was replaced")
+        }
+        let _ = bloodspace.platform.linux.LinuxSys.renameat2_noreplace(files, name, parent, bloodspace.detect.base_name(item.path))?
+        sync_quiet(parent)
+        sync_quiet(files)
+        remove_quiet(info_path)
+        .None
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.EEXIST {
+                .Some("destination already exists; refusing to overwrite")
+            } else if code == std.os.ENOENT {
+                .Some("the trashed object or its original parent directory no longer exists")
+            } else {
+                .Some("restore failed (errno ${code})")
+            }
+        },
+    }
+}
+
+/// Restore trashed items to their original paths, never overwriting. Persist
+/// the returned item states with `save_operation`.
+pub fn undo_operation(
+    op: bloodspace.core.OperationRecord,
+    now_ns: i64,
+) -> bloodspace.core.UndoResult needs { std.sys.Fs, std.os.Libc, bloodspace.platform.linux.LinuxSys } fails { bloodspace.core.AppError } {
+    if bloodspace.platform.linux.LinuxSys.geteuid() == 0u32 {
+        fail bloodspace.core.AppError.RootForbidden { message: "restore never runs as root" }
+    }
+    let items: Vec<bloodspace.core.JournalItem> = []
+    let restored: u64 = 0u64
+    let skipped: u64 = 0u64
+    let failed: u64 = 0u64
+    for i in 0u64..op.items.len() {
+        let item = op.items[i].clone()
+        item.updated_at_ns = now_ns
+        let in_trash = (item.state is .Trashed || item.state is .Reconciled) && item.restorable
+        if item.state is .Deleted {
+            item.message = .Some("permanently deleted; irreversible deletion cannot be undone")
+            item.state = .Skipped
+            skipped += 1u64
+        } else if !in_trash {
+            item.message = .Some("nothing to restore")
+            skipped += 1u64
+        } else {
+            match (item.trash_file_path, item.trash_info_path) {
+                (.Some(file_path), .Some(info_path)) => {
+                    match restore_item(item, file_path, info_path) {
+                        .Some(why) => {
+                            item.message = .Some(why.clone())
+                            failed += 1u64
+                        },
+                        .None => {
+                            item.state = .Restored
+                            item.restorable = false
+                            item.message = .Some("restored to the original path")
+                            restored += 1u64
+                        },
+                    }
+                },
+                _ => {
+                    item.message = .Some("journal has no Trash location")
+                    failed += 1u64
+                },
+            }
+        }
+        items.push(move item)
+    }
+    let status = if restored > 0u64 && failed == 0u64 && skipped == 0u64 {
+        "completed"
+    } else if restored > 0u64 {
+        "partial"
+    } else {
+        "failed"
+    }
+    bloodspace.core.UndoResult {
+        operation_id: op.operation_id.clone(),
+        status: status,
+        restored_count: restored,
+        skipped_count: skipped,
+        failed_count: failed,
+        items: items,
+    }
+}
+
+// -------------------------------------------------------------- crash recovery
+
+@derive(Copy)
+priv enum Presence {
+    Same,
+    Different,
+    Absent,
+    Unknown,
+}
+
+priv fn presence(path: str, dev: u64, ino: u64) -> Presence needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.lstat(path)?
+        if st.dev == dev && st.inode == ino { .Same } else { .Different }
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => .Absent,
+        std.sys.IoError { .. } => .Unknown,
+    }
+}
+
+/// Settle items left `Executing` by a crash by looking at the filesystem.
+/// Read-only: no destructive step is ever re-run. Persist the result with
+/// `save_operation`.
+pub fn reconcile_crashed_operation(
+    op: bloodspace.core.OperationRecord,
+    now_ns: i64,
+) -> bloodspace.core.OperationRecord needs { std.sys.Fs } {
+    let out = op.clone()
+    for k in 0u64..out.items.len() {
+        if out.items[k].state is .Planned {
+            finish_item(mut out, k, .Skipped, "not started before the interruption", now_ns)
+            continue
+        }
+        if !(out.items[k].state is .Executing) {
+            continue
+        }
+        let dev = out.items[k].dev
+        let ino = out.items[k].ino
+        let original = presence(out.items[k].path, dev, ino)
+        let staged: str = match out.items[k].trash_file_path {
+            .Some(p) => p.clone(),
+            .None => "",
+        }
+        let moved: Presence = if staged.is_empty() { .Absent } else { presence(staged, dev, ino) }
+        out.items[k].state = .Reconciled
+        out.items[k].restorable = false
+        out.items[k].updated_at_ns = now_ns
+        let message = ""
+        if out.items[k].action is .Trash {
+            if moved is .Same && (original is .Absent || original is .Different) {
+                out.items[k].restorable = true
+                out.items_succeeded += 1u64
+                out.trashed_bytes += out.items[k].allocated_bytes
+                message = "move to Trash completed before the interruption"
+            } else if original is .Same && moved is .Absent {
+                out.items_skipped += 1u64
+                message = "not moved; nothing changed"
+            } else {
+                out.items_failed += 1u64
+                message = "state is unknown; inspect the original and Trash paths manually"
+            }
+        } else {
+            if original is .Absent && moved is .Absent {
+                out.items_succeeded += 1u64
+                out.deleted_bytes += out.items[k].allocated_bytes
+                message = "deletion had completed before the interruption"
+            } else if moved is .Same {
+                out.items_failed += 1u64
+                message = "deletion was interrupted; remaining contents are at ${staged}; not re-run"
+            } else if original is .Same {
+                out.items_skipped += 1u64
+                message = "not deleted; nothing changed"
+            } else {
+                out.items_failed += 1u64
+                message = "state is unknown; inspect the original path manually"
+            }
+        }
+        out.items[k].message = .Some(message)
+    }
+    out.status = "reconciled"
+    out.completed_at_ns = .Some(now_ns)
+    out
+}
