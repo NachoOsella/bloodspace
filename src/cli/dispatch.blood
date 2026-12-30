@@ -430,6 +430,13 @@ pub fn run_cli_headless(args: Vec<str>) -> u8
     }
 }
 
+priv struct LiveGuiSession {
+    state: bloodspace.gui.GuiState,
+    paths: bloodspace.app.AppPaths,
+    cfg: bloodspace.config.Config,
+    demo: bool,
+}
+
 pub fn run_cli(args: Vec<str>) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc, bloodspace.platform.linux.LinuxSys, ui.WindowHost } {
     let parsed = parse_args(args) catch {
@@ -454,8 +461,20 @@ pub fn run_cli(args: Vec<str>) -> u8
     let has_snapshot = data.snapshot is .Some(_)
     let load_state: bloodspace.gui.AppLoadState = if parsed.demo || has_snapshot { .Ready } else { .Empty }
     let state = bloodspace.gui.GuiState.from_data(move data, move load_state)
-    bloodspace.app.drain_gui_actions(paths, mut state, mut cfg)
-    let code = bloodspace.gui.run_native_gui(move state)
+    let session = LiveGuiSession { state: move state, paths: move paths, cfg: move cfg, demo: parsed.demo }
+    let code = ui.app.run(
+        "Bloodspace",
+        1280.0,
+        820.0,
+        move session,
+        { s, mut v => bloodspace.gui.draw_app(s.state, mut v) },
+        { mut s, move msg, mut cmds => {
+            bloodspace.gui.on_msg(mut s.state, move msg, mut cmds)
+            if !s.demo {
+                bloodspace.app.drain_gui_actions(s.paths, mut s.state, mut s.cfg)
+            }
+        } },
+    )
     if code == 2u8 {
         err_line("bloodspace: native window unavailable; the desktop GUI requires wgpu-native v29.")
         err_line("Install wgpu-native and rebuild with scripts/blood-cc-wgpu.sh or --demo for fixture preview.")

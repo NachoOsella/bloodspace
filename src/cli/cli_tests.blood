@@ -543,3 +543,31 @@ test "cli dispatch: authorize interactive confirmation rejects missing confirmat
     }
     }
 }
+
+test "gui bridge: SaveConfig updates active config and CopyPath sets banner" {
+    provide { std.sys.Host, std.os.Libc, bloodspace.platform.linux.LinuxSys } {
+        let base = "/var/tmp"
+        let tmp = std.test.TempDir.new_in(base, "bs-gui-save-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let env = fixture_env(tmp)?
+        provide { std.sys.Env.Fixed(move env), std.sys.Stdio.Capture } {
+            let home = "${tmp.path()}/home"
+            std.sys.Fs.make_dir_all(home)?
+            let paths = bloodspace.app.resolve_app_paths(.None)?
+            write_fixture_config(paths)?
+            let cfg = bloodspace.app.load_config(paths)?
+            let data = bloodspace.app.build_gui_data(paths, cfg)?
+            let state = bloodspace.gui.GuiState.from_data(move data, .Empty)
+            let updated_cfg = cfg.clone()
+            updated_cfg.ui.locale = "es"
+            state.action_requests.push(.SaveConfig { config: updated_cfg })
+            bloodspace.app.drain_gui_actions(paths, mut state, mut cfg)
+            assert cfg.ui.locale == "es"
+            assert state.data.config.ui.locale == "es"
+
+            state.action_requests.push(.CopyPath { path: home.clone() })
+            bloodspace.app.drain_gui_actions(paths, mut state, mut cfg)
+            assert state.status_banner is .Some(_)
+        }
+    }
+}

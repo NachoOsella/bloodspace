@@ -1070,19 +1070,54 @@ pub fn drain_gui_actions(
                 }
             },
             .SaveConfig { config } => {
-                let save_result = try {
-                    let _cfg = save_config(paths, config)?
-                    true
-                }
-                let saved = match save_result { .Ok(v) => v, .Err(_) => false }
-                if saved {
-                    cfg = normalize_config(cfg)
-                    refresh_gui(paths, mut state, cfg)
-                } else {
-                    set_banner(mut state, .Danger, "configuration is invalid and was not saved")
+                let save_result = try { save_config(paths, config)? }
+                match save_result {
+                    .Ok(updated) => {
+                        cfg = move updated
+                        refresh_gui(paths, mut state, cfg)
+                        set_banner(mut state, .Success, "configuration saved")
+                    },
+                    .Err(_) => {
+                        set_banner(mut state, .Danger, "configuration is invalid and was not saved")
+                    },
                 }
             },
-            .CopyPath { path: _ } => {},
+            .CopyPath { path } => {
+                let copied = try_copy_to_clipboard(path)
+                if copied {
+                    set_banner(mut state, .Success, "copied path to clipboard")
+                } else {
+                    set_banner(mut state, .Neutral, "path ready: ${path}")
+                }
+            },
         }
     }
+}
+
+priv fn try_copy_to_clipboard(text: str) -> bool needs { std.sys.Env, std.sys.Process } {
+    let has_wayland = (std.sys.Env.var_non_empty("WAYLAND_DISPLAY")) is .Some(_)
+    let has_x11 = (std.sys.Env.var_non_empty("DISPLAY")) is .Some(_)
+    if !has_wayland && !has_x11 { return false }
+    let bins: Vec<str> = []
+    if has_wayland { bins.push("/usr/bin/wl-copy") }
+    if has_x11 { bins.push("/usr/bin/xclip") }
+    for bin in bins {
+        let cmd = std.sys.command(bin)
+        cmd.timeout_ns = 2000000000u64
+        if bin == "/usr/bin/xclip" {
+            std.sys.arg(mut cmd, "-selection")
+            std.sys.arg(mut cmd, "clipboard")
+        }
+        let child_res = try { std.sys.spawn_stdin(cmd)? }
+        match move child_res {
+            .Ok(child) => {
+                let write_ok = (try { child.write_all(text)? }).is_ok()
+                child.close_stdin()
+                let exit = std.sys.PipeChild.close_exit(move child) ?? return false
+                if write_ok && exit == .Code(0u8) { return true }
+            },
+            .Err(_) => {},
+        }
+    }
+    false
 }
