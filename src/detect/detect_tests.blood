@@ -204,6 +204,17 @@ test "tool output parsers accept known shapes only" {
     assert docker[0u64].reclaimable_bytes == 1200000000u64
 }
 
+test "tool probes run without a shell or inherited environment and fail quietly" {
+    provide { std.sys.Host } {
+        assert run_probe("/usr/bin/printf", ["%s", "$$HOME;x"]) == .Some("$$HOME;x")
+        let env = run_probe("/usr/bin/env", []) ?? ""
+        assert env.contains("LC_ALL=C")
+        assert !env.contains("HOME=")
+        assert run_probe("/usr/bin/false", []).is_none()
+        assert run_probe("/nonexistent/paccache", ["-dk3"]).is_none()
+    }
+}
+
 test "unknown detectors fail closed and rules explain themselves" {
     provide { std.sys.Host } {
         assert known_detectors().len() == 9u64
